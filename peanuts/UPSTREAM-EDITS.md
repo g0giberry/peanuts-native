@@ -3950,6 +3950,22 @@ Upstream candidate: yes, general launcher `recommend` support with no Peanuts de
 | `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
 
 Keeps `DM_VK_LRZ_TOUCH` default `0` globally while reducing per-frame barrier overhead (`+10` vs `+302` barriers/frame) for games that opt in.
+### Cross-format compute storage image alias copy (2026-11-28)
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka.h` | 2 | Include `vka_csalias.h`; declare `vka_tex_csa_probe` and `vka_tex_alias_copy` | `PEANUTS` |
+| `dm/gfx/vk_android/vka_csalias.h` | new | Pure-C alias detection (`vka_csa_find`) and per-dispatch disjoint scratch cache slot helpers (`vka_csa_slot_find`, `vka_csa_slot_pick`) | `PEANUTS` |
+| `dm/gfx/vk_android/vka_draw.c` | 5 | `g_csa` overrides, `cs_img_alias_prep` (default off via `DM_VK_CS_IMG_ALIAS`), and storage binding override in `stage_writes` | `PEANUTS` |
+| `dm/gfx/vk_android/vka_tex.c` | 2 | Shared `dim_view_fmt_ovr` helper (`id_view` + `vka_tex_alias_copy`), `vka_tex_csa_probe`, and `vka_tex_alias_copy` scratch cache | `PEANUTS` |
+| `dm/host/tests/Makefile` | 2 | Build and run `t_android_csalias` | `PEANUTS` |
+| `dm/host/tests/t_android_csalias.c` | new | Unit tests for `vka_csa_find` and scratch slot selection/eviction | `PEANUTS` |
+| `docs/env_switches.tsv` | 1 | `DM_VK_CS_IMG_ALIAS` (`[PEANUTS]`) | `[PEANUTS]` |
+| `docs/advanced_settings.tsv` | 1 | `DM_VK_CS_IMG_ALIAS` developer row | allow-listed |
+| `docs/reference/rendering.md` | 1 | Cross-format in-place compute storage image aliasing entry | `PEANUTS` |
+| `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
+
+Opt-in (`DM_VK_CS_IMG_ALIAS=1`, default `0`) copy of read-only compute storage images that alias a written storage image of the same subresource through a different view format or numeric class, avoiding Adreno's in-place 8x4 wave/tile read-write hazard.
 
 ### `.nup` reads of 2 GiB or more on macOS (2026-11-29)
 

@@ -3946,6 +3946,207 @@ VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layo
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
     return id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL);   // (dim 1: 2D)   // PEANUTS
 }
+// PEANUTS begin: cross-format compute storage image alias copy
+// Resolves the view format override (class_twin) when a shader binding's numeric class differs from vf.
+// Returns 1 on success (*ovr = override format, or VK_FORMAT_UNDEFINED to use vf->vk directly), 0 if incompatible.
+static int dim_view_fmt_ovr(const vka_fmt *vf, uint8_t dim, int storage, VkImageAspectFlags aspect, VkFormat *ovr) {
+    int want = (dim & DMSH_VK_DIM_SINT) ? 2 : (dim & DMSH_VK_DIM_UINT) ? 1 : 0;
+    int have = vf->kind == 1 ? 1 : vf->kind == 2 ? 2 : 0;
+    *ovr = VK_FORMAT_UNDEFINED;
+    if (want != have && !(vf->kind >= 3 && want == 0)) {
+        VkFormat tw = class_twin(vf->vk, want);
+        int r32 = raw32_class(VKA_ENV("DM_VK_RAW32", DM_GAME_IMAGE_RAW32) != 0, storage != 0, want, vf->bpb, vf->bw, vf->bh, aspect == VK_IMAGE_ASPECT_COLOR_BIT);
+        if (r32) tw = r32 == 1 ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT;
+        if (!tw || vf->kind > 2) return 0;
+        *ovr = tw;
+    }
+    return 1;
+}
+// Computes the storage subresource (level, layer range) and view type for a registered texture ID on an image.
+static int storage_subres(const treg_ent *e, const vka_img *im, uint8_t dim, uint32_t *lv, uint32_t *ly0, uint32_t *nly, int *vt_out) {
+    if (!im || im->samples > 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->is_video ||
+        im->d.target == NVN_TEXTURE_TARGET_3D || im->d.target == NVN_TEXTURE_TARGET_BUFFER ||
+        !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return 0;
+    const view_t *v = e->has_v ? &e->v : NULL;
+    uint32_t l0 = v && v->set_levels ? v->base_level : 0, nl = 1;
+    vksoft_view(im->base, &l0, &nl);
+    l0 += im->lvk;
+    uint32_t dmax = im->layers;
+    uint32_t a0 = v && v->set_layers ? v->min_layer : 0;
+    uint32_t na = v && v->set_layers && v->nlayers ? v->nlayers : (a0 < dmax ? dmax - a0 : 1);
+    if (l0 >= im->levels || a0 >= dmax) return 0;
+    if (a0 + na > dmax) na = dmax - a0;
+    int vt = dim_view_type(dim);
+    if (vt < 0 || vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY || vt == VK_IMAGE_VIEW_TYPE_3D) return 0;
+    if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        if (im->w != im->h || im->layers < 6 || im->layers % 6 || na < 6) return 0;
+        if (vt == VK_IMAGE_VIEW_TYPE_CUBE) na = 6; else na -= na % 6;
+    } else if (vt == VK_IMAGE_VIEW_TYPE_2D) na = 1;
+    *lv = l0; *ly0 = a0; *nly = na; if (vt_out) *vt_out = vt;
+    return 1;
+}
+// Probes a dispatch's storage image bindings under one lock; returns 0 immediately when no read-only and written binding can alias.
+int vka_tex_csa_probe(const int *tids, const uint8_t *dims, const uint8_t *rws, int nb, VkCommandBuffer cb, vka_csa_bind *out) {
+    if (nb <= 0) return 0;
+    if (nb > 32) nb = 32;
+    uint8_t live[32] = {0}, has_map[32] = {0};
+    const vka_img *owner[32] = {0};
+    uint64_t ser[32] = {0};
+    uintptr_t mlo[32] = {0}, mhi[32] = {0};
+    treg_ent to_get[32];
+    uint32_t cand = 0, get_mask = 0;
+
+    pthread_mutex_lock(&g_tmu);
+    for (int k = 0; k < nb; k++) {
+        if (tids[k] <= 0) continue;
+        const treg_ent *te = treg_lookup(tids[k]);
+        if (!te->t.serial || treg_dead(tids[k], te)) continue;
+        live[k] = 1;
+        ser[k] = te->t.serial;
+        mlo[k] = (uintptr_t)te->t.mem;
+        mhi[k] = mlo[k] ? mlo[k] + (te->t.L.size ? (uintptr_t)te->t.L.size : 1u) : 0;
+        smap_ent *se = map_get(te->t.serial);
+        if (se) {
+            has_map[k] = 1;
+            owner[k] = se->im ? (se->im->par ? se->im->par : se->im) : NULL;
+        }
+    }
+    for (int i = 0; i < nb; i++) {
+        if (rws[i] || !live[i]) continue;
+        for (int j = 0; j < nb; j++) {
+            if (j == i || !rws[j] || !live[j]) continue;
+            int may;
+            if (has_map[i] && has_map[j]) may = owner[i] && owner[i] == owner[j];
+            else if ((has_map[i] && !owner[i]) || (has_map[j] && !owner[j])) may = 0;
+            else may = (ser[i] == ser[j]) || (mlo[i] && mlo[j] && mlo[i] < mhi[j] && mlo[j] < mhi[i]);
+            if (may) cand |= (1u << i) | (1u << j);
+        }
+    }
+    if (!cand) { pthread_mutex_unlock(&g_tmu); return 0; }
+    for (int k = 0; k < nb; k++) {
+        if (!(cand & (1u << k)) || has_map[k]) continue;
+        to_get[k] = *treg_lookup(tids[k]);
+        if (VKA_ENV("DM_VK_IMG_UPGRADE", 1)) to_get[k].t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+        get_mask |= (1u << k);
+    }
+    if (get_mask) {
+        pthread_mutex_unlock(&g_tmu);
+        nvn_pool_use(1);
+        for (int k = 0; k < nb; k++)
+            if ((get_mask & (1u << k)) && !treg_dead(tids[k], &to_get[k])) vka_tex_get(&to_get[k].t, cb);
+        nvn_pool_use(0);
+        pthread_mutex_lock(&g_tmu);
+    }
+    memset(out, 0, (size_t)nb * sizeof *out);
+    for (int k = 0; k < nb; k++) {
+        if (!(cand & (1u << k))) continue;
+        const treg_ent *te = treg_lookup(tids[k]);
+        if (tids[k] <= 0 || !te->t.serial || treg_dead(tids[k], te)) continue;
+        smap_ent *se = map_get(te->t.serial);
+        vka_img *im = se ? se->im : NULL;
+        if (!im) continue;
+        uint32_t lv = 0, ly0 = 0, nly = 0;
+        if (!storage_subres(te, im, dims[k], &lv, &ly0, &nly, NULL)) continue;
+        vka_fmt vf = view_fmt(te, im);
+        VkFormat ovr = VK_FORMAT_UNDEFINED;
+        if (!dim_view_fmt_ovr(&vf, dims[k], 1, im->aspect, &ovr)) continue;
+        VkFormat view_f = ovr ? ovr : vf.vk;
+        const vka_img *ow = im->par ? im->par : im;
+        uint8_t cls = (dims[k] & DMSH_VK_DIM_SINT) ? 2 : (dims[k] & DMSH_VK_DIM_UINT) ? 1 : 0;
+        out[k] = (vka_csa_bind){ow->serial, (uint32_t)view_f, cls, rws[k], lv, ly0, nly};
+    }
+    pthread_mutex_unlock(&g_tmu);
+    return 1;
+}
+typedef struct { VkImage img; VkImageView view; vka_imem m; } csa_res;
+static vka_csa_key g_csa_k[VKA_CSA_CACHE];
+static csa_res g_csa_r[VKA_CSA_CACHE];
+static uint64_t g_csa_seq;
+static void csa_free(void *arg) {
+    csa_res *e = arg;
+    if (e->view) vk.vkDestroyImageView(V.dev, e->view, NULL);
+    if (e->img) vk.vkDestroyImage(V.dev, e->img, NULL);
+    if (e->m.dm) vka_imem_free(&e->m);
+    free(e);
+}
+// Copies a read-only compute storage subresource into a cached scratch image when it aliases a written storage binding.
+VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t *used_slots, VkFormat *actual) {
+    pthread_mutex_lock(&g_tmu);
+    const treg_ent *te = treg_lookup(id);
+    if (id <= 0 || !te->t.serial) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
+    treg_ent e = *te;
+    if (VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e.t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    pthread_mutex_unlock(&g_tmu);
+    nvn_pool_use(1); vka_img *im = treg_dead(id, &e) ? NULL : vka_tex_get(&e.t, cb); nvn_pool_use(0);
+    if (!im) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_tmu);
+    uint32_t l0 = 0, a0 = 0, na = 0; int vt = -1;
+    if (!storage_subres(&e, im, dim, &l0, &a0, &na, &vt)) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
+    vka_fmt vf = view_fmt(&e, im);
+    VkFormat ovr = VK_FORMAT_UNDEFINED;
+    if (!dim_view_fmt_ovr(&vf, dim, 1, im->aspect, &ovr)) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
+    VkFormat view_f = ovr ? ovr : vf.vk;
+    VkFormat img_f = im->f.vk;
+    VkImage src_img = im->img;
+    uint32_t w = (im->w >> l0) ? (im->w >> l0) : 1u, h = (im->h >> l0) ? (im->h >> l0) : 1u;
+    pthread_mutex_unlock(&g_tmu);
+    if (view_f == VK_FORMAT_UNDEFINED || !(feats(view_f) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !src_img) return VK_NULL_HANDLE;
+    vka_csa_key want = {(uint32_t)img_f, (uint32_t)view_f, (uint32_t)vt, w, h, na, 0, 1};
+    uint32_t used = used_slots ? *used_slots : 0;
+    int slot = vka_csa_slot_find(g_csa_k, VKA_CSA_CACHE, &want, used);
+    if (slot < 0) {
+        slot = vka_csa_slot_pick(g_csa_k, VKA_CSA_CACHE, used);
+        if (slot < 0) return VK_NULL_HANDLE;
+        csa_res old = g_csa_r[slot], nw = {0};
+        VkFormat fls[2] = {img_f, view_f};
+        VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = fls};
+        VkImageCreateFlags cflags = view_f != img_f ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+        if (!(feats(img_f) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) cflags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) cflags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = view_f != img_f ? &fli : NULL, .flags = cflags,
+            .imageType = VK_IMAGE_TYPE_2D, .format = img_f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = na,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT};
+        VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &nw.img);
+        VkMemoryRequirements mr = {0};
+        if (!r) vk.vkGetImageMemoryRequirements(V.dev, nw.img, &mr);
+        uint32_t mt = !r ? vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0) : UINT32_MAX;
+        if (!r && mt == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (!r) r = vka_imem_bind(nw.img, mt, &mr, &nw.m);
+        VkImageViewUsageCreateInfo vu = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_STORAGE_BIT};
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = (cflags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) ? &vu : NULL,
+            .image = nw.img, .viewType = (VkImageViewType)vt, .format = view_f,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, na}};
+        if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &nw.view);
+        if (r) {
+            VRED_ONCE("compute storage alias: scratch image %ux%ux%u fmt %d->%d: %d", w, h, na, img_f, view_f, r);
+            if (nw.view) vk.vkDestroyImageView(V.dev, nw.view, NULL);
+            if (nw.img) vk.vkDestroyImage(V.dev, nw.img, NULL);
+            if (nw.m.dm) vka_imem_free(&nw.m);
+            return VK_NULL_HANDLE;
+        }
+        if (old.view || old.img) {
+            csa_res *ev = malloc(sizeof *ev);
+            if (ev) { *ev = old; vka_after(vka_fence_last() + 1, csa_free, ev); }
+        }
+        vka_img_barrier(cb, nw.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        g_csa_k[slot] = want;
+        g_csa_r[slot] = nw;
+    }
+    g_csa_k[slot].use = ++g_csa_seq;
+    if (used_slots) *used_slots |= (1u << slot);
+    vka_barrier_stages(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageCopy cp = {{VK_IMAGE_ASPECT_COLOR_BIT, l0, a0, na}, {0, 0, 0},
+                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, na}, {0, 0, 0}, {w, h, 1}};
+    vk.vkCmdCopyImage(cb, src_img, VK_IMAGE_LAYOUT_GENERAL, g_csa_r[slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    vka_barrier_stages(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    if (actual) *actual = view_f;
+    return g_csa_r[slot].view;
+}
+// PEANUTS end
 static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp) {   // PEANUTS
     int writes = wbf_view_writes(storage); storage &= VKA_VIEW_STORAGE;   // (VKA_VIEW_RO: a shader image the shader only reads)
     pthread_mutex_lock(&g_tmu);
@@ -3964,23 +4165,16 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // The sampled type must be the view format's class (float / sint / uint): another class is undefined in Vulkan. The view's, not the image's: a texture view may name
     // another format of the same texel size (Ocarina of Time binds RGBA8, R11G11B10 and RGB9E5 targets as r32ui shader images). Judged by the image's format, an RGBA8
     // target's r32ui binding was given an RGBA8_UINT view (no atomics, not the shader's declared format) and an RGB9E5 one nothing
+    // PEANUTS begin: shared view-format helper with vka_tex_alias_copy
     vka_fmt vf = view_fmt(&e, im);
-    int want = dim & DMSH_VK_DIM_SINT ? 2 : dim & DMSH_VK_DIM_UINT ? 1 : 0, have = vf.kind == 1 ? 1 : vf.kind == 2 ? 2 : 0;
     VkFormat ovr = VK_FORMAT_UNDEFINED;
     if (force) {   // (vka_tex_id_view_bits: a colour format of 4-byte texels)
         if (vf.bw != 1 || vf.bh != 1 || vf.bpb != 4 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
         ovr = force;
-    } else if (want != have && !(vf.kind >= 3 && want == 0)) {
-        // Another class (a compute pass reading a UINT texture as float, or the reverse: Ocarina of Time's UI pass, R16G16_UINT): a view in the same-size format of the shader's
-        // class when the image's format list takes it (learned on first use: vka_view, then the next images of this format and size are made with it). Not the bits' own class
-        // otherwise: that reads as unbound
-        ovr = class_twin(vf.vk, want);
-        // PEANUTS: profile image_raw32 (DM_VK_RAW32 overrides): an integer-class shader image over a 4-byte texture of another class is the texel's raw bits, r32ui / r32i
-        // (vka_raw32.h; FIFA 18's GPU texture compressors). Off by default until more games than FIFA 18 have run with it
-        int r32 = raw32_class(VKA_ENV("DM_VK_RAW32", DM_GAME_IMAGE_RAW32) != 0, storage != 0, want, vf.bpb, vf.bw, vf.bh, im->aspect == VK_IMAGE_ASPECT_COLOR_BIT);
-        if (r32) ovr = r32 == 1 ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT;
-        if (!ovr || vf.kind > 2) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
+    } else if (!dim_view_fmt_ovr(&vf, dim, storage != 0, im->aspect, &ovr)) {
+        pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE;
     }
+    // PEANUTS end
     VkFormat need = storage ? img_view_learn_fmt(ovr ? ovr : vf.vk, im) : VK_FORMAT_UNDEFINED;   // (a storage view in a format the image's list lacks: learned, the image remade below)
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)

@@ -864,6 +864,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - (Android) a material sampling a BC-compressed texture shows noisy or stale pixels after the game writes the same storage through an uncompressed view of one texel per block (MotoGP 25's rider wearpacks). → [BC alias writes visible to later draws (Android)](../reference/rendering.md#bc-alias-writes-visible-to-later-draws-android)
 - The Vulkan replay spends CPU time comparing render targets and scanning sampled textures in scenes with thousands of draws per frame. → [Repeated attachment checks on Vulkan draws (Android)](../reference/rendering.md#repeated-attachment-checks-on-vulkan-draws-android)
 - (Android, Qualcomm's system driver `driverID` 8) 3D geometry and weapons dissolve into 8x8 / 8x4 blocky artifacts as the camera moves, matching ~18.7% depth coverage with transitions aligned to 8-pixel tile boundaries. → [Stale LRZ bins across depth-buffer switches on Qualcomm's driver (Android)](../reference/rendering.md#stale-lrz-bins-across-depth-buffer-switches-on-qualcomms-driver-android)
+- (Android, Qualcomm's system driver `driverID` 8, and rarely on Turnip `driverID` 18) transient bright white or tinted blooming orbs in outdoors scenes: occasional `8x4` (32-texel) blocks saturating `VK_FORMAT_B10G11R11_UFLOAT_PACK32` to `65024` for 1–2 frames, smeared by downstream bloom. → [Cross-format in-place compute storage image aliasing (Android)](../reference/rendering.md#cross-format-in-place-compute-storage-image-aliasing-android)
 
 ## Shaders
 
