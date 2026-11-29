@@ -2050,6 +2050,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** with the profile key `image_raw32 on`, an integer-class storage image over a colour texture of 4-byte texels of another class is viewed as `R32_UINT` / `R32_SINT` (same size class, so a mutable-format view of the image): `raw32_class` (`dm/gfx/vk_android/vka_raw32.h`) in `vka_tex.c` `id_view`, where `class_twin` would answer. Off by default until games other than FIFA 18 have run with it; `DM_VK_RAW32=0` / `1` overrides the profile (live, views made from then on). Checks: `t_android_raw32`. With `DM_VK_IMG_FLOAT=1` a compute dispatch reads such an image as a float image in the texture's own format instead ([the entry above](#integer-storage-images-bound-to-float-textures-on-the-vulkan-replay)), which hands a raw load of an RGBA8 texel its first channel's float bits, and this view is not reached.
 - **Found on:** FIFA 18 (`0100F7B002340000`): its GPU texture compressors (`compress_bc1.cs`, `compress_bc3.cs`) load the composited RGBA8 kits and faces with `SULD.D .B32`.
 
+### Single-lane subgroup rewrite leaving subgroup capabilities on geometry stages
+
+<!-- PEANUTS: an entry of this fork. -->
+- **Symptom:** (Android, Qualcomm's system driver `driverID` 8) SPIR-V / Vulkan validation fails on geometry-shader modules rewritten for single-lane subgroups (`OpCapability GroupNonUniform*` and `%SubgroupLocalInvocationId` left in `OpEntryPoint Geometry` on a stage excluded from `subgroupSupportedStages=0x30`, violating `VUID-RuntimeSpirv-SubgroupLocalInvocationId-06275` / `VUID-VkPipelineShaderStageCreateInfo-stage-02596`), and on passthrough GS linking when `vka_spv_gs_link()` emits duplicate `Input` variables at `Location`s already declared in the GS module.
+- **Cause:** Qualcomm's `subgroupSupportedStages=0x30` excludes geometry shaders. `vka_spv_subgroup_single()` (`dm/gfx/vk_android/vka_spvpatch.c`) rewrote subgroup operations for 1 lane, but left `OpCapability GroupNonUniform*` (`61..68`), the rewritten subgroup built-in variable/decorations, and its `OpEntryPoint` interface entry behind; additionally `vka_spv_gs_link()` emitted duplicate `Input` variables at `Location`s already declared in the GS module.
+- **Fix:** strip leftover `GroupNonUniform*` capabilities and dead rewritten subgroup built-in variable/decorations/entry-point interface IDs in `vka_spv_subgroup_single()`, and reuse existing `SCInput` per-vertex arrays (`gin[l]`) when `gin_sig[l] == s` in `vka_spv_gs_link()`. Verified with `spirv-val` and `dm/host/tests/t_android_spvpatch.c`.
+- **Found on:** DOOM (2016) (1.4.1, profile pending).
+
 ### Valid compute SPIR-V rejected by Qualcomm's pipeline compiler
 
 - **Symptom:** `vkCreateComputePipelines` returns `-13` on a module that passes `spirv-val --target-env vulkan1.3`. The compute dispatch cannot run.

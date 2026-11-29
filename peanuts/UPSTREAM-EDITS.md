@@ -3951,6 +3951,17 @@ Upstream candidate: yes, general launcher `recommend` support with no Peanuts de
 
 Keeps `DM_VK_LRZ_TOUCH` default `0` globally while reducing per-frame barrier overhead (`+10` vs `+302` barriers/frame) for games that opt in.
 
+### Single-lane subgroup capability strip & GS input array reuse (2026-11-29)
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_spvpatch.c` | 5 | Strip unused `GroupNonUniform*` capabilities and dead rewritten subgroup built-in variable/decorations/`OpEntryPoint` IDs in `vka_spv_subgroup_single`; reuse existing `SCInput` per-vertex arrays by `Location` in `vka_spv_gs_link` | `PEANUTS` |
+| `dm/host/tests/t_android_spvpatch.c` | 1 | Unit tests for `GroupNonUniform*` capability stripping, `SubgroupId` preservation, and `vka_spv_gs_link` input reuse (validated with `spirv-val`) | `PEANUTS` |
+| `docs/reference/shaders.md` | 1 | Single-lane subgroup rewrite and GS input reuse entry | `PEANUTS` |
+| `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
+
+Fixes SPIR-V validation on geometry shaders rewritten for single-lane subgroups on Qualcomm (`subgroupSupportedStages=0x30`) and prevents duplicate `Location` `Input` variables in `vka_spv_gs_link`.
+
 ### `.nup` reads of 2 GiB or more on macOS (2026-11-29)
 
 macOS's `pread` refuses one read of 2 GiB or more (`EINVAL`), and Python's `os.pread` passes the size on as it is. A whole-file read of a `.nup` entry that
