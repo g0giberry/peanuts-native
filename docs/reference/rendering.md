@@ -2036,3 +2036,10 @@ On the Retroid Pocket Flip 2, PurpleVK T30 (`git-62ac221a33`) reports a 33.11 ns
 - **Cause:** Qualcomm's Adreno LRZ state persisted across depth-attachment switches (`D24_UNORM_S8_UINT` and other depth buffers), rejecting entire 8x8 LRZ bins in subsequent passes. Switching away from a previous depth buffer (`prev != cur`) with a 1-texel `vkCmdCopyImageToBuffer` + `vkCmdCopyBufferToImage` write-back (`lrz_copy`) forces the driver to drop stale LRZ state; same-depth `LOAD_OP_LOAD` passes did not need per-pass copies.
 - **Fix:** make `DM_VK_LRZ_TOUCH=1` switch-only (`prev` write-back on switch + `cur` read on loaded switch; `=2` preserves every-load reads) and replace full `vka_barrier()` calls inside `lrz_copy` with stage-scoped `vka_barrier_stages()` (`vka_tex.c`, `vka_draw.c`); global default remains `0` so profiles opt in. Measured on Odin 3 (`V@0800.72`): restores 100% depth coverage and clean rendering at `13.46 ms` GPU vs `14.18 ms` off and `+10` barriers/frame vs `+302` barriers/frame in mode `2`.
 - **Found on:** DOOM (2016) (1.4.1, profile pending), Xenoblade Chronicles 3, 13 Sentinels.
+### Primitive restart enabled on non-strip and non-fan topologies
+
+<!-- PEANUTS: an entry of this fork. -->
+- **Symptom:** `[RED] vk: primitive restart index 0xffff is not the all-ones index Vulkan restarts at` when drawing with a non-all-ones NVN restart index (such as `0xffff` over 32-bit indices or state left set across draws).
+- **Cause:** NVN's primitive restart enable/index state remained active during `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` and other non-strip/non-fan draws where primitive restart has no effect or triggers Vulkan validation/mismatch diagnostics.
+- **Fix:** gate `vkCmdSetPrimitiveRestartEnable` in `dm/gfx/vk_android/vka_draw.c` so primitive restart is enabled only for strip and fan topologies (`LINE_STRIP`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`, and their `_WITH_ADJACENCY` variants).
+- **Found on:** DOOM (2016) (1.4.1, profile pending).

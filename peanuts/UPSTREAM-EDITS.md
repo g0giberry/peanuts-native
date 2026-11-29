@@ -3950,6 +3950,15 @@ Upstream candidate: yes, general launcher `recommend` support with no Peanuts de
 | `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
 
 Keeps `DM_VK_LRZ_TOUCH` default `0` globally while reducing per-frame barrier overhead (`+10` vs `+302` barriers/frame) for games that opt in.
+### Primitive restart only on strip and fan topologies (2026-11-29)
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_draw.c` | 1 | Gate `vkCmdSetPrimitiveRestartEnable` on strip/fan topologies (`LINE_STRIP`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`, and `_WITH_ADJACENCY`) | `PEANUTS` |
+| `docs/reference/rendering.md` | 1 | Primitive restart on non-strip/non-fan topologies entry | `PEANUTS` |
+| `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
+
+Prevents `primitive restart index 0xffff is not the all-ones index` `[RED]` diagnostics when NVN primitive restart state remains enabled across `TRIANGLE_LIST` draws.
 
 ### `.nup` reads of 2 GiB or more on macOS (2026-11-29)
 
