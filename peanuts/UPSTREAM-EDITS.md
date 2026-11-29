@@ -3951,6 +3951,17 @@ Upstream candidate: yes, general launcher `recommend` support with no Peanuts de
 
 Keeps `DM_VK_LRZ_TOUCH` default `0` globally while reducing per-frame barrier overhead (`+10` vs `+302` barriers/frame) for games that opt in.
 
+### Unfenced nvnSyncWait returns ALREADY_SIGNALED (2026-11-29)
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/nvn/hle_nvn.c` | 1 | Return `NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED` when `!o->fenced` in `nvnSyncWait` (matching `nvnQueueWaitSync`) | `PEANUTS(upstream-candidate)` |
+| `dm/gfx/tests/t_nvn.c` | 1 | Update unfenced `nvnSyncWait` expectation to `0` (`ALREADY_SIGNALED`) | `PEANUTS(upstream-candidate)` |
+| `docs/reference/nvn-objects.md` | 1 | Unfenced `nvnSyncWait` entry | `PEANUTS` |
+| `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
+
+Upstream candidate: yes (general NVN semantics, checked in `dm/gfx/tests/t_nvn.c`).
+
 ### `.nup` reads of 2 GiB or more on macOS (2026-11-29)
 
 macOS's `pread` refuses one read of 2 GiB or more (`EINVAL`), and Python's `os.pread` passes the size on as it is. A whole-file read of a `.nup` entry that
