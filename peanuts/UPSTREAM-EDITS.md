@@ -3875,6 +3875,20 @@ Allows game profiles (such as UE4 titles affected by skipped-draw exposure washo
 
 Upstream candidate: yes, general launcher `recommend` support with no Peanuts dependency.
 
+## Stage-scoped barriers and switch-only mode for DM_VK_LRZ_TOUCH (2026-11-29)
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka.h` | 1 | Add `mode` parameter to `vka_lrz_touch` | `PEANUTS` |
+| `dm/gfx/vk_android/vka_tex.c` | 1 | Replace full `vka_barrier()` calls in `lrz_copy` with stage-scoped `vka_barrier_stages()`, and add switch-only mode `1` vs every-load mode `2` | `PEANUTS` |
+| `dm/gfx/vk_android/vka_draw.c` | 1 | Pass `DM_VK_LRZ_TOUCH` mode (default `0`) to `vka_lrz_touch` | `PEANUTS` |
+| `docs/env_switches.tsv` | 1 | Document `0` / `1` / `2` modes and stage-scoped barriers for `DM_VK_LRZ_TOUCH` | `[PEANUTS]` |
+| `docs/advanced_settings.tsv` | 1 | Move `DM_VK_LRZ_TOUCH` row from `Input` to `Graphics` | allow-listed |
+| `docs/reference/rendering.md` | 1 | Stale LRZ bins across depth-buffer switches entry | `PEANUTS` |
+| `docs/agents/symptoms.md` | 1 | Generated symptom bullet | allow-listed |
+
+Keeps `DM_VK_LRZ_TOUCH` default `0` globally while reducing per-frame barrier overhead (`+10` vs `+302` barriers/frame) for games that opt in.
+
 ### `.nup` reads of 2 GiB or more on macOS (2026-11-29)
 
 macOS's `pread` refuses one read of 2 GiB or more (`EINVAL`), and Python's `os.pread` passes the size on as it is. A whole-file read of a `.nup` entry that

@@ -1970,3 +1970,11 @@ On the Retroid Pocket Flip 2, PurpleVK T30 (`git-62ac221a33`) reports a 33.11 ns
 - **Cause:** The draw compares the current targets before checking depth feedback, then compares them again when deciding whether to keep the same pass. If the first depth scan finds no feedback and the pass stays open, the draw scans the same bindings again.
 - **Fix:** Reuse the target comparison within the draw. Reuse the depth check while the pass it was checked against stays open. A newly opened pass checks its depth attachment against the draw's bindings.
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#cpu) 1.9.0 on an AYN Thor with Turnip 27.0.0-R2 and a 60 fps cap.
+
+### Stale LRZ bins across depth-buffer switches on Qualcomm's driver (Android)
+
+<!-- PEANUTS: an entry of this fork. -->
+- **Symptom:** (Android, Qualcomm's system driver `driverID` 8) 3D geometry and weapons dissolve into 8x8 / 8x4 blocky artifacts as the camera moves, matching ~18.7% depth coverage with transitions aligned to 8-pixel tile boundaries.
+- **Cause:** Qualcomm's Adreno LRZ state persisted across depth-attachment switches (`D24_UNORM_S8_UINT` and other depth buffers), rejecting entire 8x8 LRZ bins in subsequent passes. Switching away from a previous depth buffer (`prev != cur`) with a 1-texel `vkCmdCopyImageToBuffer` + `vkCmdCopyBufferToImage` write-back (`lrz_copy`) forces the driver to drop stale LRZ state; same-depth `LOAD_OP_LOAD` passes did not need per-pass copies.
+- **Fix:** make `DM_VK_LRZ_TOUCH=1` switch-only (`prev` write-back on switch + `cur` read on loaded switch; `=2` preserves every-load reads) and replace full `vka_barrier()` calls inside `lrz_copy` with stage-scoped `vka_barrier_stages()` (`vka_tex.c`, `vka_draw.c`); global default remains `0` so profiles opt in. Measured on Odin 3 (`V@0800.72`): restores 100% depth coverage and clean rendering at `13.46 ms` GPU vs `14.18 ms` off and `+10` barriers/frame vs `+302` barriers/frame in mode `2`.
+- **Found on:** DOOM (2016) (1.4.1, profile pending), Xenoblade Chronicles 3, 13 Sentinels.
