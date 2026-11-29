@@ -23,7 +23,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;   // pads, slots, touch
 static pad_slots g_slots;
 static int g_labelled[DM_PLAYERS];
 static nxin_pad g_pad[DM_PLAYERS];
-static float g_dz = -1, g_adz_l = -1, g_adz_r = -1;
+static float g_dz = -1, g_adz_l = -1, g_adz_r = -1;   // PEANUTS(upstream-candidate)
 static nxin_touch g_touch; static int g_touch_init;
 static uint64_t g_shake_btn;
 static pad_motion_cal g_pm_cal[DM_PLAYERS];   // each controller's rest offset of the gyro (pad_motion.h), under g_mu
@@ -51,6 +51,7 @@ static float deadzone(void) {
     if (g_dz < 0) { const char *e = getenv("DM_PAD_DEADZONE"); g_dz = e ? (float)atof(e) : 0.1f; }
     return g_dz;
 }
+// PEANUTS(upstream-candidate) begin
 static void anti_deadzone(float *l, float *r) {
     if (g_adz_l < 0) {
         const char *e = getenv("DM_PAD_ANTI_DEADZONE");
@@ -73,6 +74,7 @@ static void publish_pad(int p) {   // under g_mu
     nxin_pad_out_ex(&g_pad[p], deadzone(), al, ar, &b, &lx, &ly, &rx, &ry);
     dm_pad_set_player(p, b, lx, ly, rx, ry);
 }
+// PEANUTS(upstream-candidate) end
 static void publish_touch_pad(void) {   // under g_mu
     uint64_t b; int32_t lx, ly, rx, ry;
     nxin_touch_pad(&g_touch, &b, &lx, &ly, &rx, &ry);

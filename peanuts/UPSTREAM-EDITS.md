@@ -3844,3 +3844,14 @@ answers 0 as it did, without keeping it.
 | `dm/host/android/input_android.c` | 1 | `nxhost_fps_cap_status`: `dm_fps_target` only once `main` is loaded | `// PEANUTS:` |
 
 Upstream candidate: yes (a launcher cap passed in `DM_FPS_TARGET` is lost the same way when the status is asked before the host starts).
+
+## Gamepad stick anti-deadzone (2026-11-28, #1055)
+
+Radial anti-deadzone (`DM_PAD_ANTI_DEADZONE=<r>` or `<l>,<r>`, default `0`, clamped to `0..0.9`) mapping stick deflections past `DM_PAD_DEADZONE` onto `[anti_dz, 1]`.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/host/android/input_android.c` | 2 | `anti_deadzone()` parses `DM_PAD_ANTI_DEADZONE` and `publish_pad()` passes it to `nxin_pad_out_ex` | `PEANUTS(upstream-candidate)` |
+| `dm/host/android/input_map.c`, `dm/host/android/input_map.h` | 1, 1 | `nxin_stick_ex` and `nxin_pad_out_ex`; `nxin_stick` and `nxin_pad_out` call them with `0` | `PEANUTS(upstream-candidate)` |
+| `dm/host/tests/t_android_input.c` | 2 | `t_anti_dz` test cases (inside `dz`, just past `dz`, full tilt) | `PEANUTS(upstream-candidate)` |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_PAD_ANTI_DEADZONE` rows | `[PEANUTS]` / Peanuts' row |

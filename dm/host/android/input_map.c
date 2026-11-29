@@ -88,6 +88,7 @@ int nxin_pad_axes(nxin_pad *p, const int *axes, const float *v, int n) {
     for (int i = 0; i < n; i++) if (!(z && (axes[i] == AA_RX || axes[i] == AA_RY))) used |= nxin_pad_axis(p, axes[i], v[i]);
     return used;
 }
+// PEANUTS(upstream-candidate) begin
 void nxin_stick_ex(float x, float y, float dz, float adz, int32_t *ox, int32_t *oy) {
     if (!(dz >= 0)) dz = 0; if (dz > 0.9f) dz = 0.9f;
     if (!(adz >= 0)) adz = 0; if (adz > 0.9f) adz = 0.9f;
@@ -112,6 +113,7 @@ void nxin_pad_out_ex(nxin_pad *p, float dz, float anti_l, float anti_r, uint64_t
 void nxin_pad_out(nxin_pad *p, float dz, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     nxin_pad_out_ex(p, dz, 0, 0, buttons, lx, ly, rx, ry);
 }
+// PEANUTS(upstream-candidate) end
 
 // ---------- On-screen controls ----------
 #define STICK_GRAB 1.4f   // a touch this close to a stick's centre (times its radius) takes it
