@@ -1,6 +1,6 @@
 # PEANUTS: the DM_VK_UBWC_RAWVIEW gate (#640)
 """DM_VK_UBWC_RAWVIEW (raw uint views of packed formats, uncompressed images, the compression-control extension) is off unless a profile's option turns it on:
-only Xenoblade Chronicles: Definitive Edition's profile has the option, and the sources read it with a default of 0 at every site."""
+only Xenoblade Chronicles: Definitive Edition and DOOM have the option (PEANUTS), and the sources read it with a default of 0 at every site."""
 import re
 import subprocess
 import unittest
@@ -8,16 +8,17 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 VK = REPO / 'dm/gfx/vk_android'
-XC = REPO / 'dm/games/0100FF500E34A000/game.tsv'
+RAWVIEW_PROFILES = ['dm/games/0100416004C00000/game.tsv', 'dm/games/0100FF500E34A000/game.tsv']   # PEANUTS: DOOM + Xenoblade
 
 
 class RawViewGate(unittest.TestCase):
-    def test_only_xc_profile_sets_it(self):
-        out = subprocess.run(['git', 'grep', '-l', 'DM_VK_UBWC_RAWVIEW', '--', 'dm/games/*/game.tsv'], cwd=REPO, capture_output=True, text=True).stdout.split()
-        self.assertEqual(out, ['dm/games/0100FF500E34A000/game.tsv'])
-        rows = XC.read_text(encoding='utf-8')
-        self.assertRegex(rows, r'(?m)^option\tDM_VK_UBWC_RAWVIEW\t[^\t]+\t[^\t]+\trestart$')
-        self.assertRegex(rows, r'(?m)^recommend\tany\toption\.DM_VK_UBWC_RAWVIEW=on$')
+    def test_only_xc_profile_sets_it(self):   # PEANUTS: DOOM (0100416004C00000) also sets DM_VK_UBWC_RAWVIEW
+        out = sorted(subprocess.run(['git', 'grep', '-l', 'DM_VK_UBWC_RAWVIEW', '--', 'dm/games/*/game.tsv'], cwd=REPO, capture_output=True, text=True).stdout.split())
+        self.assertEqual(out, RAWVIEW_PROFILES)
+        for rel in RAWVIEW_PROFILES:
+            rows = (REPO / rel).read_text(encoding='utf-8')
+            self.assertRegex(rows, r'(?m)^option\tDM_VK_UBWC_RAWVIEW\t[^\t]+\t[^\t]+\trestart$')
+            self.assertRegex(rows, r'(?m)^recommend\tany\toption\.DM_VK_UBWC_RAWVIEW=on$')
 
     def test_sources_default_off(self):
         tex = (VK / 'vka_tex.c').read_text(encoding='utf-8')
