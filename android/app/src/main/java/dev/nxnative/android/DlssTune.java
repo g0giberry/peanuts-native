@@ -66,6 +66,15 @@ final class DlssTune {
         }
     }
 
+    /** PEANUTS: map GameUpscaler.SHARPS (-1 Off, 1 Softer, 0.5 Soft, 0.25 Default, 0 Max) to SGSR EdgeSharpness (0..4, default 2.0) */
+    static float sgsrSharp(float rcasStop) {
+        if (rcasStop < 0f) return 1.0f;
+        if (rcasStop >= 0.9f) return 1.5f;
+        if (rcasStop >= 0.4f) return 1.75f;
+        if (rcasStop >= 0.1f) return 2.0f;
+        return 3.0f;
+    }
+
     /**
      * Every line of such a game: the stand-in's mode and sliders, then the present's scaling from the stored Upscaler choice (FSR 1 with its RCAS at screenSharp stops,
      * below 0 RCAS at strength 0: GameUpscaler.SHARPS), no DM_VK_NDSR
@@ -79,6 +88,7 @@ final class DlssTune {
         l.add("DM_VK_FSR_SHARP=" + screenSharp);
         l.add("DM_VK_PRESENT_NEAREST=" + (p == PRESENT_NEAREST ? 1 : 0));
         l.add("DM_VK_PRESENT_SGSR=" + (p == PRESENT_SGSR ? 1 : 0));   // PEANUTS
+        l.add("DM_VK_PRESENT_SGSR_SHARP=" + sgsrSharp(screenSharp));   // PEANUTS
         return l;
     }
     /** The host's lines for a clarity step and a sharpness index (FSR 3.1's RCAS strength is the step / 30: 0, 0.17, 0.33, 0.5, 0.67, 0.83, 1) */

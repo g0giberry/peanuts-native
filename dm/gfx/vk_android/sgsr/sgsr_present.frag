@@ -44,21 +44,23 @@
 // own l in 0..1 to the texture coordinate uv.xy + l * uv.zw (uv.w < 0: the texture is stored bottom-up). Qualcomm's configuration as in ../sgsr/ndsr_sgsr.comp:
 // OperationMode 1 (RGBA: green leads the edge test), UseEdgeDirection, EdgeThreshold 8/255, EdgeSharpness 2.0. The input is the game's display-encoded picture and
 // the target a UNORM swapchain image, so Qualcomm's clamp to 0..1 stays
-precision mediump float;
-precision highp int;
-layout(set = 0, binding = 0) uniform mediump sampler2D ps0;
+// PEANUTS begin: 32-bit float precision (avoids FP16 overflow in std = sumMean * sumMean -> inf -> 0 * inf = NaN),
+// crop-edge UV clamping, and tunable EdgeSharpness via pc.params.x (DM_VK_PRESENT_SGSR_SHARP)
+layout(set = 0, binding = 0) uniform sampler2D ps0;
 layout(push_constant) uniform P {
     ivec4 m; ivec2 t;
-    highp vec2 size;          // the letterbox in pixels (dw, dh)
-    highp vec4 uv;            // texture coordinates = uv.xy + l * uv.zw
-    highp vec4 ViewportInfo;  // 1 / texture width, 1 / texture height, texture width, texture height
+    vec2 size;          // the letterbox in pixels (dw, dh)
+    vec4 uv;            // texture coordinates = uv.xy + l * uv.zw
+    vec4 ViewportInfo;  // 1 / texture width, 1 / texture height, texture width, texture height
+    vec4 clamp_uv;      // (min_u, min_v, max_u, max_v) for textureLod crop clamp
+    vec4 gclamp_uv;     // (min_u, min_v, max_u, max_v) for textureGather crop clamp
+    vec4 params;        // (edgeSharpness, edgeThreshold, 0, 0)
 } pc;
 layout(location = 0) out vec4 o;
 
 #define OperationMode 1
 #define UseEdgeDirection
-#define EdgeThreshold 8.0/255.0
-#define EdgeSharpness 2.0
+// PEANUTS end
 
 float fastLanczos2(float x)
 {
@@ -97,28 +99,32 @@ vec2 edgeDirection(vec4 left, vec4 right)
 void main()
 {
 	ivec2 q = ivec2(gl_FragCoord.xy);
-	highp vec2 lp = vec2(q.x * pc.m.xy + q.y * pc.m.zw + pc.t) + 0.5;
-	highp vec2 in_TEXCOORD0 = pc.uv.xy + (lp / pc.size) * pc.uv.zw;
-	highp vec4 ViewportInfo = pc.ViewportInfo;
+	// PEANUTS begin: crop UV clamp, NaN-safe variance/sum guards, and tunable pc.params.x sharpness
+	vec2 lp = vec2(q.x * pc.m.xy + q.y * pc.m.zw + pc.t) + 0.5;
+	vec2 in_TEXCOORD0 = clamp(pc.uv.xy + (lp / pc.size) * pc.uv.zw, pc.clamp_uv.xy, pc.clamp_uv.zw);
+	vec4 ViewportInfo = pc.ViewportInfo;
 
 	vec4 color;
 	color.xyz = textureLod(ps0,in_TEXCOORD0.xy,0.0).xyz;
+	color.w = 0.0;
 
-	highp vec2 imgCoord = ((in_TEXCOORD0.xy*ViewportInfo.zw)+vec2(-0.5,0.5));
-	highp vec2 imgCoordPixel = floor(imgCoord);
-	highp vec2 coord = (imgCoordPixel*ViewportInfo.xy);
+	if (pc.params.x > 0.0)
+	{
+	vec2 imgCoord = ((in_TEXCOORD0.xy*ViewportInfo.zw)+vec2(-0.5,0.5));
+	vec2 imgCoordPixel = floor(imgCoord);
+	vec2 coord = (imgCoordPixel*ViewportInfo.xy);
 	vec2 pl = (imgCoord+(-imgCoordPixel));
-	vec4  left = textureGather(ps0,coord, OperationMode);
+	vec4  left = textureGather(ps0, clamp(coord, pc.gclamp_uv.xy, pc.gclamp_uv.zw), OperationMode);
 
 	float edgeVote = abs(left.z - left.y) + abs(color[OperationMode] - left.y)  + abs(color[OperationMode] - left.z) ;
-	if(edgeVote > EdgeThreshold)
+	if(edgeVote > pc.params.y)
 	{
 		coord.x += ViewportInfo.x;
 
-		vec4 right = textureGather(ps0,coord + vec2(ViewportInfo.x, 0.0), OperationMode);
+		vec4 right = textureGather(ps0, clamp(coord + vec2(ViewportInfo.x, 0.0), pc.gclamp_uv.xy, pc.gclamp_uv.zw), OperationMode);
 		vec4 upDown;
-		upDown.xy = textureGather(ps0,coord + vec2(0.0, -ViewportInfo.y),OperationMode).wz;
-		upDown.zw  = textureGather(ps0,coord+ vec2(0.0, ViewportInfo.y), OperationMode).yx;
+		upDown.xy = textureGather(ps0, clamp(coord + vec2(0.0, -ViewportInfo.y), pc.gclamp_uv.xy, pc.gclamp_uv.zw), OperationMode).wz;
+		upDown.zw  = textureGather(ps0, clamp(coord + vec2(0.0, ViewportInfo.y), pc.gclamp_uv.xy, pc.gclamp_uv.zw), OperationMode).yx;
 
 		float mean = (left.y+left.z+right.x+right.w)*0.25;
 		left = left - vec4(mean);
@@ -127,8 +133,9 @@ void main()
 		color.w =color[OperationMode] - mean;
 
 		float sum = (((((abs(left.x)+abs(left.y))+abs(left.z))+abs(left.w))+(((abs(right.x)+abs(right.y))+abs(right.z))+abs(right.w)))+(((abs(upDown.x)+abs(upDown.y))+abs(upDown.z))+abs(upDown.w)));
+		sum = max(sum, 1.0 / 1048576.0);
 		float sumMean = 1.014185e+01/sum;
-		float std = (sumMean*sumMean);
+		float std = min(sumMean*sumMean, 65504.0);
 
 		vec3 data = vec3(std, edgeDirection(left, right));
 		vec2 aWY = weightY(pl.x, pl.y+1.0, upDown.x,data);
@@ -144,10 +151,10 @@ void main()
 		aWY += weightY(pl.x-2.0, pl.y, right.z,data);
 		aWY += weightY(pl.x-1.0, pl.y, right.w,data);
 
-		float finalY = aWY.y/aWY.x;
+		float finalY = abs(aWY.x) > 1e-6 ? aWY.y/aWY.x : 0.0;
 		float maxY = max(max(left.y,left.z),max(right.x,right.w));
 		float minY = min(min(left.y,left.z),min(right.x,right.w));
-		float deltaY = clamp(EdgeSharpness*finalY, minY, maxY) -color.w;
+		float deltaY = clamp(pc.params.x*finalY, minY, maxY) -color.w;
 
 		//smooth high contrast input
 		deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
@@ -156,6 +163,8 @@ void main()
 		color.y = clamp((color.y+deltaY),0.0,1.0);
 		color.z = clamp((color.z+deltaY),0.0,1.0);
 	}
+	}
+	// PEANUTS end
 
 	o = vec4(color.xyz, 1.0);
 }

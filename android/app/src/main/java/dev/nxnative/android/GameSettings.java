@@ -210,8 +210,9 @@ final class GameSettings {
                 picture.add(new Ui.Setting(a, "✨", DlssTune.sharpTitle(dm), v -> dlssSharp(a, g, again)).value(dflt(GameUpscaler.ownDlssSharp(a, id), DlssTune.sharpName(GameUpscaler.dlssSharp(a, id)))).chevron(a).sub());
         } else {
             picture.add(track(recRows, Recommend.UPSCALER, new Ui.Setting(a, "🔍", "Upscaler", v -> upscaler(a, g, again)).value(shortName(GameUpscaler.MODES[GameUpscaler.mode(a, id)])).chevron(a)));
-            if (GameUpscaler.mode(a, id) == GameUpscaler.MODE_FSR)   // only with FSR 1 chosen
-                picture.add(new Ui.Setting(a, "✨", "FSR sharpness", v -> sharpness(a, g, again)).value(dflt(GameUpscaler.ownSharp(a, id), GameUpscaler.sharpName(a, id))).chevron(a).sub());
+            int um = GameUpscaler.mode(a, id);   // PEANUTS: sharpness applies to both FSR 1 and SGSR 1
+            if (GameUpscaler.hasSharp(um))   // PEANUTS
+                picture.add(new Ui.Setting(a, "✨", GameUpscaler.sharpTitle(um), v -> sharpness(a, g, again)).value(dflt(GameUpscaler.ownSharp(a, id), GameUpscaler.sharpName(a, id))).chevron(a).sub());   // PEANUTS
         }
         picture.add(new Ui.Setting(a, "📺", "Display", v -> display(a, g, again)).value(displayLabel(a, id)).chevron(a));   // PEANUTS: displayLabel (Fill)
         picture.add(new Ui.Setting(a, "📼", "CRT filter", v -> crt(a, g, again)).value(CrtFilter.label(CrtFilter.mode(a, id))).chevron(a));   // PEANUTS: CrtFilter
@@ -933,8 +934,8 @@ final class GameSettings {
                v -> GameUpscaler.mode(a, g.titleId, v), done);
     }
 
-    private static void sharpness(MainActivity a, Game g, Runnable done) {   // FSR's RCAS sharpening (GameUpscaler, DM_VK_NDSR_SHARP)
-        choose(a, "FSR sharpness · " + g.name, GameUpscaler.SHARP_NAMES, firstLabel(null, GameUpscaler.sharpName(GameUpscaler.sharp(a))), GameUpscaler.ownSharp(a, g.titleId),
+    private static void sharpness(MainActivity a, Game g, Runnable done) {   // FSR / SGSR sharpening (GameUpscaler, DM_VK_NDSR_SHARP / DM_VK_PRESENT_SGSR_SHARP)
+        choose(a, GameUpscaler.sharpTitle(GameUpscaler.mode(a, g.titleId)) + " \u00b7 " + g.name, GameUpscaler.SHARP_NAMES, firstLabel(null, GameUpscaler.sharpName(GameUpscaler.sharp(a))), GameUpscaler.ownSharp(a, g.titleId),   // PEANUTS
                GameUpscaler.sharpIndex(GameUpscaler.sharp(a, g.titleId)), v -> GameUpscaler.sharp(a, g.titleId, v == null ? null : GameUpscaler.SHARPS[v]), done);
     }
 

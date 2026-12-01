@@ -48,10 +48,11 @@ public final class PanelJvmTest {
         check(DlssTune.presentOf(4) == DlssTune.PRESENT_SGSR && DlssTune.presentOf(2) == DlssTune.PRESENT_FSR && DlssTune.presentOf(1) == DlssTune.PRESENT_BILINEAR
                 && DlssTune.presentOf(3) == DlssTune.PRESENT_BILINEAR && DlssTune.presentOf(0) == DlssTune.PRESENT_NEAREST, "presentOf");
         for (int c : new int[] {5, 9, -1}) check(DlssTune.presentOf(c) == DlssTune.PRESENT_SGSR && DlssTune.lines(0, 2, 3, c, 0.25f).equals(DlssTune.lines(0, 2, 3, 4, 0.25f)), "unknown stored choice " + c + ": as the default, SGSR 1");
-        check(DlssTune.lines(0, 2, 3, DlssTune.UPSCALER_DEFAULT, 0.25f).equals(java.util.List.of("DM_VK_DLSS=3", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1")),
+        check(DlssTune.sgsrSharp(-1f) == 1.0f && DlssTune.sgsrSharp(1f) == 1.5f && DlssTune.sgsrSharp(0.5f) == 1.75f && DlssTune.sgsrSharp(0.25f) == 2.0f && DlssTune.sgsrSharp(0f) == 3.0f, "sgsrSharp mapping");
+        check(DlssTune.lines(0, 2, 3, DlssTune.UPSCALER_DEFAULT, 0.25f).equals(java.util.List.of("DM_VK_DLSS=3", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1", "DM_VK_PRESENT_SGSR_SHARP=2.0")),
               "unset (the default SGSR 1): GSR 2 c2 / 15, present SGSR 1: " + DlssTune.lines(0, 2, 3, 4, 0.25f));
-        check(DlssTune.lines(1, 2, 3, 1, 0.25f).equals(java.util.List.of("DM_VK_DLSS=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0")), "FSR 1, present bilinear");
-        check(DlssTune.lines(2, 0, 0, 0, -1f).equals(java.util.List.of("DM_VK_DLSS=1", "DM_VK_GSR2_CLARITY=0", "DM_VK_DLSS_SHARP=0", "DM_VK_FSR3_SHARP=0.00", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=-1.0", "DM_VK_PRESENT_NEAREST=1", "DM_VK_PRESENT_SGSR=0")), "bilinear, present nearest");
+        check(DlssTune.lines(1, 2, 3, 1, 0.25f).equals(java.util.List.of("DM_VK_DLSS=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0", "DM_VK_PRESENT_SGSR_SHARP=2.0")), "FSR 1, present bilinear");
+        check(DlssTune.lines(2, 0, 0, 0, -1f).equals(java.util.List.of("DM_VK_DLSS=1", "DM_VK_GSR2_CLARITY=0", "DM_VK_DLSS_SHARP=0", "DM_VK_FSR3_SHARP=0.00", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=-1.0", "DM_VK_PRESENT_NEAREST=1", "DM_VK_PRESENT_SGSR=0", "DM_VK_PRESENT_SGSR_SHARP=1.0")), "bilinear, present nearest");
         // PEANUTS end
         check(DlssTune.lines(9, 9, 9, 9, 0.25f).equals(DlssTune.lines(0, 2, 3, 4, 0.25f)), "out of range: the defaults");
         for (int c = -1; c < 7; c++) for (String l : DlssTune.lines(0, 2, 3, c, 0.25f)) check(!l.startsWith("DM_VK_NDSR"), "no NDSR line");

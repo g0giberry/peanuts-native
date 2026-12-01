@@ -708,6 +708,7 @@ DM_VK_PRESENT_NEAREST	developer	Performance			text			both
 DM_VK_PRESENT_OWNFMT	developer	Diagnostics			text			both						
 DM_VK_PRESENT_PREWAIT	developer	Diagnostics			text			both						
 DM_VK_PRESENT_SGSR	developer	Graphics			text			both						
+DM_VK_PRESENT_SGSR_SHARP	developer	Performance			text			both						
 DM_VK_PRESENT_TRACE	developer	Diagnostics			text			both						
 DM_VK_PRETRANSFORM	developer	Graphics			text			both						
 DM_VK_PREWARM	developer	Graphics			text		4 threads; 0 (off) with Qualcomm's driver before 512.800	both						
