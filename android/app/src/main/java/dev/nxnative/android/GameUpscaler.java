@@ -107,14 +107,18 @@ final class GameUpscaler {
     }
 
     /**
-     * Whether the in-game panel shows the rows: only for a game whose neural upscaler network the host can replace (it says so once the network has run: Native.ndsrStatus),
-     * remembered per game (ndsr_seen) so that the rows are there from the next start's first screens on, before the network's first frame. A host that cannot say: always
+     * Whether the in-game panel shows the rows: for a game whose neural upscaler network the host can replace (Native.ndsrStatus / ndsr_seen),
+     * or whenever the presented picture is smaller than its display rectangle (Native.presentUpscale).
      */
-    static boolean shown(Context c, String titleId) {
+    static boolean ndsrShown(Context c, String titleId) {
         int st = Native.ndsrStatus();
         String k = Prefs.gameKey("ndsr_seen", titleId);
         if (st > 0 && !Prefs.of(c).getBoolean(k, false)) Prefs.of(c).edit().putBoolean(k, true).apply();
         return st != 0 || Prefs.of(c).getBoolean(k, false);
+    }
+
+    static boolean shown(Context c, String titleId) {
+        return ndsrShown(c, titleId) || Native.presentUpscale() > 0;   // PEANUTS: show whenever the game window is smaller than the display
     }
 
     /** The in-game panel's rows: the upscaler, and FSR's sharpness while FSR 1 is the choice; each applied at once (the same per-game choice as Game settings › Upscaler). A game on the DLSS stand-in gets dlssRows instead */

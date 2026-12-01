@@ -32,6 +32,10 @@
 __attribute__((weak)) void dm_guest_frame_tick(void) {}
 __attribute__((weak)) void peanuts_tick(void);   // PEANUTS: absent in a build without dm/peanuts
 __attribute__((weak)) int peanuts_ovl_corner(int slot, int dflt);   // PEANUTS: the stats block's corner chosen in the launcher (dm/peanuts/peanuts_graph.c); absent in a build without dm/peanuts
+// PEANUTS begin: whether the presented picture is smaller than its display rectangle (Native.presentUpscale, GameUpscaler.shown)
+static _Atomic int g_present_upscale;
+__attribute__((visibility("default"))) int nxhost_present_upscale(void) { return atomic_load_explicit(&g_present_upscale, memory_order_relaxed); }
+// PEANUTS end
 
 // ---------- The window ----------
 #include "vka_guest_wsi.h"  // PEANUTS: the guest swapchain may reference the window without an NVN present thread.
@@ -978,6 +982,7 @@ static int present_one(const pq_item *it) {
     int fw = cw; { const char *pa = getenv("DM_VK_PICTURE_ASPECT"); int aw = 0, ah = 0; if (pa && sscanf(pa, "%d:%d", &aw, &ah) == 2 && aw > 0 && ah > 0) fw = (int)((long)ch * aw / ah); }
     int fr[4]; vka_fit_rect(ew, eh, fw, ch, stretch_wanted(), picture_size(), g_place_x, g_place_y, fr);
     int dx = fr[0], dy = fr[1], dw = fr[2], dh = fr[3];
+    atomic_store_explicit(&g_present_upscale, (dw > cw || dh > ch) ? 1 : 0, memory_order_relaxed);   // PEANUTS
     static VkFormat s_last_fmt; static VkFormatProperties s_last_fp;
     VkFormatProperties fp = {0};
     if (im) {
