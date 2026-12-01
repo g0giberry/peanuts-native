@@ -5534,6 +5534,7 @@ step failed on a missing `gen/dav1d/libdav1d.a`.
 | `scripts/build_ipa_from_nsp.py` | 1 | `gen/dav1d/libdav1d.a` in the first `make` | `# PEANUTS(upstream-candidate):` |
 
 Upstream candidate: yes.
+
 ## Hades II: the 1.0 update v655360 (2026-12-01)
 
 Hades II (`0100A00019DE0000`) came from upstream with its base game v0 only. The 1.0 update (v655360, 1.0.141667) keeps 55 of v0's 88 shaders and adds none, so the union tables are v0's as they are.
@@ -5546,3 +5547,14 @@ Hades II (`0100A00019DE0000`) came from upstream with its base game v0 only. The
 | `docs/agents/game-patches.md` | generated | Hades II's frame rate rows in the index (`dm/tools/docs_patches.py`) | generated page |
 
 Upstream candidate: yes (a profile row and a data file).
+
+### id Tech 6 shader splitter (2026-12-01)
+
+Adds the id Tech 6 `\x05SER` `.index`/`.pindex` + `.resources`/`.patch` archive reader (`idtech6_jobs`, `idtech6_shaders`) to `dm/gfx/tools/shader_split.py` with synthetic unit tests.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/tools/shader_split.py` | 4 | id Tech 6 `\x05SER` reader (`idtech6_jobs`, `idtech6_shaders`, `scan_file_in`, `scan_jobs`) | `PEANUTS(upstream-candidate)` |
+| `dm/tools/tests/test_split_idtech6.py` | new | Synthetic `\x05SER` index/patch unit tests | `PEANUTS:` |
+
+Upstream candidate: yes (`shader_split.py` reader + test).
