@@ -715,6 +715,11 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_drsSet(JNIEnv *env, jcla
 #pragma weak nxhost_ndsr_status
 int nxhost_ndsr_status(void);   // vka_draw.c
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_ndsrStatus(JNIEnv *env, jclass cls) { (void)env; (void)cls; return nxhost_ndsr_status ? nxhost_ndsr_status() : -1; }
+// PEANUTS begin: whether the presented picture is smaller than its display rectangle (vka_present.c)
+#pragma weak nxhost_present_upscale
+int nxhost_present_upscale(void);
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_presentUpscale(JNIEnv *env, jclass cls) { (void)env; (void)cls; return nxhost_present_upscale ? nxhost_present_upscale() : -1; }
+// PEANUTS end
 // PEANUTS: startup shader progress
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_prewarmSkip(JNIEnv *env, jclass cls) { (void)env; (void)cls; if (nxhost_prewarm_skip) nxhost_prewarm_skip(); }   // PEANUTS
 JNIEXPORT jlong JNICALL Java_dev_nxnative_android_Native_prewarmProgress(JNIEnv *env, jclass cls) {

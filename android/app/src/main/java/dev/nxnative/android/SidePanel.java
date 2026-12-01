@@ -41,6 +41,7 @@ final class SidePanel extends FrameLayout {
     private TextView fpsNow, lsfgNow;
     private RadioGroup caps;
     private boolean open;
+    private boolean upscalerShown;   // PEANUTS: rebuild Performance tab when present-path upscaling becomes active or inactive
     private final Runnable tick = this::refresh;
 
     // The tabs: each a builder of its own (build); Performance's rows refresh twice a second while it shows
@@ -482,7 +483,8 @@ final class SidePanel extends FrameLayout {
         }
         fpsNow = note("");
         boolean simple = Prefs.simpleRes(act, game());   // a game with Resolution presets, tester rows off: no Upscaler or Dynamic resolution here (Settings › Help › Tester settings)
-        if (!simple && (Prefs.dlssGame(game()) || GameUpscaler.shown(act, game()))) {   // right under the frame rate cap: the Upscaler (the game's own upscaler and the window's scaling to the screen), for games whose network it replaces; for a game on the DLSS stand-in (no network to replace), the stand-in's modes with Motion clarity / sharpness
+        upscalerShown = !simple && (Prefs.dlssGame(game()) || GameUpscaler.shown(act, game()));   // PEANUTS: track whether Upscaler rows were built
+        if (upscalerShown) {   // right under the frame rate cap: the Upscaler (the game's own upscaler and the window's scaling to the screen), for games whose network it replaces; for a game on the DLSS stand-in (no network to replace), the stand-in's modes with Motion clarity / sharpness
             GameUpscaler.rows(act, game(), box);
             note(dev.peanuts.smooth.DevView.panel(act, act instanceof GameActivity && ((GameActivity) act).live() ? "Applies from the next frame, kept for this game (the same setting as Game settings › Upscaler)."
                     : "Applies at the next start (this run takes no live changes: DM_CTL is off)."));   // PEANUTS: Developer view off: player words (DevView.panel)
@@ -956,6 +958,10 @@ final class SidePanel extends FrameLayout {
             fpsNow.setText(dev.peanuts.smooth.DevView.panel(act, s));   // PEANUTS: Developer view off: player words
         }
         if (lsfgNow != null) { String st = Native.frameGenStatus(); int sp = st.indexOf(' '); lsfgNow.setText(dev.peanuts.smooth.DevView.frameGen(act, st, "Now: " + (sp > 0 ? st.substring(sp + 1) : st))); }   // PEANUTS: Developer view off: the state in player words
+        // PEANUTS begin: show or hide Upscaler rows live when the game window becomes smaller than the display (or stops)
+        boolean wantUp = !Prefs.simpleRes(act, game()) && (Prefs.dlssGame(game()) || GameUpscaler.shown(act, game()));
+        if (wantUp != upscalerShown) { View fv = findFocus(); restyle(fv != null && fv.getId() != View.NO_ID ? fv.getId() : 0); return; }
+        // PEANUTS end
         removeCallbacks(tick);   // a change calls refresh too: one loop, not one more per change
         postDelayed(tick, 500);
     }

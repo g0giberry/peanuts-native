@@ -114,7 +114,7 @@ final class GameUpscaler {
         int st = Native.ndsrStatus();
         String k = Prefs.gameKey("ndsr_seen", titleId);
         if (st > 0 && !Prefs.of(c).getBoolean(k, false)) Prefs.of(c).edit().putBoolean(k, true).apply();
-        return st != 0 || Prefs.of(c).getBoolean(k, false);
+        return st != 0 || Prefs.of(c).getBoolean(k, false) || Native.presentUpscale() > 0;   // PEANUTS: show whenever the game window is smaller than the display
     }
 
     /** The in-game panel's rows: the upscaler, and FSR's sharpness while FSR 1 is the choice; each applied at once (the same per-game choice as Game settings › Upscaler). A game on the DLSS stand-in gets dlssRows instead */
