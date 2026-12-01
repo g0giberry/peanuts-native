@@ -54,6 +54,7 @@
 #   - HVP (Blobfish's Godot 3.6 builds, Brotato): {code length, control length, code area, control section} records in the SERZ shader packages (.zfx) of boot.hvp (LZO1X entries),
 #       vertex i paired with pixel i, see hvp.py and hvp_shaders   PEANUTS
 #   - YCD (Yacht Club Games, Mina the Hollower): {control length, code length, control section, code area} members of the .pak.yc member tables, paired by the shader.db member, see ycd.py and ycd_shaders   PEANUTS
+#   - id Tech 6 (DOOM): GLSLC outputs in generated/nx/*.sb entries (raw deflate) of .resources / .patch archives indexed by \x05SER .index / .pindex files, see idtech6_jobs and idtech6_shaders   PEANUTS(upstream-candidate)
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -1376,6 +1377,87 @@ def ttdat_shaders(path, rel, ents, out):
             try: d = ttdat.read(path, e, f)
             except ValueError as x: print(f'[RED] /{rel}/{e[0]}: {x}; not scanned', flush=True); continue
             scan_blob(d, f'/{rel}/{e[0]}', out)
+
+# PEANUTS(upstream-candidate) begin: id Tech 6 \x05SER .index / .pindex + .resources / .patch archives (DOOM).
+IDTECH6_SER = b'\x05SER'
+_ID6_IDX_RE = re.compile(r'^(.*?)(?:_(\d+)\.pindex|\.pindex|\.index)$')
+
+def _id6_parse_index(d):
+    """Parse an id Tech 6 \x05SER index buffer -> [(epath, off, sz, csz)] or raise ValueError on truncation/malformed data."""
+    if len(d) < 36 or d[:4] != IDTECH6_SER or struct.unpack_from('>I', d, 4)[0] != len(d) - 32:
+        raise ValueError('not a valid \\x05SER index')
+    count = struct.unpack_from('>I', d, 32)[0]
+    pos = 36
+    entries = []
+    for _ in range(count):
+        if pos + 8 > len(d): raise ValueError(f'truncated \\x05SER entry at {pos}')
+        pos += 4
+        l1 = struct.unpack_from('<I', d, pos)[0]; pos += 4 + l1
+        if pos + 4 > len(d): raise ValueError(f'truncated \\x05SER string 2 at {pos}')
+        l2 = struct.unpack_from('<I', d, pos)[0]; pos += 4 + l2
+        if pos + 4 > len(d): raise ValueError(f'truncated \\x05SER string 3 at {pos}')
+        l3 = struct.unpack_from('<I', d, pos)[0]; pos += 4
+        if pos + l3 + 21 > len(d): raise ValueError(f'truncated \\x05SER path/meta at {pos}')
+        epath = d[pos:pos + l3].decode('latin1'); pos += l3
+        off, sz, csz, _, pnum = struct.unpack_from('>QIIIB', d, pos); pos += 21
+        entries.append((epath, off, sz, csz, pnum))
+    if pos != len(d): raise ValueError(f'unexpected \\x05SER index length {pos} != {len(d)}')
+    return entries
+
+def idtech6_jobs(files, parts=64):
+    """id Tech 6 resource archives (DOOM: base/gameresources.resources + .patch/_002.patch/_003.patch, indexed by \x05SER .index / .pindex). Reads the newest index of
+    each group, selects *.sb shader bundles, and splits each archive's entries into up to parts jobs. -> (jobs, taken paths)"""
+    by_rel = {r: (p, r) for p, r in files}
+    groups = {}
+    for p, r in files:
+        m = _ID6_IDX_RE.match(r)
+        if not m: continue
+        prefix, num = m.group(1), m.group(2)
+        ver = int(num) if num is not None else (1 if r.endswith('.pindex') else 0)
+        groups.setdefault(prefix, []).append((ver, p, r))
+    jobs, taken = [], set()
+    for prefix, idxs in groups.items():
+        data_re = re.compile(r'^' + re.escape(prefix) + r'(?:\.resources|\.patch|_(\d+)\.patch)$')
+        data_files = {}
+        for r, pr in by_rel.items():
+            m = data_re.match(r)
+            if not m: continue
+            pnum = int(m.group(1)) if m.group(1) is not None else (1 if r.endswith('.patch') else 0)
+            data_files[pnum] = pr
+        if not data_files: continue
+        _, ip, ir = max(idxs, key=lambda x: x[0])
+        with open(ip, 'rb') as f: d = f.read()
+        if len(d) < 4 or d[:4] != IDTECH6_SER: continue
+        try: parsed = _id6_parse_index(d)
+        except ValueError as x: print(f'[RED] /{ir}: {x}; not scanned', flush=True); continue
+        by_data = {}
+        for epath, off, sz, csz, pnum in parsed:
+            if epath.endswith('.sb') and sz > 0 and pnum in data_files:
+                by_data.setdefault(data_files[pnum], []).append((epath, off, sz, csz))
+        for _, ip2, _ in idxs: taken.add(ip2)
+        for dp, _ in data_files.values(): taken.add(dp)
+        for (dp, dr), ents in sorted(by_data.items()):
+            ents.sort(key=lambda e: e[1])
+            step = max(sum(e[3] for e in ents) / parts, 1)
+            cur, acc = [], 0
+            for e in ents:
+                cur.append(e); acc += e[3]
+                if acc >= step: jobs.append((dp, dr, (IDTECH6_SER, tuple(cur)))); cur, acc = [], 0
+            if cur: jobs.append((dp, dr, (IDTECH6_SER, tuple(cur))))
+    return jobs, taken
+
+def idtech6_shaders(path, rel, ents, out):
+    """A range of id Tech 6 .sb shader bundles from a .resources / .patch archive, raw-deflate decompressed when csz != sz and scanned as GLSLC outputs."""
+    with open(path, 'rb') as f:
+        for nm, off, sz, csz in ents:
+            f.seek(off); raw = f.read(csz)
+            if len(raw) != csz:
+                print(f'[RED] /{rel}#{nm}: short read {len(raw)} != {csz}; not scanned', flush=True); continue
+            try: dec = zlib.decompressobj(-15).decompress(raw) if csz != sz else raw
+            except zlib.error as x:
+                print(f'[RED] /{rel}#{nm}: {x}; not scanned', flush=True); continue
+            out += glslc_shaders(dec, f'/{rel}#{nm}', need=False)
+# PEANUTS(upstream-candidate) end
 
 # PEANUTS: Split Diablo III packages by byte range.
 D3CPK = b'D3CPK'   # job tag of a Diablo III package's byte range (d3cpk_jobs)
@@ -4317,6 +4399,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == TTDAT:   # PEANUTS: files of a TT Games DAT archive (ttdat_jobs)
         ttdat_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == IDTECH6_SER:   # PEANUTS(upstream-candidate): id Tech 6 .resources/.patch .sb shader bundles (idtech6_jobs)
+        idtech6_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] == CPK:   # entries of a CRI CPK (cpk_jobs)
         cpk_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -5200,9 +5285,10 @@ def scan_jobs(files, want=None, mains=(), nros=()):
     pd_jobs, pdats = pdat_jobs(by_head)
     mv_jobs, mvgls = mvgl_jobs(by_head)   # PEANUTS: Digimon Story Time Stranger's 64-bit MVGL archives
     tt_jobs, tts = ttdat_jobs(by_head)   # PEANUTS: LEGO CITY UNDERCOVER's TT Games DAT archives
+    id6_jobs, id6s = idtech6_jobs(files)   # PEANUTS(upstream-candidate): id Tech 6 .resources/.patch archives (DOOM)
     # PEANUTS: Schedule package ranges alongside other split jobs.
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs   # PEANUTS: + mv_jobs, + tt_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts]   # PEANUTS: and mvgls, and tts
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs + id6_jobs   # PEANUTS: + mv_jobs, + tt_jobs, + id6_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts and p not in id6s]   # PEANUTS: and mvgls, and tts, and id6s
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
     return big, files
 
