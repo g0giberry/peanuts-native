@@ -152,7 +152,7 @@ and needs nothing. **LSFG** needs your own `Lossless.dll` from Lossless Scaling,
 chooses the file by hand. The quick menu's **Performance** tab has the same rows while you play, and switches the generator at once.
 
 **Upscaler** (Settings › Graphics, and the game's **Graphics** area) is how the game's picture is scaled up to the screen: **Nearest neighbor**,
-**Bilinear**, **FSR 1**, **Native** or **SGSR 1** (the default). FSR and SGSR also sharpen it; with **FSR 1**, **FSR sharpness** sets how much.
+**Bilinear**, **FSR 1**, **Native** or **SGSR 1** (the default). FSR and SGSR also sharpen it; **Sharpness** (labelled **FSR sharpness** under FSR 1) sets how much.
 It changes at once in a running game. A game whose own upscaler the app replaces offers that game's choices instead (**GSR 2**, **FSR 1**,
 **Bilinear**, **FSR 3.1**, with their own sharpness rows).
 

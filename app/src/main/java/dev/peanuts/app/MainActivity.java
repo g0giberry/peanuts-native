@@ -392,8 +392,8 @@ public final class MainActivity extends Activity {
         // the Xbox button label swap row is removed (owner 2026-11-26; Prefs.dropXboxSwap)
         upsRow = new Ui.Setting(this, "🔍", "Upscaler", v -> pick("Upscaler", GameUpscaler.MODES, GameUpscaler.mode(this), w -> GameUpscaler.modeDefault(this, w))).chevron(this);
         perf.addView(upsRow.view);
-        sharpRow = new Ui.Setting(this, "✨", "FSR sharpness", v -> pick("FSR sharpness", GameUpscaler.SHARP_NAMES, GameUpscaler.sharpIndex(GameUpscaler.sharp(this)),
-                w -> GameUpscaler.sharpDefault(this, GameUpscaler.SHARPS[w]))).chevron(this);
+        sharpRow = new Ui.Setting(this, "✨", "Sharpness", v -> pick("Sharpness", GameUpscaler.SHARP_NAMES, GameUpscaler.sharpIndex(GameUpscaler.sharp(this)),
+                w -> GameUpscaler.sharpDefault(this, GameUpscaler.SHARPS[w]))).chevron(this);   // applies to both FSR 1 and SGSR 1
         perf.addView(sharpRow.view);
         Ui.Setting crt = new Ui.Setting(this, "📼", "CRT filter", null).chevron(this);   // the default for every game (CrtFilter)
         crt.view.setOnClickListener(v -> new dev.peanuts.ui.Sheet(this).setTitle("CRT filter")
@@ -530,7 +530,7 @@ public final class MainActivity extends Activity {
         capRow.value(capLabel(Prefs.fpsCap(this)));
         upsRow.value(GameUpscaler.MODES[GameUpscaler.mode(this)]);
         sharpRow.value(GameUpscaler.sharpName(GameUpscaler.sharp(this)));
-        sharpRow.view.setVisibility(GameUpscaler.mode(this) == GameUpscaler.MODE_FSR ? View.VISIBLE : View.GONE);
+        sharpRow.view.setVisibility(GameUpscaler.hasSharp(GameUpscaler.mode(this)) ? View.VISIBLE : View.GONE);   // show for both FSR 1 and SGSR 1
         drsRow.value(Prefs.DRS_NAMES[Prefs.drs(this)]);
         lsfgRow.value(!BuildConfig.NX_LSFG ? "Not in this build" : Lsfg.summary(this, null));   // Lsfg.summary: the generator with its multiplier or target, or that LSFG needs the DLL
         fgOptionsRow.view.setVisibility(BuildConfig.NX_LSFG && Lsfg.on(this) ? View.VISIBLE : View.GONE);   // as FSR sharpness under the Upscaler: only while a generator is chosen
