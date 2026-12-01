@@ -240,14 +240,39 @@ int vka_static(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
 static PFN_vkCreateShaderModule g_csm_next; static PFN_vkDestroyShaderModule g_dsm_next;
 typedef struct { VkShaderModule early, late; int kind; } pfb_twin;
 static pfb_twin *g_tw; static size_t g_ntw, g_twcap; static pthread_mutex_t g_twmu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind;
+static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind, g_ez_mods;   // PEANUTS(upstream-candidate): g_ez_mods
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     unsigned fl = vka_tex_pfb_flags();
-    if (!fl || !ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
+    int ez_on = VKA_ENV("DM_VK_EARLY_Z", 1);   // PEANUTS(upstream-candidate)
+    if ((!fl && !ez_on) || !ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
     size_t on = 0; int sites = 0, kind = 0; char err[200] = "";
-    uint32_t *o = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err);
+    unsigned pfb_fl = fl | (ez_on ? VKA_PFB_EARLY_MEM : 0u);   // PEANUTS(upstream-candidate)
+    uint32_t *o = fl ? vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, pfb_fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err) : NULL;
     if (!o) {
         if (err[0]) { uint64_t n = atomic_fetch_add(&g_pfb_blind, 1); if (n < 8) VRED("texture pool reads: a module's pool reads report nothing (%s): a texture it alone reads through the pool is not made", err); }
+        // PEANUTS(upstream-candidate): memory-writing fragment shaders (e.g. VT feedback imageStore) without pool reads also get EarlyFragmentTests + a late twin
+        if (ez_on) {
+            uint32_t *ez = vka_spv_early_z(ci->pCode, ci->codeSize / 4, DMSH_VK_SPEC_ALPHA_FUNC, &on, &kind, err, sizeof err);
+            if (ez) {
+                VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = on * 4; c2.pCode = ez;
+                VkResult r = g_csm_next(d, &c2, a, m);
+                free(ez);
+                if (r) return r;
+                VkShaderModule lm = VK_NULL_HANDLE;
+                if (g_csm_next(d, ci, a, &lm)) lm = VK_NULL_HANDLE;
+                pthread_mutex_lock(&g_twmu);
+                if (lm && g_ntw == g_twcap) { size_t nc = g_twcap ? 2 * g_twcap : 256; pfb_twin *n = realloc(g_tw, nc * sizeof *n); if (n) { g_tw = n; g_twcap = nc; } }
+                if (lm && g_ntw < g_twcap) { g_tw[g_ntw++] = (pfb_twin){*m, lm, kind}; lm = VK_NULL_HANDLE; }
+                pthread_mutex_unlock(&g_twmu);
+                if (lm) {
+                    g_dsm_next(d, lm, a); g_dsm_next(d, *m, a); *m = VK_NULL_HANDLE;
+                    return g_csm_next(d, ci, a, m);
+                }
+                uint64_t ne = atomic_fetch_add(&g_ez_mods, 1) + 1;
+                if (ne == 1 || !(ne & (ne - 1))) VLOG("early depth tests (memory-writing pixel shaders): %llu modules given early tests with a late twin (DM_VK_EARLY_Z=0 off)", (unsigned long long)ne);
+                return r;
+            }
+        }
         return g_csm_next(d, ci, a, m);
     }
     VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = on * 4; c2.pCode = o;
@@ -257,7 +282,7 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
     uint64_t nm = atomic_fetch_add(&g_pfb_mods, 1) + 1; atomic_fetch_add(&g_pfb_sites, (uint64_t)sites);
     if (kind) {   // the twin without EarlyFragmentTests
         atomic_fetch_add(&g_pfb_early, 1);
-        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY,
+        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)(VKA_PFB_EARLY | VKA_PFB_EARLY_MEM),   // PEANUTS(upstream-candidate)
                                                             DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
         VkShaderModule lm = VK_NULL_HANDLE;
         if (l) { c2.codeSize = ln * 4; c2.pCode = l; if (g_csm_next(d, &c2, a, &lm)) lm = VK_NULL_HANDLE; free(l); }

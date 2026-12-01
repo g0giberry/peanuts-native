@@ -773,6 +773,138 @@ int main(void) {
         }
     }
     // PEANUTS end
+    // PEANUTS begin: vka_spv_early_z & VKA_PFB_EARLY_MEM: EarlyFragmentTests on memory-writing fragment shaders
+    {
+        // Minimal valid SPIR-V 1.3 fragment shader writing an Rgba8 storage image (OpImageWrite).
+        // IDs: 1=ep, 2=img, 3=void, 4=fn, 5=f32, 6=i32, 7=v2i32, 8=v4f32, 9=img_t, 10=pimg_t, 11=coord, 12=val, 13=lbl, 14=ld, 15=spec(optional), 16=b_t, 17=cond
+        static const uint32_t EZ_BASE[] = {
+            0x07230203, 0x00010300, 0x0008000b, 18, 0,
+            2u << 16 | 17, 1,                                // OpCapability Shader
+            3u << 16 | 14, 0, 1,                             // OpMemoryModel Logical GLSL450
+            5u << 16 | 15, 4, 1, 0x6e69616d, 0,              // OpEntryPoint Fragment %1 "main"
+            3u << 16 | 16, 1, 7,                             // OpExecutionMode %1 OriginUpperLeft
+            4u << 16 | 71, 2, 34, 0,                         // OpDecorate %2 DescriptorSet 0
+            4u << 16 | 71, 2, 33, 0,                         // OpDecorate %2 Binding 0
+            2u << 16 | 19, 3,                                // OpTypeVoid
+            3u << 16 | 33, 4, 3,                             // OpTypeFunction %3 %3
+            3u << 16 | 22, 5, 32,                            // OpTypeFloat %5 32
+            4u << 16 | 21, 6, 32, 1,                         // OpTypeInt %6 32 1
+            4u << 16 | 23, 7, 6, 2,                          // OpTypeVector %7 %6 2
+            4u << 16 | 23, 8, 5, 4,                          // OpTypeVector %8 %5 4
+            9u << 16 | 25, 9, 5, 1, 0, 0, 0, 2, 4,           // OpTypeImage %9 %5 2D 0 0 0 2 Rgba8
+            4u << 16 | 32, 10, 0, 9,                         // OpTypePointer %10 UniformConstant %9
+            4u << 16 | 59, 10, 2, 0,                         // %2 = OpVariable %10 UniformConstant
+            3u << 16 | 46, 7, 11,                            // %11 = OpConstantNull %7
+            3u << 16 | 46, 8, 12,                            // %12 = OpConstantNull %8
+            5u << 16 | 54, 3, 1, 0, 4,                       // %1 = OpFunction %3 None %4
+            2u << 16 | 248, 13,                              // %13 = OpLabel
+            4u << 16 | 61, 9, 14, 2,                         // %14 = OpLoad %9 %2
+            4u << 16 | 99, 14, 11, 12,                       // OpImageWrite %14 %11 %12
+            1u << 16 | 253,                                  // OpReturn
+            1u << 16 | 56,                                   // OpFunctionEnd
+        };
+        size_t en = sizeof EZ_BASE / 4, eon = 0; int early = 0; err[0] = 0;
+        uint32_t *ez = vka_spv_early_z(EZ_BASE, en, 1, &eon, &early, err, sizeof err);
+        CHECK(ez && early == 1 && eon == en + 3, "early_z: imageStore FS gets EarlyFragmentTests (early=%d, err=%s)", early, err);
+        if (ez) {
+            CHECK(count_op(ez, eon, 16) == count_op(EZ_BASE, en, 16) + 1, "early_z: one OpExecutionMode added");
+            if (val) CHECK(validate(ez, eon, "early_z imageStore"), "early_z imageStore valid");
+            free(ez);
+        }
+        // Already has EarlyFragmentTests: untouched
+        uint32_t ez_has[sizeof EZ_BASE / 4]; memcpy(ez_has, EZ_BASE, sizeof EZ_BASE);
+        ez_has[17] = 9; /* replace OriginUpperLeft (7) with EarlyFragmentTests (9) */
+        CHECK(!vka_spv_early_z(ez_has, en, 1, &eon, &early, err, sizeof err) && !early, "early_z: already EarlyFragmentTests left alone");
+
+        // DepthReplacing execution mode (12): untouched
+        uint32_t ez_depth[sizeof EZ_BASE / 4]; memcpy(ez_depth, EZ_BASE, sizeof EZ_BASE);
+        ez_depth[17] = 12; /* DepthReplacing */
+        CHECK(!vka_spv_early_z(ez_depth, en, 1, &eon, &early, err, sizeof err) && !early, "early_z: DepthReplacing left alone");
+
+        // Fragment interlock execution mode (5366): untouched
+        uint32_t ez_ilk[sizeof EZ_BASE / 4]; memcpy(ez_ilk, EZ_BASE, sizeof EZ_BASE);
+        ez_ilk[17] = 5366; /* PixelInterlockOrderedEXT */
+        CHECK(!vka_spv_early_z(ez_ilk, en, 1, &eon, &early, err, sizeof err) && !early, "early_z: fragment interlock left alone");
+
+        // Non-memory-writing FS (SPV_TRI_FRAG): untouched by vka_spv_early_z
+        CHECK(!vka_spv_early_z(SPV_TRI_FRAG, sizeof SPV_TRI_FRAG / 4, 1, &eon, &early, err, sizeof err) && !early, "early_z: no memory writes left alone");
+
+        // OpKill without alpha_spec: untouched
+        uint32_t ez_kill[sizeof EZ_BASE / 4 + 1];
+        memcpy(ez_kill, EZ_BASE, (en - 2) * 4);
+        ez_kill[en - 2] = 1u << 16 | 252; /* OpKill */
+        ez_kill[en - 1] = 1u << 16 | 253; /* OpReturn */
+        ez_kill[en] = 1u << 16 | 56;      /* OpFunctionEnd */
+        CHECK(!vka_spv_early_z(ez_kill, en + 1, 1, &eon, &early, err, sizeof err) && !early, "early_z: OpKill without alpha_spec left alone");
+
+        // OpKill with SpecId 1: kind == 2 (early with late twin when alpha test is on)
+        uint32_t ez_alpha[sizeof EZ_BASE / 4 + 8];
+        memcpy(ez_alpha, EZ_BASE, 18 * 4);
+        ez_alpha[18] = 4u << 16 | 71; ez_alpha[19] = 15; ez_alpha[20] = 1; ez_alpha[21] = 1; /* OpDecorate %15 SpecId 1 */
+        memcpy(ez_alpha + 22, EZ_BASE + 18, 51 * 4);
+        ez_alpha[73] = 4u << 16 | 50; ez_alpha[74] = 6; ez_alpha[75] = 15; ez_alpha[76] = 0; /* %15 = OpSpecConstant %6 0 */
+        memcpy(ez_alpha + 77, EZ_BASE + 69, (en - 69 - 2) * 4);
+        size_t tail = en + 8 - 2;
+        ez_alpha[tail] = 1u << 16 | 252;     /* OpKill (block terminator) */
+        ez_alpha[tail + 1] = 1u << 16 | 56;  /* OpFunctionEnd */
+        ez = vka_spv_early_z(ez_alpha, en + 8, 1, &eon, &early, err, sizeof err);
+        CHECK(ez && early == 2, "early_z: OpKill with alpha_spec gets kind=2 (early=%d)", early);
+        if (ez) {
+            if (val) CHECK(validate(ez, eon, "early_z alpha_spec"), "early_z alpha_spec valid");
+            free(ez);
+        }
+
+        // Pool-reading + OpImageWrite FS: VKA_PFB_EARLY alone keeps late tests (early == 0), while VKA_PFB_EARLY | VKA_PFB_EARLY_MEM enables early tests (early == 1)
+        // IDs: 1=ep, 2=img, 3=void, 4=fn, 5=f32, 6=i32, 7=v2i32, 8=v4f32, 9=img_t, 10=pimg_t, 11=coord, 12=val, 13=lbl, 14=ld,
+        // 15=pool, 16=simg_t, 17=rta_simg, 18=prta, 19=psimg, 20=c0, 21=achain, 22=simg_ld, 23=fetched
+        static const uint32_t EZ_POOL_WRITE[] = {
+            0x07230203, 0x00010300, 0x0008000b, 24, 0,
+            2u << 16 | 17, 1,                                // OpCapability Shader
+            2u << 16 | 17, 5302,                             // OpCapability RuntimeDescriptorArray
+            8u << 16 | 10, 0x5f565053, 0x5f545845, 0x63736564, 0x74706972, 0x695f726f, 0x7865646e, 0x00676e69, // OpExtension "SPV_EXT_descriptor_indexing"
+            3u << 16 | 14, 0, 1,                             // OpMemoryModel Logical GLSL450
+            5u << 16 | 15, 4, 1, 0x6e69616d, 0,              // OpEntryPoint Fragment %1 "main"
+            3u << 16 | 16, 1, 7,                             // OpExecutionMode %1 OriginUpperLeft
+            4u << 16 | 71, 2, 34, 0,                         // OpDecorate %2 DescriptorSet 0
+            4u << 16 | 71, 2, 33, 0,                         // OpDecorate %2 Binding 0
+            4u << 16 | 71, 15, 34, 1,                        // OpDecorate %15 DescriptorSet 1
+            4u << 16 | 71, 15, 33, 0,                        // OpDecorate %15 Binding 0
+            2u << 16 | 19, 3,                                // OpTypeVoid
+            3u << 16 | 33, 4, 3,                             // OpTypeFunction %3 %3
+            3u << 16 | 22, 5, 32,                            // OpTypeFloat %5 32
+            4u << 16 | 21, 6, 32, 1,                         // OpTypeInt %6 32 1
+            4u << 16 | 23, 7, 6, 2,                          // OpTypeVector %7 %6 2
+            4u << 16 | 23, 8, 5, 4,                          // OpTypeVector %8 %5 4
+            9u << 16 | 25, 9, 5, 1, 0, 0, 0, 2, 4,           // OpTypeImage %9 %5 2D 0 0 0 2 Rgba8
+            4u << 16 | 32, 10, 0, 9,                         // OpTypePointer %10 UniformConstant %9
+            9u << 16 | 25, 16, 5, 1, 0, 0, 0, 1, 0,          // OpTypeImage %16 %5 2D 0 0 0 1 Unknown
+            3u << 16 | 29, 17, 16,                           // OpTypeRuntimeArray %17 %16
+            4u << 16 | 32, 18, 0, 17,                        // OpTypePointer %18 UniformConstant %17
+            4u << 16 | 32, 19, 0, 16,                        // OpTypePointer %19 UniformConstant %16
+            4u << 16 | 59, 10, 2, 0,                         // %2 = OpVariable %10 UniformConstant
+            4u << 16 | 59, 18, 15, 0,                        // %15 = OpVariable %18 UniformConstant
+            4u << 16 | 43, 6, 20, 0,                         // %20 = OpConstant %6 0
+            3u << 16 | 46, 7, 11,                            // %11 = OpConstantNull %7
+            3u << 16 | 46, 8, 12,                            // %12 = OpConstantNull %8
+            5u << 16 | 54, 3, 1, 0, 4,                       // %1 = OpFunction %3 None %4
+            2u << 16 | 248, 13,                              // %13 = OpLabel
+            5u << 16 | 65, 19, 21, 15, 20,                   // %21 = OpAccessChain %19 %15 %20
+            4u << 16 | 61, 16, 22, 21,                       // %22 = OpLoad %16 %21
+            5u << 16 | 95, 8, 23, 22, 11,                    // %23 = OpImageFetch %8 %22 %11
+            4u << 16 | 61, 9, 14, 2,                         // %14 = OpLoad %9 %2
+            4u << 16 | 99, 14, 11, 23,                       // OpImageWrite %14 %11 %23
+            1u << 16 | 253,                                  // OpReturn
+            1u << 16 | 56,                                   // OpFunctionEnd
+        };
+        int s0 = 0, e0 = 0; size_t pwn = sizeof EZ_POOL_WRITE / 4;
+        uint32_t *p = vka_spv_pool_fb(EZ_POOL_WRITE, pwn, 1, 0, 2, 0, VKA_PFB_EARLY, 1, &eon, &s0, &e0, err, sizeof err);
+        CHECK(p && s0 == 1 && e0 == 0, "pool_fb with OpImageWrite and VKA_PFB_EARLY only: early=%d (%s)", e0, err);
+        free(p);
+        p = vka_spv_pool_fb(EZ_POOL_WRITE, pwn, 1, 0, 2, 0, VKA_PFB_EARLY | VKA_PFB_EARLY_MEM, 1, &eon, &s0, &e0, err, sizeof err);
+        CHECK(p && s0 == 1 && e0 == 1, "pool_fb with OpImageWrite and VKA_PFB_EARLY_MEM: early=%d (%s)", e0, err);
+        if (p) { if (val) CHECK(validate(p, eon, "pool_fb early_mem"), "pool_fb early_mem valid"); free(p); }
+    }
+    // PEANUTS end
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");
     return g_fail != 0;
 }

@@ -1409,13 +1409,18 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
     uint32_t t_u32 = 0, t_bool = 0, p_uni_u32 = 0, model = UINT32_MAX;
     const uint32_t scb = w[1] >= 0x10300 ? SCStorageBuffer : SCUniform, blk = w[1] >= 0x10300 ? 2u : DecBufferBlock;   // (1.3 on: StorageBuffer and Block; before: Uniform and BufferBlock)
-    int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, nsites = 0, aspec = 0;
+    int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, interlock = 0, nsites = 0, aspec = 0;   // PEANUTS(upstream-candidate): interlock
     size_t first_fn = nw, first_annot = nw, last_ep = nw;
     for (size_t i = 5; i < nw;) {   // what the rewrite needs: types, the pool's variables, the sites, and whether a pixel shader's tests can run early
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
         if (op == OpEntryPoint && len >= 3) { last_ep = i; if (model == UINT32_MAX) model = w[i + 1]; else if (model != w[i + 1]) FAIL("entry points of two execution models"); if (w[i + 1] >= 1 && w[i + 1] <= 3) vtx = 1; if (w[i + 1] == 0) vtx = 1; }
-        else if (op == OpExecutionMode && len >= 3) { if (w[i + 2] == PF_EarlyFragmentTests) has_early = 1; if (w[i + 2] == PF_DepthReplacing || (w[i + 2] >= 14 && w[i + 2] <= 16)) depth_mode = 1; }
+        else if (op == OpExecutionMode && len >= 3) {
+            if (w[i + 2] == PF_EarlyFragmentTests) has_early = 1;
+            if (w[i + 2] == PF_DepthReplacing || (w[i + 2] >= 14 && w[i + 2] <= 16)) depth_mode = 1;
+            if (w[i + 2] >= 5366 && w[i + 2] <= 5371) interlock = 1;   // PEANUTS(upstream-candidate)
+        }
+        else if (op == 5364) interlock = 1;   // PEANUTS(upstream-candidate): OpBeginInvocationInterlockEXT
         else if (op == OpDecorate && len >= 4 && w[i + 1] < bound) {
             if (w[i + 2] == DecDescriptorSet) dset[w[i + 1]] = w[i + 3];
             else if (w[i + 2] == DecBinding) dbind[w[i + 1]] = w[i + 3];
@@ -1456,9 +1461,11 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     if (vtx && !(flags & VKA_PFB_VTX_STORES)) FAIL("a vertex-pipeline stage on a device without vertexPipelineStoresAndAtomics");
     int exports = depth_mode;
     for (uint32_t id = 1; id < bound; id++) if (bi[id] && vsc[id] == SCOutput + 1 && (bi[id] - 1 == PF_BIFragDepth || bi[id] - 1 == PF_BISampleMask || bi[id] - 1 == PF_BIStencilRef)) exports = 1;
-    // Early tests give the result late ones do: kind 1 always, kind 2 when the alpha test is off (its one discard, under the alpha_spec constant, the only one), 0 never
-    int kind = model != PF_Fragment || has_early || exports || mem_writes ? 0 : !kill ? 1 : kill == 1 && aspec ? 2 : 0;
-    int add_early = (flags & VKA_PFB_EARLY) && kind;
+    // PEANUTS(upstream-candidate): Early tests give the result late ones do: kind 1 always, kind 2 when the alpha test is off (its one discard, under the alpha_spec constant, the only one), 0 never
+    int base_ok = model == PF_Fragment && !has_early && !exports && !interlock;
+    int early_ok = base_ok && (mem_writes ? (flags & VKA_PFB_EARLY_MEM) != 0 : (flags & VKA_PFB_EARLY) != 0);
+    int kind = !early_ok ? 0 : !kill ? 1 : kill == 1 && aspec ? 2 : 0;
+    int add_early = kind != 0;
     if (first_annot > first_fn) first_annot = first_fn;
     // New ids, in the same order in both passes: missing types, the buffer's types and variable, the constants; then each site's
     uint32_t mk_u32 = t_u32 ? 0 : nb++, mk_bool = t_bool ? 0 : nb++; if (!t_u32) t_u32 = mk_u32; if (!t_bool) t_bool = mk_bool;
@@ -2022,3 +2029,86 @@ done:
 }
 #undef QX_OP
 // PEANUTS end
+
+// PEANUTS(upstream-candidate): add EarlyFragmentTests to a fragment shader that writes memory (OpImageWrite / SSBO store / atomic)
+// and has no depth/sample/stencil export, no fragment interlock, and no discard (or only the alpha-test discard under alpha_spec).
+uint32_t *vka_spv_early_z(const uint32_t *w, size_t nw, uint32_t alpha_spec, size_t *out_nw, int *early, char *err, size_t errn) {
+    if (out_nw) *out_nw = 0;
+    if (early) *early = 0;
+    if (err && errn) err[0] = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u || !w[3]) {
+        if (err && errn) snprintf(err, errn, "not a SPIR-V module");
+        return NULL;
+    }
+    uint32_t bound = w[3];
+    uint32_t *psc = calloc(bound, 4), *rt = calloc(bound, 4), *bi = calloc(bound, 4), *vsc = calloc(bound, 4);
+    if (!psc || !rt || !bi || !vsc) {
+        free(psc); free(rt); free(bi); free(vsc);
+        if (err && errn) snprintf(err, errn, "out of memory");
+        return NULL;
+    }
+    uint32_t model = UINT32_MAX, ep_id = 0;
+    int kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, interlock = 0, aspec = 0;
+    size_t first_fn = nw, last_ep = nw, ep_len = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) {
+            free(psc); free(rt); free(bi); free(vsc);
+            if (err && errn) snprintf(err, errn, "bad instruction at word %zu", i);
+            return NULL;
+        }
+        if (op == OpEntryPoint && len >= 3) {
+            last_ep = i; ep_len = len; ep_id = w[i + 2];
+            if (model == UINT32_MAX) model = w[i + 1];
+            else if (model != w[i + 1]) { model = UINT32_MAX; break; }
+        } else if (op == OpExecutionMode && len >= 3) {
+            if (w[i + 2] == PF_EarlyFragmentTests) has_early = 1;
+            if (w[i + 2] == PF_DepthReplacing || (w[i + 2] >= 14 && w[i + 2] <= 16)) depth_mode = 1;
+            if (w[i + 2] >= 5366 && w[i + 2] <= 5371) interlock = 1;
+        } else if (op == 5364) interlock = 1;
+        else if (op == OpDecorate && len >= 4 && w[i + 1] < bound) {
+            if (w[i + 2] == DecBuiltIn) bi[w[i + 1]] = w[i + 3] + 1;
+            else if (w[i + 2] == DecSpecId && w[i + 3] == alpha_spec) aspec = 1;
+        } else if ((op == OpTypePointer || op == OpTypeForwardPointer) && len >= 3 && w[i + 1] < bound) {
+            psc[w[i + 1]] = w[i + 2] + 1;
+        } else if (op == OpVariable && len >= 4 && w[i + 2] < bound) {
+            rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1;
+        } else if ((op == OpConstant || op == OpSpecConstant || op == OpConstantNull || op == OpUndef) && len >= 3 && w[i + 2] < bound) {
+            rt[w[i + 2]] = w[i + 1];
+        }
+        if (op == OpFunction && first_fn == nw) first_fn = i;
+        if (first_fn < nw) {
+            if (op == OpKill || op == OpTerminateInvocation || op == PF_Demote) kill++;
+            if (op == OpImageWrite) mem_writes = 1;
+            else if (pf_mem_write(op) && len >= 2) {
+                uint32_t p = op == OpStore || op == OpCopyMemory || op == OpCopyMemorySized || op == 228 ? w[i + 1] : len >= 4 ? w[i + 3] : 0;
+                uint32_t sc = p < bound && rt[p] < bound && psc[rt[p]] ? psc[rt[p]] - 1 : SCUniform;
+                if (sc_mem(sc)) mem_writes = 1;
+            }
+            if (!no_result(op) && op != OpLabel && op != OpFunction && len >= 3 && w[i + 2] < bound) rt[w[i + 2]] = w[i + 1];
+            else if (op == OpFunction && len >= 3 && w[i + 2] < bound) rt[w[i + 2]] = w[i + 1];
+        }
+        i += len;
+    }
+    int exports = depth_mode;
+    for (uint32_t id = 1; id < bound; id++)
+        if (bi[id] && vsc[id] == SCOutput + 1 && (bi[id] - 1 == PF_BIFragDepth || bi[id] - 1 == PF_BISampleMask || bi[id] - 1 == PF_BIStencilRef)) exports = 1;
+    free(psc); free(rt); free(bi); free(vsc);
+    if (model != PF_Fragment || has_early || !mem_writes || exports || interlock || last_ep == nw) return NULL;
+    int kind = !kill ? 1 : kill == 1 && aspec ? 2 : 0;
+    if (!kind) return NULL;
+    uint32_t *out = malloc((nw + 3) * 4);
+    if (!out) {
+        if (err && errn) snprintf(err, errn, "out of memory");
+        return NULL;
+    }
+    size_t split = last_ep + ep_len;
+    memcpy(out, w, split * 4);
+    out[split] = 3u << 16 | OpExecutionMode;
+    out[split + 1] = ep_id;
+    out[split + 2] = PF_EarlyFragmentTests;
+    memcpy(out + split + 3, w + split, (nw - split) * 4);
+    if (out_nw) *out_nw = nw + 3;
+    if (early) *early = kind;
+    return out;
+}
