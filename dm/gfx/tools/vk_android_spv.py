@@ -417,13 +417,47 @@ def strip_unused_caps(m):
 GLSL_PRECISE = {37: 79, 40: 80, 43: 81}   # GLSL.std.450 FMin / FMax / FClamp → NMin / NMax / NClamp
 
 
+def _float_const_is(m, comp_map, null_set, ident, f32_bits, f16_bits):
+    """PEANUTS(upstream-candidate): True if ident is a scalar or splat-vector float constant matching f32_bits (or f16_bits for fp16)."""
+    for _ in range(4):
+        if ident in null_set:
+            return f32_bits == 0
+        c = m.consts.get(ident)
+        if c is not None:
+            t, vals = c
+            tx = m.types.get(t)
+            if not tx or tx[0] & 0xffff != OP_TYPE_FLOAT or len(vals) != 1: return False
+            w = tx[2]
+            if w == 32: return vals[0] == f32_bits
+            if w == 16: return (vals[0] & 0xffff) == f16_bits
+            return False
+        elems = comp_map.get(ident)
+        if not elems: return False
+        first = elems[0]
+        if all(e == first for e in elems[1:]):
+            ident = first
+            continue
+        return all(_float_const_is(m, comp_map, null_set, e, f32_bits, f16_bits) for e in elems)
+    return False
+
+
 def precise_minmax(m):
     """min, max and clamp with Maxwell's NaN results: FMNMX returns the other operand of a NaN and saturation gives 0, which GLSL.std.450's NMin / NMax / NClamp
     define and FMin / FMax / FClamp leave to the device (dmsh_build.py precise, the same rule for Metal's fast:: functions). → instructions rewritten"""
     glsl = {x[1] for x in m.ins if x[0] & 0xffff == OP_EXT_INST_IMPORT and string_at(x, 2)[0] == 'GLSL.std.450'}
+    # PEANUTS(upstream-candidate): keep FClamp(x, 0.0, 1.0) so NIR lowers it to hardware fsat (NaN -> 0, free (sat) modifier on Adreno) instead of NClamp's extra ALU.
+    comp_map, null_set = {}, set()
+    for x in m.ins:
+        op = x[0] & 0xffff
+        if op == 46 and len(x) == 3:
+            if m.op(m.scalar_of(x[1])) == OP_TYPE_FLOAT: null_set.add(x[2])
+        elif op == OP_CONSTANT_COMPOSITE and len(x) >= 5:
+            comp_map[x[2]] = x[3:]
     n = 0
     for x in m.ins:
         if x[0] & 0xffff == OP_EXT_INST and x[3] in glsl and x[4] in GLSL_PRECISE and m.op(x[1]) != OP_TYPE_INT and m.op(m.scalar_of(x[1])) == OP_TYPE_FLOAT:
+            if x[4] == 43 and len(x) == 8 and _float_const_is(m, comp_map, null_set, x[6], 0x00000000, 0x0000) and _float_const_is(m, comp_map, null_set, x[7], 0x3f800000, 0x3c00):
+                continue
             x[4] = GLSL_PRECISE[x[4]]; n += 1
     return n
 
@@ -2018,3 +2052,277 @@ def split_input_arrays(m):
     if done: m.index()
     return done
 # PEANUTS end
+
+
+# PEANUTS(upstream-candidate) begin: offline SPIR-V peepholes (LDC component-index fold + canonical vec4 index, and F2I.TRUNC -> ConvertFToU/S without redundant Trunc)
+def _literal_at(op, w):
+    if op == 8: return w >= 2
+    if op == 12: return w == 4
+    if op == 59: return w == 3
+    if op == 61: return w >= 4
+    if op in (62, 63): return w >= 3
+    if op in (79, 82): return w >= 5
+    if op == 81: return w >= 4
+    if op == 246: return w >= 3
+    if op == 247: return w >= 2
+    if op == 250: return w >= 4
+    if op == 251: return w >= 3
+    if op in (87, 88, 91, 92, 95, 98): return w == 5
+    if op in (89, 90, 93, 94, 96, 97): return w == 6
+    if op == 99: return w == 4
+    return False
+
+
+def _body_has_result(op):
+    return op not in (
+        8, 56, 62, 63, 64, 99, 218, 219, 220, 221, 224, 225, 228,
+        246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
+        317, 4416, 5380,
+    )
+
+
+def _ldc_analyse(m):
+    first_func = next((k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION), None)
+    if first_func is None: return None
+    int32 = {i for i, x in m.types.items() if x[0] & 0xffff == OP_TYPE_INT and len(x) == 4 and x[2] == 32}
+    const_val, const_type, known = {}, {}, {}
+    for cid, (ct, cv) in m.consts.items():
+        if ct in int32 and len(cv) == 1:
+            const_val[cid] = cv[0]; const_type[cid] = ct; known[cid] = (4, cv[0] & 15)
+    fvar, stores, stored = set(), {}, {}
+    for x in m.ins[first_func:]:
+        if x[0] & 0xffff == OP_VARIABLE and len(x) >= 4 and x[3] == SC_FUNCTION:
+            fvar.add(x[2])
+            if len(x) >= 5: stores[x[2]] = 2
+    for x in m.ins[first_func:]:
+        op = x[0] & 0xffff
+        for w in range(1, len(x)):
+            ident = x[w]
+            if ident not in fvar or _literal_at(op, w): continue
+            if op == OP_STORE and w == 1:
+                stores[ident] = min(2, stores.get(ident, 0) + 1)
+                stored[ident] = x[2]
+            elif not ((op == OP_LOAD and w == 3) or (op == OP_VARIABLE and w == 2)):
+                stores[ident] = 2
+    for _ in range(8):
+        changed = False
+        for x in m.ins[first_func:]:
+            op = x[0] & 0xffff
+            if len(x) >= 4 and x[1] in int32:
+                r = x[2]
+                cur = known.get(r, (0, 0))
+                if cur[0] >= 4: continue
+                a = known.get(x[3], (0, 0))
+                b = known.get(x[4], (0, 0)) if len(x) >= 5 else (0, 0)
+                res = cur
+                if op in (OP_BITCAST, 113, 114, OP_COPY_OBJECT) and len(x) == 4:
+                    res = a
+                elif op == OP_LOAD and len(x) == 4:
+                    v = x[3]
+                    if v in fvar and stores.get(v, 0) == 1: res = known.get(stored[v], (0, 0))
+                elif op in (OP_IADD, 130) and len(x) == 5:
+                    nb = min(a[0], b[0])
+                    if nb:
+                        v = (a[1] + b[1]) if op == OP_IADD else (a[1] - b[1])
+                        res = (nb, v & ((1 << nb) - 1))
+                elif op == 132 and len(x) == 5:   # OpIMul
+                    nb = min(a[0], b[0])
+                    p = (nb, (a[1] * b[1]) & ((1 << nb) - 1)) if nb else (0, 0)
+                    for c in (x[3], x[4]):
+                        if c in const_val:
+                            cv = const_val[c]
+                            z = 4 if cv == 0 else min(4, (cv & -cv).bit_length() - 1)
+                            if z > p[0]: p = (z, 0)
+                    res = p
+                elif op in (194, 195) and len(x) == 5 and x[4] in const_val and const_val[x[4]] < 32:
+                    s = const_val[x[4]]
+                    if a[0] > s: res = (a[0] - s, a[1] >> s)
+                elif op == 196 and len(x) == 5 and x[4] in const_val and const_val[x[4]] < 32:
+                    s = const_val[x[4]]
+                    nb = min(4, a[0] + s)
+                    if nb: res = (nb, (a[1] << s) & ((1 << nb) - 1))
+                elif op == 199 and len(x) == 5:
+                    for side in (0, 1):
+                        c, other = x[4 - side], x[3 + side]
+                        if c in const_val and const_val[c] < 16:
+                            mask = const_val[c]
+                            need = mask.bit_length()
+                            ko = known.get(other, (0, 0))
+                            if ko[0] >= need: res = (4, ko[1] & mask)
+                            break
+                if res[0] > cur[0]:
+                    known[r] = res; changed = True
+        if not changed: break
+    return first_func, int32, const_val, const_type, known
+
+
+def ldc_fold_canon(m):
+    """Fold constant-buffer word-addressing low bits and canonicalize vec4 access-chain indices."""
+    st = _ldc_analyse(m)
+    if st is None: return 0
+    first_func, int32, const_val, const_type, known = st
+    fold = {}
+    for x in m.ins[first_func:]:
+        if x[0] & 0xffff == 199 and len(x) == 5 and x[1] in int32 and known.get(x[2], (0, 0))[0] == 4:
+            fold[x[2]] = m.add_const(x[1], known[x[2]][1])
+    folded = len(fold)
+    if folded:
+        first_func = next(k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION)
+        for x in m.ins[first_func:]:
+            op = x[0] & 0xffff
+            for w in range(1, len(x)):
+                ident = x[w]
+                if ident in fold and not _literal_at(op, w) and not (op == 199 and w == 2):
+                    x[w] = fold[ident]
+        m.index()
+        st = _ldc_analyse(m)
+        if st is None: return folded
+        first_func, int32, const_val, const_type, known = st
+
+    defn, ty = {}, dict(const_type)
+    index_use, copies = set(), []
+    for k in range(first_func, len(m.ins)):
+        x = m.ins[k]; op = x[0] & 0xffff
+        if len(x) >= 3 and _body_has_result(op):
+            defn[x[2]] = x; ty[x[2]] = x[1]
+        if op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) >= 5:
+            index_use.update(x[4:])
+        if op in (OP_BITCAST, OP_COPY_OBJECT) and len(x) == 4:
+            copies.append(x)
+    for _ in range(6):
+        changed = False
+        for x in reversed(copies):
+            if x[2] in index_use and x[3] not in index_use:
+                index_use.add(x[3]); changed = True
+        if not changed: break
+
+    def strip_same(ident, t):
+        for _ in range(16):
+            d = defn.get(ident)
+            if not d or (d[0] & 0xffff) not in (OP_BITCAST, OP_COPY_OBJECT) or len(d) != 4 or ty.get(d[3]) != t: break
+            ident = d[3]
+        return ident
+
+    edits = []
+    orig_ins = list(m.ins)
+    for k in range(first_func, len(orig_ins)):
+        x = orig_ins[k]; op = x[0] & 0xffff
+        if op == 194 and len(x) == 5 and x[2] in index_use and x[1] in int32 and const_val.get(x[4]) in (2, 4):
+            t, v, s = x[1], x[2], const_val[x[4]]
+            operand, z, a_done = x[3], 0, False
+            if s == 2:
+                d_add = defn.get(strip_same(operand, t))
+                if d_add and d_add[0] & 0xffff == OP_IADD and len(d_add) == 5:
+                    for side in (0, 1):
+                        kv = const_val.get(d_add[3 + side])
+                        b = d_add[4 - side]
+                        if kv is not None and kv <= 3 and ty.get(b) == t:
+                            kb = known.get(b, (0, 0))
+                            if kb[0] >= 2 and (kb[1] & 3) + kv <= 3:
+                                operand = b; a_done = True; break
+                d_inner = defn.get(strip_same(operand, t))
+                if d_inner and d_inner[0] & 0xffff == 194 and len(d_inner) == 5 and const_val.get(d_inner[4]) == 2 and ty.get(d_inner[3]) == t:
+                    z = d_inner[3]
+            else:
+                z = operand
+            base, K = 0, 0
+            if z:
+                cur, acc = strip_same(z, t), 0
+                if known.get(cur) == (4, 0): base = cur
+                for _ in range(16):
+                    d = defn.get(cur)
+                    if not d or len(d) != 5: break
+                    dop = d[0] & 0xffff
+                    c, o = None, 0
+                    if dop == OP_IADD:
+                        if d[4] in const_val: c, o = const_val[d[4]], d[3]
+                        elif d[3] in const_val: c, o = const_val[d[3]], d[4]
+                    elif dop == 130 and d[4] in const_val:
+                        c, o = (-const_val[d[4]]) & 0xffffffff, d[3]
+                    if c is None or ty.get(o) != t: break
+                    cur = strip_same(o, t); acc = (acc + c) & 0xffffffff
+                    if known.get(cur) == (4, 0): base, K = cur, acc
+            rep = None
+            if base and not (s == 4 and K == 0 and strip_same(operand, t) == base):
+                row = K & 0xfffffff0; c4 = m.add_const(t, 4)
+                if row == 0: rep = [[5 << 16 | 194, t, v, base, c4]]
+                else:
+                    u = m.new_id(); crow = m.add_const(t, row)
+                    rep = [[5 << 16 | OP_IADD, t, u, base, crow], [5 << 16 | 194, t, v, u, c4]]
+            elif a_done:
+                rep = [[5 << 16 | 194, t, v, operand, x[4]]]
+            if rep is not None: edits.append((k, rep))
+    if edits:
+        delta = sum(len(rep) - 1 for _, rep in edits)
+        # Apply replacements from back to front using original indices (add_const only inserted before first_func, shifting k by delta_pre)
+        shift = next(idx for idx, ins in enumerate(m.ins) if ins[0] & 0xffff == OP_FUNCTION) - first_func
+        out = []
+        ei = 0
+        for idx, ins in enumerate(m.ins):
+            if ei < len(edits) and idx == edits[ei][0] + shift:
+                out.extend(edits[ei][1]); ei += 1
+            else:
+                out.append(ins)
+        m.ins = out
+        m.index()
+    return folded + len(edits)
+
+
+def f2i_notrunc(m):
+    """Drop redundant GLSL.std.450 Trunc before integral-bounded FMin/FMax/FClamp -> ConvertFToU/S."""
+    glsl = {x[1] for x in m.ins if x[0] & 0xffff == OP_EXT_INST_IMPORT and string_at(x, 2)[0] == 'GLSL.std.450'}
+    if not glsl: return 0
+    first_func = next((k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION), None)
+    if first_func is None: return 0
+    defn, uses = {}, {}
+    for k, x in enumerate(m.ins):
+        op = x[0] & 0xffff
+        if op == OP_CONSTANT and len(x) == 4: defn[x[2]] = (k, x)
+        elif k >= first_func:
+            rp = 0
+            if op == OP_LABEL: rp = 1
+            elif _body_has_result(op) and len(x) >= 3: rp = 2; defn[x[2]] = (k, x)
+            for w in range(1, len(x)):
+                if _literal_at(op, w) or (rp and (w == rp or (rp == 2 and w == 1))): continue
+                uses[x[w]] = uses.get(x[w], 0) + 1
+
+    def is_glsl(d, ext_op):
+        return d is not None and (d[0] & 0xffff) == OP_EXT_INST and len(d) >= 5 and d[3] in glsl and d[4] == ext_op
+
+    def integral_f32(ident):
+        c = m.consts.get(ident)
+        if not c or len(c[1]) != 1: return False
+        tx = m.types.get(c[0])
+        if not tx or tx[0] & 0xffff != OP_TYPE_FLOAT or tx[2] != 32: return False
+        mag = c[1][0] & 0x7fffffff
+        if mag > 0x7f800000: return False
+        if mag >= 0x4b000000 or mag == 0: return True
+        exp = (mag >> 23) - 127
+        return exp >= 0 and (mag & ((1 << (23 - exp)) - 1)) == 0
+
+    edited, done = set(), 0
+    for k in range(first_func, len(m.ins)):
+        x = m.ins[k]; op = x[0] & 0xffff
+        if op not in (109, 110) or len(x) != 4: continue
+        site, slot, v, ok = k, 3, x[3], True
+        for _ in range(8):
+            ent = defn.get(v)
+            if not ent: ok = False; break
+            dk, d = ent
+            if is_glsl(d, 3): break   # Trunc
+            clamp = is_glsl(d, 43) or is_glsl(d, 81)
+            mm = is_glsl(d, 37) or is_glsl(d, 40) or is_glsl(d, 79) or is_glsl(d, 80)
+            if (not clamp and not mm) or uses.get(v, 0) != 1: ok = False; break
+            if clamp:
+                if len(d) != 8 or not integral_f32(d[6]) or not integral_f32(d[7]): ok = False; break
+                site, slot, v = dk, 5, d[5]
+            elif len(d) != 7: ok = False; break
+            elif integral_f32(d[6]): site, slot, v = dk, 5, d[5]
+            elif integral_f32(d[5]): site, slot, v = dk, 6, d[6]
+            else: ok = False; break
+        if not ok or site in edited: continue
+        tent = defn.get(v)
+        if not tent or not is_glsl(tent[1], 3) or len(tent[1]) != 6: continue
+        m.ins[site][slot] = tent[1][5]; edited.add(site); done += 1
+    return done
+# PEANUTS(upstream-candidate) end

@@ -355,6 +355,137 @@ class Rewrites(unittest.TestCase):
         self.assertEqual(spv.precise_minmax(m), 1)
         out = self.valid(m)
         if out: self.assertIn('NMax', out)
+        # PEANUTS(upstream-candidate): FClamp(x, 0.0, 1.0) stays FClamp (hardware fsat), while non-[0,1] FClamp becomes NClamp
+        clamp_text = (VS.replace('OpMemoryModel', '%glsl = OpExtInstImport "GLSL.std.450"\nOpMemoryModel')
+                        .replace('%f32 = OpTypeFloat 32', '%f32 = OpTypeFloat 32\n%f1 = OpConstant %f32 1\n%fn1 = OpConstant %f32 -1')
+                        .replace('%v4 = OpTypeVector %f32 4', '%v4 = OpTypeVector %f32 4\n%v0 = OpConstantNull %v4\n%v1 = OpConstantComposite %v4 %f1 %f1 %f1 %f1\n%vn1 = OpConstantComposite %v4 %fn1 %fn1 %fn1 %fn1')
+                        .replace('OpStore %p %x', '%y0 = OpExtInst %v4 %glsl FClamp %x %v0 %v1\n%y1 = OpExtInst %v4 %glsl FClamp %y0 %vn1 %v1\nOpStore %p %y1'))
+        cm = self.module(clamp_text)
+        self.assertEqual(spv.precise_minmax(cm), 1)
+        cout = self.valid(cm)
+        if cout:
+            self.assertIn('FClamp', cout)
+            self.assertIn('NClamp', cout)
+
+    def test_ldc_fold_canon(self):   # PEANUTS(upstream-candidate)
+        asm = '''
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %idx %out
+        OpDecorate %idx Location 0
+        OpDecorate %out Location 0
+        OpDecorate %ubo Block
+        OpDecorate %arr ArrayStride 16
+        OpMemberDecorate %ubo 0 Offset 0
+        OpDecorate %ubovar DescriptorSet 0
+        OpDecorate %ubovar Binding 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+        %uint = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %c8 = OpConstant %uint 8
+        %arr = OpTypeArray %v4 %c8
+        %ubo = OpTypeStruct %arr
+        %pubo = OpTypePointer Uniform %ubo
+        %ubovar = OpVariable %pubo Uniform
+        %pin = OpTypePointer Input %int
+        %idx = OpVariable %pin Input
+        %pout = OpTypePointer Output %f32
+        %out = OpVariable %pout Output
+        %pf = OpTypePointer Uniform %f32
+        %pfun = OpTypePointer Function %int
+        %c0 = OpConstant %int 0
+        %c48 = OpConstant %int 48
+        %c3 = OpConstant %int 3
+        %c2 = OpConstant %int 2
+        %c16 = OpConstant %int 16
+        %c24 = OpConstant %int 24
+        %c1 = OpConstant %int 1
+        %main = OpFunction %void None %fn
+        %entry = OpLabel
+        %lvar = OpVariable %pfun Function
+        %bone = OpLoad %int %idx
+        %base = OpIMul %int %bone %c48
+        %addr1 = OpIAdd %int %base %c8
+        OpStore %lvar %addr1
+        %addr1_ld = OpLoad %int %lvar
+        %w1_var = OpShiftRightLogical %int %addr1_ld %c2
+        %comp1 = OpBitwiseAnd %int %w1_var %c3
+        %w1 = OpShiftRightLogical %int %addr1 %c2
+        %vec_a = OpShiftRightLogical %int %w1 %c2
+        %addr2 = OpIAdd %int %base %c24
+        %w2 = OpShiftRightLogical %int %addr2 %c2
+        %w2p1 = OpIAdd %int %w2 %c1
+        %vec_b = OpShiftRightLogical %int %w2p1 %c2
+        %uvec_a = OpBitcast %uint %vec_a
+        %uvec_b = OpBitcast %uint %vec_b
+        %p0 = OpAccessChain %pf %ubovar %c0 %uvec_a %comp1
+        %p1 = OpAccessChain %pf %ubovar %c0 %uvec_b %c0
+        %v0 = OpLoad %f32 %p0
+        %v1 = OpLoad %f32 %p1
+        %sum = OpFAdd %f32 %v0 %v1
+        OpStore %out %sum
+        OpReturn
+        OpFunctionEnd
+        '''
+        m = self.module(asm)
+        n = spv.ldc_fold_canon(m)
+        self.assertGreaterEqual(n, 3)
+        out = self.valid(m)
+        if out:
+            self.assertNotIn('OpBitwiseAnd', out.split('OpAccessChain')[1])   # folded AND no longer feeds OpAccessChain
+
+    def test_f2i_notrunc(self):   # PEANUTS(upstream-candidate)
+        asm = '''
+        OpCapability Shader
+        %glsl = OpExtInstImport "GLSL.std.450"
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %fin %uout %sout
+        OpDecorate %fin Location 0
+        OpDecorate %uout Location 0
+        OpDecorate %sout Location 1
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+        %pfin = OpTypePointer Input %f32
+        %fin = OpVariable %pfin Input
+        %puout = OpTypePointer Output %uint
+        %uout = OpVariable %puout Output
+        %psout = OpTypePointer Output %int
+        %sout = OpVariable %psout Output
+        %f0 = OpConstant %f32 0
+        %fn128 = OpConstant %f32 -128
+        %f127 = OpConstant %f32 127
+        %fhalf = OpConstant %f32 0.5
+        %main = OpFunction %void None %fn
+        %entry = OpLabel
+        %x = OpLoad %f32 %fin
+        %t0 = OpExtInst %f32 %glsl Trunc %x
+        %m0 = OpExtInst %f32 %glsl FMax %t0 %f0
+        %u0 = OpConvertFToU %uint %m0
+        OpStore %uout %u0
+        %t1 = OpExtInst %f32 %glsl Trunc %x
+        %c1 = OpExtInst %f32 %glsl NClamp %t1 %fn128 %f127
+        %s1 = OpConvertFToS %int %c1
+        OpStore %sout %s1
+        %t2 = OpExtInst %f32 %glsl Trunc %x
+        %m2 = OpExtInst %f32 %glsl FMax %t2 %fhalf
+        %s2 = OpConvertFToS %int %m2
+        OpStore %sout %s2
+        OpReturn
+        OpFunctionEnd
+        '''
+        m = self.module(asm)
+        self.assertEqual(spv.f2i_notrunc(m), 2)
+        out = self.valid(m)
+        if out:
+            self.assertRegex(out, r'FMax %19 %float_0')
+            self.assertRegex(out, r'NClamp %19 %float_n128 %float_127')
+            self.assertRegex(out, r'FMax %26 %float_0_5')
 
     def test_fragment_variants(self):
         m = self.module(FS)
