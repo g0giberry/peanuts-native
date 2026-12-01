@@ -81,7 +81,7 @@ available = LIB is not None
  P_PROMOTE_LOCALS, P_LOOP_POOL_SEARCH, P_BUFFER_TEXTURES_SPLIT, P_NONUNIFORM_ARRAYS, P_RESOURCES, P_SET_BINDING, P_IMAGE_ATOMIC, P_IMAGE_WRITES, P_CACHE_RAW_LOADS,
  P_INIT_OUTPUTS, P_IO, P_PER_PRIMITIVE_INPUTS, P_GL_DEPTH, P_HAS_SPEC_ID, P_ALPHA_TEST, P_INT_OUTPUTS, P_CONST_WRITTEN_OUTPUTS, P_RETYPE_OUTPUTS, P_SHUFFLE_PRECHECK,
  P_INTEGER_ONLY_INPUTS, P_PRIVATE_VIEWPORT_MASK, P_CAPS, P_EXTS, P_INT_TYPE, P_SCALAR_OF, P_BLOCK_ROWS, P_FUNCTIONS_NAMED, P_SUBGROUP_USED, P_TESS_MODES_SET,
- P_INS_WORDS, P_NINS, P_IO_LOCATIONS) = range(1, 40)
+ P_INS_WORDS, P_NINS, P_IO_LOCATIONS, P_LDC_FOLD_CANON, P_F2I_NOTRUNC) = range(1, 42)   # PEANUTS(upstream-candidate): P_LDC_FOLD_CANON, P_F2I_NOTRUNC
 NONE = 0xFFFFFFFF
 
 
@@ -185,6 +185,8 @@ def subgroup_used(m): return bool(m.call(P_SUBGROUP_USED))
 def has_spec_id(m, spec_id): return bool(m.call(P_HAS_SPEC_ID, spec_id))
 def image_atomic(m, vid): return bool(m.call(P_IMAGE_ATOMIC, vid))
 def image_writes(m, vid): return bool(m.call(P_IMAGE_WRITES, vid))
+def ldc_fold_canon(m): return m.call(P_LDC_FOLD_CANON)   # PEANUTS(upstream-candidate)
+def f2i_notrunc(m): return m.call(P_F2I_NOTRUNC)         # PEANUTS(upstream-candidate)
 
 
 def hmma_lds(m, keep=None):

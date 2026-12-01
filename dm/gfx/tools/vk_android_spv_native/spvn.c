@@ -554,10 +554,41 @@ static int64_t strip_unused_caps(M *m)   /* res: the capabilities dropped */
     return (int64_t)nk;
 }
 
+/* PEANUTS(upstream-candidate): keep FClamp(x, 0.0, 1.0) so NIR lowers it to hardware fsat (NaN -> 0, free (sat) modifier on Adreno) */
+static int float_const_is(M *m, const HM *comp_map, const HM *null_set, uint32_t ident, uint32_t f32_bits, uint32_t f16_bits, int depth)
+{
+    if (depth >= 4 || ident >= m->header[3]) return 0;
+    if (hm_has(null_set, ident)) return f32_bits == 0;
+    Ins *c = m->consts[ident];
+    if (c) {
+        uint32_t t = AT(m, c, 1);
+        Ins *tx = t < m->header[3] ? m->types[t] : NULL;
+        if (!tx || OPC(tx) != OP_TYPE_FLOAT || c->n != 4) return 0;
+        uint32_t w = AT(m, tx, 2);
+        if (w == 32) return c->w[3] == f32_bits;
+        if (w == 16) return (c->w[3] & 0xffffu) == f16_bits;
+        return 0;
+    }
+    uint32_t kidx = 0;
+    if (!hm_get(comp_map, ident, &kidx)) return 0;
+    Ins *cc = m->ins[kidx];
+    for (uint32_t i = 3; i < cc->n; i++)
+        if (!float_const_is(m, comp_map, null_set, cc->w[i], f32_bits, f16_bits, depth + 1)) return 0;
+    return 1;
+}
+
 static int64_t precise_minmax(M *m)
 {
     UV glsl = {0};
-    for (size_t k = 0; k < m->nins; k++) { Ins *x = m->ins[k]; if (OPC(x) == OP_EXT_INST_IMPORT && str_is(x, 2, "GLSL.std.450")) uv_push(m, &glsl, AT(m, x, 1)); }
+    /* PEANUTS(upstream-candidate): collect OpConstantNull and OpConstantComposite for FClamp(x, 0.0, 1.0) detection */
+    HM comp_map = {0}, null_set = {0}; hm_init(m, &comp_map, 64); hm_init(m, &null_set, 16);
+    for (size_t k = 0; k < m->nins; k++) {
+        Ins *x = m->ins[k]; uint32_t op = OPC(x);
+        if (op == OP_EXT_INST_IMPORT && str_is(x, 2, "GLSL.std.450")) uv_push(m, &glsl, AT(m, x, 1));
+        else if (op == OP_CONSTANT_NULL && x->n == 3) {
+            if (op_of(m, scalar_of(m, x->w[1])) == OP_TYPE_FLOAT) hm_put(m, &null_set, x->w[2], 1);
+        } else if (op == OP_CONSTANT_COMPOSITE && x->n >= 5 && x->w[2] < m->header[3]) hm_put(m, &comp_map, x->w[2], (uint32_t)k);
+    }
     int64_t n = 0;
     for (size_t k = 0; k < m->nins; k++) {
         Ins *x = m->ins[k];
@@ -565,7 +596,11 @@ static int64_t precise_minmax(M *m)
         uint32_t f = AT(m, x, 4), to = f == 37 ? 79 : f == 40 ? 80 : f == 43 ? 81 : 0;
         if (!to) continue;
         uint32_t t = AT(m, x, 1);
-        if (op_of(m, t) != OP_TYPE_INT && op_of(m, scalar_of(m, t)) == OP_TYPE_FLOAT) { x->w[4] = to; n++; }
+        if (op_of(m, t) != OP_TYPE_INT && op_of(m, scalar_of(m, t)) == OP_TYPE_FLOAT) {
+            if (f == 43 && x->n == 8 && float_const_is(m, &comp_map, &null_set, x->w[6], 0x00000000u, 0x0000u, 0)
+                && float_const_is(m, &comp_map, &null_set, x->w[7], 0x3f800000u, 0x3c00u, 0)) continue;
+            x->w[4] = to; n++;
+        }
     }
     return n;
 }
@@ -1695,13 +1730,357 @@ static int64_t list_io_locations(M *m, uint32_t sc)
 }
 static int64_t int_type_of(M *m, uint32_t t) { uint32_t w, s; res_clear(m); if (!int_type(m, t, &w, &s)) return 0; res_push(m, w); res_push(m, s); return 1; }
 
+/* PEANUTS(upstream-candidate) begin: offline SPIR-V peepholes (ldc_fold_canon, f2i_notrunc) matching vk_android_spv.py */
+static int ldc_literal_at(uint32_t op, uint32_t w)
+{
+    switch (op) {
+    case 8: return w >= 2;
+    case 12: return w == 4;
+    case 59: return w == 3;
+    case 61: return w >= 4;
+    case 62: case 63: return w >= 3;
+    case 79: case 82: return w >= 5;
+    case 81: return w >= 4;
+    case 246: return w >= 3;
+    case 247: return w >= 2;
+    case 250: return w >= 4;
+    case 251: return w >= 3;
+    case 87: case 88: case 91: case 92: case 95: case 98: return w == 5;
+    case 89: case 90: case 93: case 94: case 96: case 97: return w == 6;
+    case 99: return w == 4;
+    default: return 0;
+    }
+}
+
+static int ldc_body_has_result(uint32_t op)
+{
+    switch (op) {
+    case 8: case 56: case 62: case 63: case 64: case 99: case 218: case 219: case 220: case 221: case 224: case 225: case 228:
+    case 246: case 247: case 248: case 249: case 250: case 251: case 252: case 253: case 254: case 255: case 256: case 257:
+    case 317: case 4416: case 5380: return 0;
+    default: return 1;
+    }
+}
+
+typedef struct { uint8_t bits, val; } LdcLow;
+typedef struct {
+    size_t first_func;
+    uint8_t *int32, *is_const;
+    uint32_t *const_val, *const_type;
+    LdcLow *known;
+} LdcState;
+
+static int ldc_analyse(M *m, LdcState *st)
+{
+    size_t ff = m->nins;
+    for (size_t k = 0; k < m->nins; k++) if (OPC(m->ins[k]) == OP_FUNCTION) { ff = k; break; }
+    if (ff == m->nins) return 0;
+    uint32_t B = m->header[3];
+    st->first_func = ff;
+    st->int32 = tcalloc(m, B);
+    st->is_const = tcalloc(m, B);
+    st->const_val = tcalloc(m, B * 4);
+    st->const_type = tcalloc(m, B * 4);
+    st->known = tcalloc(m, B * sizeof(LdcLow));
+    for (size_t i = 0; i < m->n_types; i++) {
+        uint32_t id = m->ord_types[i]; Ins *x = m->types[id];
+        if (id < B && OPC(x) == OP_TYPE_INT && x->n == 4 && x->w[2] == 32) st->int32[id] = 1;
+    }
+    for (size_t i = 0; i < m->n_consts; i++) {
+        uint32_t cid = m->ord_consts[i]; Ins *x = m->consts[cid];
+        if (cid < B && x->n == 4 && x->w[1] < B && st->int32[x->w[1]]) {
+            st->is_const[cid] = 1; st->const_val[cid] = x->w[3]; st->const_type[cid] = x->w[1];
+            st->known[cid] = (LdcLow){4, (uint8_t)(x->w[3] & 15u)};
+        }
+    }
+    uint8_t *fvar = tcalloc(m, B), *stores = tcalloc(m, B);
+    uint32_t *stored = tcalloc(m, B * 4);
+    for (size_t k = ff; k < m->nins; k++) {
+        Ins *x = m->ins[k];
+        if (OPC(x) == OP_VARIABLE && x->n >= 4 && x->w[3] == SC_FUNCTION && x->w[2] < B) {
+            fvar[x->w[2]] = 1;
+            if (x->n >= 5) stores[x->w[2]] = 2;
+        }
+    }
+    for (size_t k = ff; k < m->nins; k++) {
+        Ins *x = m->ins[k]; uint32_t op = OPC(x);
+        for (uint32_t w = 1; w < x->n; w++) {
+            uint32_t id = x->w[w];
+            if (id >= B || !fvar[id] || ldc_literal_at(op, w)) continue;
+            if (op == OP_STORE && w == 1) { if (stores[id] < 2) stores[id]++; stored[id] = x->w[2]; }
+            else if (!((op == OP_LOAD && w == 3) || (op == OP_VARIABLE && w == 2))) stores[id] = 2;
+        }
+    }
+    for (int round = 0; round < 8; round++) {
+        int changed = 0;
+        for (size_t k = ff; k < m->nins; k++) {
+            Ins *x = m->ins[k]; uint32_t op = OPC(x);
+            if (x->n >= 4 && x->w[1] < B && x->w[2] < B && st->int32[x->w[1]] && st->known[x->w[2]].bits < 4) {
+                uint32_t r = x->w[2];
+                LdcLow a = x->w[3] < B ? st->known[x->w[3]] : (LdcLow){0, 0};
+                LdcLow b = (x->n >= 5 && x->w[4] < B) ? st->known[x->w[4]] : (LdcLow){0, 0};
+                LdcLow res = st->known[r];
+                if ((op == OP_BITCAST || op == 113 || op == 114 || op == OP_COPY_OBJECT) && x->n == 4) res = a;
+                else if (op == OP_LOAD && x->n == 4) {
+                    uint32_t v = x->w[3];
+                    if (v < B && fvar[v] && stores[v] == 1 && stored[v] < B) res = st->known[stored[v]];
+                } else if ((op == OP_IADD || op == 130) && x->n == 5) {
+                    uint8_t nb = a.bits < b.bits ? a.bits : b.bits;
+                    if (nb) {
+                        uint32_t v = op == OP_IADD ? (uint32_t)a.val + b.val : (uint32_t)a.val - b.val;
+                        res = (LdcLow){nb, (uint8_t)(v & ((1u << nb) - 1u))};
+                    }
+                } else if (op == 132 && x->n == 5) {
+                    uint8_t nb = a.bits < b.bits ? a.bits : b.bits;
+                    LdcLow p = nb ? (LdcLow){nb, (uint8_t)(((uint32_t)a.val * b.val) & ((1u << nb) - 1u))} : (LdcLow){0, 0};
+                    uint32_t ops[2] = {x->w[3], x->w[4]};
+                    for (int si = 0; si < 2; si++) {
+                        uint32_t c = ops[si];
+                        if (c < B && st->is_const[c]) {
+                            uint32_t cv = st->const_val[c], z = 0;
+                            while (z < 4 && !(cv & (1u << z))) z++;
+                            if (z > p.bits) p = (LdcLow){(uint8_t)z, 0};
+                        }
+                    }
+                    res = p;
+                } else if ((op == 194 || op == 195) && x->n == 5 && x->w[4] < B && st->is_const[x->w[4]] && st->const_val[x->w[4]] < 32) {
+                    uint32_t s = st->const_val[x->w[4]];
+                    if (a.bits > s) res = (LdcLow){(uint8_t)(a.bits - s), (uint8_t)(a.val >> s)};
+                } else if (op == 196 && x->n == 5 && x->w[4] < B && st->is_const[x->w[4]] && st->const_val[x->w[4]] < 32) {
+                    uint32_t s = st->const_val[x->w[4]];
+                    uint8_t nb = (uint8_t)(a.bits + s > 4 ? 4 : a.bits + s);
+                    if (nb) res = (LdcLow){nb, (uint8_t)(((uint32_t)a.val << s) & ((1u << nb) - 1u))};
+                } else if (op == 199 && x->n == 5) {
+                    for (int side = 0; side < 2; side++) {
+                        uint32_t c = x->w[4 - side], other = x->w[3 + side];
+                        if (c < B && st->is_const[c] && st->const_val[c] < 16) {
+                            uint32_t mask = st->const_val[c], need = 0;
+                            while (need < 4 && (mask >> need)) need++;
+                            LdcLow ko = other < B ? st->known[other] : (LdcLow){0, 0};
+                            if (ko.bits >= need) res = (LdcLow){4, (uint8_t)(ko.val & mask)};
+                            break;
+                        }
+                    }
+                }
+                if (res.bits > st->known[r].bits) { st->known[r] = res; changed = 1; }
+            }
+        }
+        if (!changed) break;
+    }
+    return 1;
+}
+
+static int64_t ldc_fold_canon(M *m)
+{
+    LdcState st;
+    if (!ldc_analyse(m, &st)) return 0;
+    uint32_t B = m->header[3];
+    uint32_t *fold = tcalloc(m, B * 4);
+    int64_t folded = 0;
+    for (size_t k = st.first_func; k < m->nins; k++) {
+        Ins *x = m->ins[k];
+        if (OPC(x) == 199 && x->n == 5 && x->w[1] < B && st.int32[x->w[1]] && x->w[2] < B && st.known[x->w[2]].bits == 4) {
+            fold[x->w[2]] = add_const(m, x->w[1], st.known[x->w[2]].val);
+            folded++;
+        }
+    }
+    if (folded) {
+        size_t ff = m->nins;
+        for (size_t k = 0; k < m->nins; k++) if (OPC(m->ins[k]) == OP_FUNCTION) { ff = k; break; }
+        for (size_t k = ff; k < m->nins; k++) {
+            Ins *x = m->ins[k]; uint32_t op = OPC(x);
+            for (uint32_t w = 1; w < x->n; w++) {
+                uint32_t id = x->w[w];
+                if (id < B && fold[id] && !ldc_literal_at(op, w) && !(op == 199 && w == 2)) x->w[w] = fold[id];
+            }
+        }
+        index_(m);
+        if (!ldc_analyse(m, &st)) return folded;
+        B = m->header[3];
+    }
+
+    Ins **defn = tcalloc(m, B * sizeof(Ins *));
+    uint32_t *ty = tcalloc(m, B * 4);
+    for (uint32_t id = 0; id < B; id++) if (st.is_const[id]) ty[id] = st.const_type[id];
+    uint8_t *index_use = tcalloc(m, B);
+    IV copies = {0};
+    for (size_t k = st.first_func; k < m->nins; k++) {
+        Ins *x = m->ins[k]; uint32_t op = OPC(x);
+        if (x->n >= 3 && ldc_body_has_result(op) && x->w[2] < B) { defn[x->w[2]] = x; ty[x->w[2]] = x->w[1]; }
+        if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && x->n >= 5)
+            for (uint32_t w = 4; w < x->n; w++) if (x->w[w] < B) index_use[x->w[w]] = 1;
+        if ((op == OP_BITCAST || op == OP_COPY_OBJECT) && x->n == 4) iv_push(m, &copies, x);
+    }
+    for (int round = 0; round < 6; round++) {
+        int changed = 0;
+        for (size_t ci = copies.n; ci-- > 0;) {
+            Ins *x = copies.v[ci];
+            if (x->w[2] < B && index_use[x->w[2]] && x->w[3] < B && !index_use[x->w[3]]) { index_use[x->w[3]] = 1; changed = 1; }
+        }
+        if (!changed) break;
+    }
+
+    typedef struct { size_t k; Ins *a, *b; } Edit;
+    size_t orig_nins = m->nins;
+    Ins **orig_ins = talloc(m, orig_nins * sizeof(Ins *));
+    memcpy(orig_ins, m->ins, orig_nins * sizeof(Ins *));
+    Edit *edits = talloc(m, (orig_nins - st.first_func + 1) * sizeof(Edit));
+    size_t nedits = 0;
+    for (size_t k = st.first_func; k < orig_nins; k++) {
+        Ins *x = orig_ins[k];
+        if (OPC(x) != 194 || x->n != 5 || x->w[2] >= B || !index_use[x->w[2]] || x->w[1] >= B || !st.int32[x->w[1]]) continue;
+        if (x->w[4] >= B || !st.is_const[x->w[4]] || (st.const_val[x->w[4]] != 2 && st.const_val[x->w[4]] != 4)) continue;
+        uint32_t t = x->w[1], v = x->w[2], s = st.const_val[x->w[4]];
+        uint32_t operand = x->w[3], z = 0; int a_done = 0;
+        #define STRIP_SAME(id_) do { for (int g_ = 0; g_ < 16 && (id_) < B && defn[id_]; g_++) { \
+            Ins *d_ = defn[id_]; uint32_t dop_ = OPC(d_); \
+            if ((dop_ != OP_BITCAST && dop_ != OP_COPY_OBJECT) || d_->n != 4 || d_->w[3] >= B || ty[d_->w[3]] != t) break; \
+            (id_) = d_->w[3]; } } while (0)
+        if (s == 2) {
+            uint32_t op_s = operand; STRIP_SAME(op_s);
+            Ins *da = op_s < B ? defn[op_s] : NULL;
+            if (da && OPC(da) == OP_IADD && da->n == 5) {
+                for (int side = 0; side < 2; side++) {
+                    uint32_t kid = da->w[3 + side], b = da->w[4 - side];
+                    if (kid < B && st.is_const[kid] && st.const_val[kid] <= 3 && b < B && ty[b] == t && st.known[b].bits >= 2 && (st.known[b].val & 3u) + st.const_val[kid] <= 3u) {
+                        operand = b; a_done = 1; break;
+                    }
+                }
+            }
+            uint32_t op_i = operand; STRIP_SAME(op_i);
+            Ins *di = op_i < B ? defn[op_i] : NULL;
+            if (di && OPC(di) == 194 && di->n == 5 && di->w[4] < B && st.is_const[di->w[4]] && st.const_val[di->w[4]] == 2 && di->w[3] < B && ty[di->w[3]] == t)
+                z = di->w[3];
+        } else z = operand;
+        uint32_t base = 0, K = 0;
+        if (z) {
+            uint32_t cur = z, acc = 0; STRIP_SAME(cur);
+            if (cur < B && st.known[cur].bits == 4 && st.known[cur].val == 0) base = cur;
+            for (int g = 0; g < 16; g++) {
+                Ins *d = cur < B ? defn[cur] : NULL;
+                if (!d || d->n != 5) break;
+                uint32_t dop = OPC(d), c = 0, o = 0; int okc = 0;
+                if (dop == OP_IADD) {
+                    if (d->w[4] < B && st.is_const[d->w[4]]) { c = st.const_val[d->w[4]]; o = d->w[3]; okc = 1; }
+                    else if (d->w[3] < B && st.is_const[d->w[3]]) { c = st.const_val[d->w[3]]; o = d->w[4]; okc = 1; }
+                } else if (dop == 130 && d->w[4] < B && st.is_const[d->w[4]]) {
+                    c = 0u - st.const_val[d->w[4]]; o = d->w[3]; okc = 1;
+                }
+                if (!okc || o >= B || ty[o] != t) break;
+                cur = o; STRIP_SAME(cur); acc += c;
+                if (cur < B && st.known[cur].bits == 4 && st.known[cur].val == 0) { base = cur; K = acc; }
+            }
+        }
+        uint32_t op_cmp = operand; STRIP_SAME(op_cmp);
+        #undef STRIP_SAME
+        if (base && !(s == 4 && K == 0 && op_cmp == base)) {
+            uint32_t row = K & ~15u, c4 = add_const(m, t, 4);
+            if (!row) edits[nedits++] = (Edit){k, mk(m, 5, 5u << 16 | 194u, t, v, base, c4), NULL};
+            else {
+                uint32_t u = new_id(m), crow = add_const(m, t, row);
+                edits[nedits++] = (Edit){k, mk(m, 5, 5u << 16 | OP_IADD, t, u, base, crow), mk(m, 5, 5u << 16 | 194u, t, v, u, c4)};
+            }
+        } else if (a_done) {
+            edits[nedits++] = (Edit){k, mk(m, 5, 5u << 16 | 194u, t, v, operand, x->w[4]), NULL};
+        }
+    }
+    if (nedits) {
+        size_t ff_now = m->nins;
+        for (size_t k = 0; k < m->nins; k++) if (OPC(m->ins[k]) == OP_FUNCTION) { ff_now = k; break; }
+        size_t shift = ff_now - st.first_func;
+        IV out = {0}; size_t ei = 0;
+        for (size_t k = 0; k < m->nins; k++) {
+            if (ei < nedits && k == edits[ei].k + shift) {
+                iv_push(m, &out, edits[ei].a);
+                if (edits[ei].b) iv_push(m, &out, edits[ei].b);
+                ei++;
+            } else iv_push(m, &out, m->ins[k]);
+        }
+        ins_set(m, out.v, out.n);
+        index_(m);
+    }
+    return folded + (int64_t)nedits;
+}
+
+static int integral_f32(M *m, uint32_t id)
+{
+    if (id >= m->header[3]) return 0;
+    Ins *c = m->consts[id];
+    if (!c || c->n != 4) return 0;
+    Ins *tx = c->w[1] < m->header[3] ? m->types[c->w[1]] : NULL;
+    if (!tx || OPC(tx) != OP_TYPE_FLOAT || tx->w[2] != 32) return 0;
+    uint32_t bits = c->w[3], mag = bits & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0;   /* NaN */
+    if (mag >= 0x4b000000u) return 1;  /* |f| >= 2^23 or Inf: already integral */
+    float f; memcpy(&f, &bits, 4);
+    return (float)(int32_t)f == f;
+}
+
+static int64_t f2i_notrunc(M *m)
+{
+    UV glsl = {0}; size_t ff = m->nins;
+    for (size_t k = 0; k < m->nins; k++) {
+        Ins *x = m->ins[k];
+        if (OPC(x) == OP_EXT_INST_IMPORT && str_is(x, 2, "GLSL.std.450")) uv_push(m, &glsl, AT(m, x, 1));
+        if (OPC(x) == OP_FUNCTION && ff == m->nins) ff = k;
+    }
+    if (!glsl.n || ff == m->nins) return 0;
+    uint32_t B = m->header[3];
+    size_t *def_k = talloc(m, B * sizeof(size_t)); for (uint32_t i = 0; i < B; i++) def_k[i] = SIZE_MAX;
+    uint32_t *uses = tcalloc(m, B * 4);
+    for (size_t k = 0; k < m->nins; k++) {
+        Ins *x = m->ins[k]; uint32_t op = OPC(x);
+        if (op == OP_CONSTANT && x->n == 4 && x->w[2] < B) def_k[x->w[2]] = k;
+        else if (k >= ff) {
+            uint32_t rp = 0;
+            if (op == OP_LABEL) rp = 1;
+            else if (ldc_body_has_result(op) && x->n >= 3) { rp = 2; if (x->w[2] < B) def_k[x->w[2]] = k; }
+            for (uint32_t w = 1; w < x->n; w++) {
+                if (ldc_literal_at(op, w) || (rp && (w == rp || (rp == 2 && w == 1)))) continue;
+                if (x->w[w] < B) uses[x->w[w]]++;
+            }
+        }
+    }
+    #define IS_GLSL(d_, e_) ((d_) && OPC(d_) == OP_EXT_INST && (d_)->n >= 5 && uv_has(&glsl, (d_)->w[3]) && (d_)->w[4] == (e_))
+    uint8_t *edited = tcalloc(m, m->nins);
+    int64_t done = 0;
+    for (size_t k = ff; k < m->nins; k++) {
+        Ins *x = m->ins[k]; uint32_t op = OPC(x);
+        if ((op != 109 && op != 110) || x->n != 4) continue;
+        size_t site = k; uint32_t slot = 3, v = x->w[3]; int ok = 1;
+        for (int g = 0; g < 8; g++) {
+            Ins *d = (v < B && def_k[v] != SIZE_MAX) ? m->ins[def_k[v]] : NULL;
+            if (!d) { ok = 0; break; }
+            if (IS_GLSL(d, 3)) break;
+            int clamp = IS_GLSL(d, 43) || IS_GLSL(d, 81);
+            int mm = IS_GLSL(d, 37) || IS_GLSL(d, 40) || IS_GLSL(d, 79) || IS_GLSL(d, 80);
+            if ((!clamp && !mm) || uses[v] != 1) { ok = 0; break; }
+            size_t dk = def_k[v];
+            if (clamp) {
+                if (d->n != 8 || !integral_f32(m, d->w[6]) || !integral_f32(m, d->w[7])) { ok = 0; break; }
+                site = dk; slot = 5; v = d->w[5];
+            } else if (d->n != 7) { ok = 0; break; }
+            else if (integral_f32(m, d->w[6])) { site = dk; slot = 5; v = d->w[5]; }
+            else if (integral_f32(m, d->w[5])) { site = dk; slot = 6; v = d->w[6]; }
+            else { ok = 0; break; }
+        }
+        if (!ok || edited[site]) continue;
+        Ins *tr = (v < B && def_k[v] != SIZE_MAX) ? m->ins[def_k[v]] : NULL;
+        if (!IS_GLSL(tr, 3) || tr->n != 6) continue;
+        m->ins[site]->w[slot] = tr->w[5]; edited[site] = 1; done++;
+    }
+    #undef IS_GLSL
+    return done;
+}
+/* PEANUTS(upstream-candidate) end */
+
 /* ================================================================================================ the interface */
 enum {
     P_STRIP_UNUSED_CAPS = 1, P_FORMATLESS_STORAGE_CAPS, P_EXTENDED_FORMAT_CAPS, P_WORKGROUP_PLAIN_ARRAYS, P_PRECISE_MINMAX, P_TXQ_EXTRA_COMPONENTS, P_HMMA_USED,
     P_PROMOTE_LOCALS, P_LOOP_POOL_SEARCH, P_BUFFER_TEXTURES_SPLIT, P_NONUNIFORM_ARRAYS, P_RESOURCES, P_SET_BINDING, P_IMAGE_ATOMIC, P_IMAGE_WRITES, P_CACHE_RAW_LOADS,
     P_INIT_OUTPUTS, P_IO, P_PER_PRIMITIVE_INPUTS, P_GL_DEPTH, P_HAS_SPEC_ID, P_ALPHA_TEST, P_INT_OUTPUTS, P_CONST_WRITTEN_OUTPUTS, P_RETYPE_OUTPUTS, P_SHUFFLE_PRECHECK,
     P_INTEGER_ONLY_INPUTS, P_PRIVATE_VIEWPORT_MASK, P_CAPS, P_EXTS, P_INT_TYPE, P_SCALAR_OF, P_BLOCK_ROWS, P_FUNCTIONS_NAMED, P_SUBGROUP_USED, P_TESS_MODES_SET,
-    P_INS_WORDS, P_NINS, P_IO_LOCATIONS,
+    P_INS_WORDS, P_NINS, P_IO_LOCATIONS, P_LDC_FOLD_CANON, P_F2I_NOTRUNC,   /* PEANUTS(upstream-candidate): P_LDC_FOLD_CANON, P_F2I_NOTRUNC */
 };
 
 EXPORT const char *spvn_source(void) { return SPVN_SOURCE; }
@@ -1780,6 +2159,8 @@ EXPORT int64_t spvn_call(M *m, int pass, const int64_t *a, size_t na)
     }
     case P_NINS: r = (int64_t)m->nins; break;
     case P_IO_LOCATIONS: NEED(1); r = list_io_locations(m, U32(m, a[0])); break;
+    case P_LDC_FOLD_CANON: r = ldc_fold_canon(m); break;   /* PEANUTS(upstream-candidate) */
+    case P_F2I_NOTRUNC: r = f2i_notrunc(m); break;         /* PEANUTS(upstream-candidate) */
     default: FAIL(m);
     }
 #undef NEED

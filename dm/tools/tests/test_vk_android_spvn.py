@@ -33,6 +33,8 @@ def steps(S, data, stage):
     hmma = stage == 'cs' and S.hmma_lds(m); rec('hmma_lds', hmma)
     if not hmma:
         S.promote_locals(m); rec('promote_locals', None)
+        rec('ldc_fold_canon', S.ldc_fold_canon(m))   # PEANUTS(upstream-candidate)
+        rec('f2i_notrunc', S.f2i_notrunc(m))         # PEANUTS(upstream-candidate)
         rec('loop_pool_search', S.loop_pool_search(m))
     rec('buffer_textures_split', S.buffer_textures_split(m))
     rec('nonuniform_arrays', S.nonuniform_arrays(m))
@@ -100,6 +102,128 @@ class NativeSameAsPython(unittest.TestCase):
         for s in ('strip_unused_caps', 'formatless_storage_caps', 'precise_minmax', 'promote_locals', 'set_binding', 'init_outputs', 'gl_depth', 'alpha_test',
                   'retype_outputs', 'retype_outputs mixed'):
             self.assertIn(s, fired)
+
+    def test_peepholes_parity(self):   # PEANUTS(upstream-candidate): active Python vs C parity for precise_minmax(FClamp 0..1), ldc_fold_canon, f2i_notrunc
+        import shutil, tempfile
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_vk_android_abi as abi
+        if not shutil.which('spirv-as') or not shutil.which('spirv-val'):
+            self.skipTest('SPIRV-Tools not installed')
+        rw = abi.Rewrites()
+        clamp_asm = (abi.VS.replace('OpMemoryModel', '%glsl = OpExtInstImport "GLSL.std.450"\nOpMemoryModel')
+                           .replace('%f32 = OpTypeFloat 32', '%f32 = OpTypeFloat 32\n%f1 = OpConstant %f32 1\n%fn1 = OpConstant %f32 -1')
+                           .replace('%v4 = OpTypeVector %f32 4', '%v4 = OpTypeVector %f32 4\n%v0 = OpConstantNull %v4\n%v1 = OpConstantComposite %v4 %f1 %f1 %f1 %f1\n%vn1 = OpConstantComposite %v4 %fn1 %fn1 %fn1 %fn1')
+                           .replace('OpStore %p %x', '%y0 = OpExtInst %v4 %glsl FClamp %x %v0 %v1\n%y1 = OpExtInst %v4 %glsl FClamp %y0 %vn1 %v1\nOpStore %p %y1'))
+        ldc_asm = '''
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %idx %out
+        OpDecorate %idx Location 0
+        OpDecorate %out Location 0
+        OpDecorate %ubo Block
+        OpDecorate %arr ArrayStride 16
+        OpMemberDecorate %ubo 0 Offset 0
+        OpDecorate %ubovar DescriptorSet 0
+        OpDecorate %ubovar Binding 0
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+        %uint = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+        %v4 = OpTypeVector %f32 4
+        %c8 = OpConstant %uint 8
+        %arr = OpTypeArray %v4 %c8
+        %ubo = OpTypeStruct %arr
+        %pubo = OpTypePointer Uniform %ubo
+        %ubovar = OpVariable %pubo Uniform
+        %pin = OpTypePointer Input %int
+        %idx = OpVariable %pin Input
+        %pout = OpTypePointer Output %f32
+        %out = OpVariable %pout Output
+        %pf = OpTypePointer Uniform %f32
+        %pfun = OpTypePointer Function %int
+        %c0 = OpConstant %int 0
+        %c48 = OpConstant %int 48
+        %c3 = OpConstant %int 3
+        %c2 = OpConstant %int 2
+        %c24 = OpConstant %int 24
+        %c1 = OpConstant %int 1
+        %main = OpFunction %void None %fn
+        %entry = OpLabel
+        %lvar = OpVariable %pfun Function
+        %bone = OpLoad %int %idx
+        %base = OpIMul %int %bone %c48
+        %addr1 = OpIAdd %int %base %c8
+        OpStore %lvar %addr1
+        %addr1_ld = OpLoad %int %lvar
+        %w1 = OpShiftRightLogical %int %addr1_ld %c2
+        %comp1 = OpBitwiseAnd %int %w1 %c3
+        %vec_a = OpShiftRightLogical %int %w1 %c2
+        %addr2 = OpIAdd %int %base %c24
+        %w2 = OpShiftRightLogical %int %addr2 %c2
+        %w2p1 = OpIAdd %int %w2 %c1
+        %vec_b = OpShiftRightLogical %int %w2p1 %c2
+        %uvec_a = OpBitcast %uint %vec_a
+        %uvec_b = OpBitcast %uint %vec_b
+        %p0 = OpAccessChain %pf %ubovar %c0 %uvec_a %comp1
+        %p1 = OpAccessChain %pf %ubovar %c0 %uvec_b %c0
+        %v0 = OpLoad %f32 %p0
+        %v1 = OpLoad %f32 %p1
+        %sum = OpFAdd %f32 %v0 %v1
+        OpStore %out %sum
+        OpReturn
+        OpFunctionEnd
+        '''
+        f2i_asm = '''
+        OpCapability Shader
+        %glsl = OpExtInstImport "GLSL.std.450"
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint Vertex %main "main" %fin %uout %sout
+        OpDecorate %fin Location 0
+        OpDecorate %uout Location 0
+        OpDecorate %sout Location 1
+        %void = OpTypeVoid
+        %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+        %pfin = OpTypePointer Input %f32
+        %fin = OpVariable %pfin Input
+        %puout = OpTypePointer Output %uint
+        %uout = OpVariable %puout Output
+        %psout = OpTypePointer Output %int
+        %sout = OpVariable %psout Output
+        %f0 = OpConstant %f32 0
+        %fn128 = OpConstant %f32 -128
+        %f127 = OpConstant %f32 127
+        %main = OpFunction %void None %fn
+        %entry = OpLabel
+        %x = OpLoad %f32 %fin
+        %t0 = OpExtInst %f32 %glsl Trunc %x
+        %m0 = OpExtInst %f32 %glsl FMax %t0 %f0
+        %u0 = OpConvertFToU %uint %m0
+        OpStore %uout %u0
+        %t1 = OpExtInst %f32 %glsl Trunc %x
+        %c1 = OpExtInst %f32 %glsl NClamp %t1 %fn128 %f127
+        %s1 = OpConvertFToS %int %c1
+        OpStore %sout %s1
+        OpReturn
+        OpFunctionEnd
+        '''
+        for name, asm, fn in (('precise_minmax', clamp_asm, 'precise_minmax'),
+                              ('ldc_fold_canon', ldc_asm, 'ldc_fold_canon'),
+                              ('f2i_notrunc', f2i_asm, 'f2i_notrunc')):
+            with self.subTest(pass_name=name):
+                data = rw.module(asm).data()
+                pm, nm = spv.Module(data), spvn.Module(data)
+                pr, nr = getattr(spv, fn)(pm), getattr(spvn, fn)(nm)
+                self.assertGreater(pr, 0)
+                self.assertEqual(pr, nr)
+                self.assertEqual(pm.data(), nm.data())
+                with tempfile.TemporaryDirectory() as d:
+                    p = Path(d) / 'out.spv'; p.write_bytes(nm.data())
+                    r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', str(p)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_synthetic(self):
         """The rewrites no fixture needs, on the other tests' modules: a descriptor array at a computed index (test_vk_android_nonuniform)"""
