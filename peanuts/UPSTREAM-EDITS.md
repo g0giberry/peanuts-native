@@ -5558,3 +5558,16 @@ Adds the id Tech 6 `\x05SER` `.index`/`.pindex` + `.resources`/`.patch` archive 
 | `dm/tools/tests/test_split_idtech6.py` | new | Synthetic `\x05SER` index/patch unit tests | `PEANUTS:` |
 
 Upstream candidate: yes (`shader_split.py` reader + test).
+
+### DOOM (0100416004C00000) game profile (2026-12-01)
+
+Adds the Android game profile, generated shader/PSO tables, and Fast Prepare `shader_files.tsv` for DOOM (1.4.1, `v327680`), SDK 6.4.0.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/tools/tests/test_rawview_gate.py` | 2 | Allow `0100416004C00000` alongside `0100FF500E34A000` for `DM_VK_UBWC_RAWVIEW` | `PEANUTS:` |
+| `dm/games/0100416004C00000/` (new: `game.tsv`, `README.md`, `shader_files.tsv`, shader tables) | new | Peanuts-only profile for DOOM (`1.4.1`), 30-60 fps `fpslocker` rows, `option` + `recommend` rows for `DM_VK_UBWC_RAWVIEW`, `DM_VK_CS_IMG_ALIAS`, `DM_VK_LRZ_TOUCH`, and `DM_VK_DLOOP_KEEP` | `PEANUTS` (`game.tsv`, `README.md`); generated tables allow-listed in `peanuts/upstream-unmarked.txt` |
+| `dm/games/README.md` | 1 | DOOM row in the games table | `<!-- PEANUTS: Peanuts-only profile -->` |
+| `docs/agents/game-patches.md` | generated | `dm/tools/docs_patches.py` | (generated) |
+
+Upstream candidate: yes (game profile).
