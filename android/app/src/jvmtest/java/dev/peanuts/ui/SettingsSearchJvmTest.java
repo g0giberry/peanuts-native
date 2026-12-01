@@ -51,7 +51,7 @@ public final class SettingsSearchJvmTest {
         eq("[GPU driver, Graphics driver notice, Readiness check, Graphics self-test, ADB control (debug)]", find("driver"));   // PEANUTS: Smooth Experience's part (a title)
         eq("[Free up space, Load NSP / XCI directly, Storage]", find("space"));
         eq("[Miis, amiibo, amiibo pictures, Firmware]", find("mii"));   // the firmware brings the Mii parts; amiibo has the letters too
-        eq("[Upscaler]", find("sgsr"));   // its default
+        eq("[Upscaler, Sharpness]", find("sgsr"));   // its default and Sharpness help text
         eq("[]", find("nothing like this"));
         eq("[Rumble]", find("RUMBLE controller"));
 

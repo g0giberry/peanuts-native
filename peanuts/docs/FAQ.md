@@ -518,7 +518,7 @@ Settings has ten sections: Library, Console, Graphics, Controls, Screens, Users,
 ### Is there frame generation or upscaling?
 
 - **Frame generation** needs your own `Lossless.dll` from Lossless Scaling. It is never part of the app.
-- **Upscaler** offers Nearest neighbor, Bilinear, FSR 1, Native and SGSR 1, with **FSR sharpness**.
+- **Upscaler** offers Nearest neighbor, Bilinear, FSR 1, Native and SGSR 1, with **Sharpness**.
 - **Resolution** and **Dynamic resolution** appear for games that support them.
 
 Some of these rows show only with Settings › Developer › **Tester settings** on.

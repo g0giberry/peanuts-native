@@ -544,7 +544,7 @@ static int sgsr_ready(VkFormat fmt) {
         if (!rk_load()) { g_sgp.state = -1; return 0; }
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
-        VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20 * sizeof(uint32_t)};   // sgsr_present.frag's P: m, t, size, uv, ViewportInfo
+        VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 28 * sizeof(uint32_t)};   // PEANUTS: sgsr_present.frag's P: m, t, size, uv, ViewportInfo, clamp_uv, gclamp_uv, params
         VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NFRAME};
         VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = NFRAME, .poolSizeCount = 1, .pPoolSizes = &ps};
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -578,11 +578,36 @@ static int sgsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, 
     int m[6]; VkViewport v; letterbox_turn(dx, dy, dw, dh, &v, m);
     float tw = (float)im->w, th = (float)im->h, uv[4] = {cx / tw, cy / th, cw / tw, ch / th};
     if (vka_present_origin_ll()) { uv[1] = (cy + ch) / th; uv[3] = -uv[3]; }   // lower-left origin: the window texture is stored bottom-up (PEANUTS: vka_present_origin_ll)
-    uint32_t pc[20];
+    // PEANUTS begin: crop UV clamping and live DM_VK_PRESENT_SGSR_SHARP
+    float clamp_uv[4] = {(cx + 0.5f) / tw, (cy + 0.5f) / th, (cx + cw - 0.5f) / tw, (cy + ch - 0.5f) / th};
+    int full_x = cx == 0 && cw == (int)im->w, full_y = cy == 0 && ch == (int)im->h;
+    float gclamp_uv[4] = {
+        full_x ? -1.0f : (cw >= 2 ? (cx + 1.0f) / tw : (cx + 0.5f) / tw),
+        full_y ? -1.0f : (ch >= 2 ? (cy + 1.0f) / th : (cy + 0.5f) / th),
+        full_x ? 2.0f : (cw >= 2 ? (cx + cw - 1.0f) / tw : (cx + 0.5f) / tw),
+        full_y ? 2.0f : (ch >= 2 ? (cy + ch - 1.0f) / th : (cy + 0.5f) / th)
+    };
+    float sharp = (float)VKA_ENVF("DM_VK_PRESENT_SGSR_SHARP", 2.0);
+    if (sharp < 0.0f) sharp = 0.0f;
+    if (sharp > 4.0f) sharp = 4.0f;
+    uint32_t pc[28];
     memcpy(&pc[0], m, sizeof m);
-    float f[14] = {(float)dw, (float)dh, uv[0], uv[1], uv[2], uv[3], 1.0f / tw, 1.0f / th, tw, th, 0, 0, 0, 0};
+    float f[22] = {
+        (float)dw, (float)dh,
+        uv[0], uv[1], uv[2], uv[3],
+        1.0f / tw, 1.0f / th, tw, th,
+        clamp_uv[0], clamp_uv[1], clamp_uv[2], clamp_uv[3],
+        gclamp_uv[0], gclamp_uv[1], gclamp_uv[2], gclamp_uv[3],
+        sharp, 8.0f / 255.0f, 0.0f, 0.0f
+    };
     memcpy(&pc[6], f, sizeof f);
     onepass_draw(cb, idx, g_sgp.pipe, g_sgp.lay, g_sgp.set[k], pc, sizeof pc, &v);
+    static int lcw, lch, ldw, ldh; static float lsharp = -1.0f;
+    if (cw != lcw || ch != lch || dw != ldw || dh != ldh || sharp != lsharp) {
+        lcw = cw; lch = ch; ldw = dw; ldh = dh; lsharp = sharp;
+        VLOG("SGSR 1 present: %dx%d -> %dx%d (sharpness %.2f)", cw, ch, dw, dh, sharp);
+    }
+    // PEANUTS end
     return 1;
 }
 // PEANUTS end

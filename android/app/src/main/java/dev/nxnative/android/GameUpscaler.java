@@ -26,7 +26,9 @@ final class GameUpscaler {
     static final String[] MODES = {"Nearest neighbor (fastest, blocky)", "Bilinear (fastest, softest)", "FSR 1 (sharp, fast; too bright on Qualcomm's driver in some games)", "Native (sharpest, slowest)", "SGSR 1 (sharp, fast, one pass)"};
     static final int[] NDSR = {3, 1, 2, 0, 4};
     static final int MODE_DEFAULT = 4;   // SGSR 1 (FSR 1 is too bright on Qualcomm's driver in Ocarina of Time: open, docs/reference/shaders.md)
-    static final int MODE_FSR = 2;
+    static final int MODE_FSR = 2, MODE_SGSR = 4;   // PEANUTS: MODE_SGSR
+    static boolean hasSharp(int mode) { return mode == MODE_FSR || mode == MODE_SGSR; }   // PEANUTS: sharpness applies to both FSR 1 and SGSR 1
+    static String sharpTitle(int mode) { return mode == MODE_FSR ? "FSR sharpness" : "Sharpness"; }   // PEANUTS
     /** RCAS sharpness in stops (0 the strongest, each stop halves it); below 0: no RCAS */
     static final float[] SHARPS = {-1f, 1f, 0.5f, 0.25f, 0f};
     static final String[] SHARP_NAMES = {"Off", "Softer", "Soft", "Default", "Max"};
@@ -93,7 +95,8 @@ final class GameUpscaler {
         int m = mode(c, titleId); float s = sharp(c, titleId);
         if (Prefs.dlssGame(titleId)) return DlssTune.lines(dlssMode(c, titleId), clarity(c, titleId), dlssSharp(c, titleId), m, s);   // the stand-in's row; the stored choice: the present alone
         return java.util.Arrays.asList("DM_VK_NDSR=" + NDSR[m], "DM_VK_NDSR_SHARP=" + s, "DM_VK_FSR=" + (m == MODE_FSR ? 1 : 0), "DM_VK_FSR_SHARP=" + s,
-                                       "DM_VK_PRESENT_NEAREST=" + (NDSR[m] == 3 ? 1 : 0), "DM_VK_PRESENT_SGSR=" + (NDSR[m] == 4 ? 1 : 0));   // PEANUTS: SGSR 1 at the present too
+                                       "DM_VK_PRESENT_NEAREST=" + (NDSR[m] == 3 ? 1 : 0), "DM_VK_PRESENT_SGSR=" + (NDSR[m] == 4 ? 1 : 0),   // PEANUTS: SGSR 1 at the present too
+                                       "DM_VK_PRESENT_SGSR_SHARP=" + DlssTune.sgsrSharp(s));   // PEANUTS: SGSR 1 edge sharpness
     }
     static void env(Context c, String titleId, List<String> env) { env.addAll(lines(c, titleId)); }
 
@@ -117,7 +120,7 @@ final class GameUpscaler {
         return st != 0 || Prefs.of(c).getBoolean(k, false);
     }
 
-    /** The in-game panel's rows: the upscaler, and FSR's sharpness while FSR 1 is the choice; each applied at once (the same per-game choice as Game settings › Upscaler). A game on the DLSS stand-in gets dlssRows instead */
+    /** The in-game panel's rows: the upscaler, and sharpness while FSR 1 or SGSR 1 is the choice; each applied at once (the same per-game choice as Game settings › Upscaler). A game on the DLSS stand-in gets dlssRows instead */
     static void rows(Context c, String titleId, LinearLayout box) {
         if (Prefs.dlssGame(titleId)) { dlssRows(c, titleId, box); return; }
         TextView head = new TextView(c);
@@ -127,13 +130,13 @@ final class GameUpscaler {
         RadioGroup g = new RadioGroup(c);
         for (int i = 0; i < MODES.length; i++) { RadioButton b = new RadioButton(c); b.setText(MODES[i]); b.setId(3100 + i); g.addView(b); if (i == mode(c, titleId)) b.setChecked(true); }
         box.addView(g);
-        TextView l = new TextView(c); l.setText("FSR sharpness"); box.addView(l);
+        TextView l = new TextView(c); l.setText(sharpTitle(mode(c, titleId))); box.addView(l);   // PEANUTS
         RadioGroup s = new RadioGroup(c);
         s.setOrientation(LinearLayout.HORIZONTAL);
         for (int i = 0; i < SHARPS.length; i++) { RadioButton b = new RadioButton(c); b.setText(SHARP_NAMES[i]); b.setId(3200 + i); s.addView(b); if (SHARPS[i] == sharp(c, titleId)) b.setChecked(true); }
         s.setOnCheckedChangeListener((gr, id) -> sharp(c, titleId, SHARPS[id - 3200]));
         box.addView(s);
-        Runnable shown = () -> { int v = mode(c, titleId) == MODE_FSR ? android.view.View.VISIBLE : android.view.View.GONE; l.setVisibility(v); s.setVisibility(v); };
+        Runnable shown = () -> { int m = mode(c, titleId), v = hasSharp(m) ? android.view.View.VISIBLE : android.view.View.GONE; l.setText(sharpTitle(m)); l.setVisibility(v); s.setVisibility(v); };   // PEANUTS
         shown.run();
         g.setOnCheckedChangeListener((gr, id) -> { mode(c, titleId, id - 3100); shown.run(); });
     }

@@ -28,7 +28,7 @@ Not every game shows every row. A row appears only when the game's profile has t
 - **When to toggle:** if the picture is too soft, try SGSR 1 or FSR 1; if the frame rate is too low, try Bilinear or Nearest neighbor.
 - **What to expect:** the row appears only for a game whose network the app can replace (it is learned the first time the game runs) and not at all for a game with Resolution presets unless Tester settings are on. Changes apply from the next frame in the in-game panel.
 - **Default:** SGSR 1.
-- **FSR sharpness** (shown only with FSR 1): Off, Softer, Soft, Default, Max. Default: Default.
+- **Sharpness** (shown with SGSR 1 and FSR 1; labelled **FSR sharpness** under FSR 1 on a game's page and in the in-game panel): Off, Softer, Soft, Default, Max. Default: Default.
 - **A game on the DLSS stand-in** (Fire Emblem: Fortune's Weave, Star Fox) has its own Upscaler list instead: **GSR 2 (smooth images)**, **FSR 1 (sharp, fast)**, **Bilinear (fastest, softest)**, **FSR 3.1 (sharp, steady)**, with **Motion clarity** and a sharpness row where the mode has them. Fire Emblem: Fortune's Weave recommends FSR 3.1 on any phone.
 
 ### CRT filter
