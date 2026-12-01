@@ -1,0 +1,9 @@
+# Fresh save through the Bink intro, Joy-Con strap screen, Campaign menu, and The UAC level load into opening gameplay at default 30 fps.
+# Measured on Android (AYN Odin 3, Turnip_Gen8_V39-patched, fresh save, 2026-12-08): frame 2219 at 95 s (The UAC load), 2745 at 130 s (3D opening scene, 29.9 fps).
+android_save	new
+android_keys	f900:A*35/60
+android_secs	150
+android_reach	2400@125
+android_window	130	20
+android_shots	60,95,145
+android_hang	30

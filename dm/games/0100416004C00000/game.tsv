@@ -1,0 +1,60 @@
+# DOOM (0100416004C00000), 1.4.1 (v327680), SDK 6.4.0
+
+# ---- Identity ----
+title_id	0100416004C00000
+program_id	0100416004C00000
+
+# ---- App ----
+name	DOOM
+ipa	doom.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.4.1	main=c638a0730217792b1ceaecf0d635f410	sdk=e29be8ad6778527aa248310d0c71a8a5
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (?)
+modules	main sdk
+romfs_marker	base/gameresources.resources
+zip_store	.bik:.bk2:.bnk:.index:.mega2:.pages:.patch:.pck:.pindex:.png:.preload:.resources:.xml
+
+# ---- Memory ----
+# main sets a heap of at most the pool - 64 MB - 42 MB of bss (counted as used memory): a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_used	0x5800000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/base/=base /virtualtextures/=virtualtextures
+shader_note	DOOM shaders (id Tech 6 GLSLC .sb in gameresources_003.patch)
+
+# ---- Options ----
+option	DM_VK_CS_IMG_ALIAS	Bloom flash fix	Reads the aliased compute HDR storage image from a scratch copy so outdoor scenes do not flash bright bloom orbs on Adreno.	live
+# README.md, Found on this game: cross-format compute storage image aliasing (#982)
+recommend	any	option.DM_VK_CS_IMG_ALIAS=on
+option	DM_VK_LRZ_TOUCH	Qualcomm depth fix	Flushes stale Adreno LRZ bins across depth-buffer switches so 3D geometry and weapons draw without 8x8 blocky corruption. Qualcomm system driver only.	live
+# README.md, Found on this game: stale LRZ bins on Qualcomm (#1145)
+recommend	driver.id=8	option.DM_VK_LRZ_TOUCH=on
+option	DM_VK_DLOOP_KEEP	Qualcomm Pre-Z merge	Keeps simultaneous depth read+write Pre-Z draws in one render pass on drivers without feedback-loop extension so Qualcomm stays near 60 fps outdoors.	live
+# README.md, Found on this game: Pre-Z depth feedback pass splits on Qualcomm (#1318)
+recommend	driver.id=8	option.DM_VK_DLOOP_KEEP=on
+
+# ---- Frame rate ----
+# Reviewed FPSLocker Warehouse rows (0100416004C00000/C638A0730217792B.yaml, 1.4.1; every BSS offset independently verified from
+# main's .rela.dyn). flag_cap_u8 at @0x7377d64 (engine tick +0x24) locks fixed-speed cutscenes, scripted deaths and Bink intros to 30 fps
+# while normal gameplay runs up to 60 fps via com_adaptiveTick (MinHz 15, MaxHz = live cap) and 60 fps dynamic resolution budgets.
+# Default is 30 fps (fps_limit 30), offering measured 30 and 60 fps caps (fps_modes 30,60).
+fps_limit	30
+fps_limit_max	60
+fps_modes	30,60
+fpslocker	c638a0730217792b1ceaecf0d635f410	flag_cap_u8	@0x7377d64	1	0:30
+fpslocker	c638a0730217792b1ceaecf0d635f410	target_i32	@0x66b3f50	1	0
+fpslocker	c638a0730217792b1ceaecf0d635f410	target_f32	@0x66b3f54	1	0
+fpslocker	c638a0730217792b1ceaecf0d635f410	constant_i32	@0x66b3eb8	1	15:1
+fpslocker	c638a0730217792b1ceaecf0d635f410	constant_i32	@0x66b1560	1	1:1
+fpslocker	c638a0730217792b1ceaecf0d635f410	frame_scaled_f32	@0x593e9ec	1	0.966:1
+fpslocker	c638a0730217792b1ceaecf0d635f410	frame_scaled_f32	@0x593e954	1	0.99:1
