@@ -107,10 +107,11 @@ final class GameUpscaler {
     }
 
     /**
-     * Whether the in-game panel shows the rows: only for a game whose neural upscaler network the host can replace (it says so once the network has run: Native.ndsrStatus),
-     * remembered per game (ndsr_seen) so that the rows are there from the next start's first screens on, before the network's first frame. A host that cannot say: always
+     * Whether the in-game panel shows the rows for a game whose neural upscaler network the host can replace (Native.ndsrStatus),
+     * remembered per game (ndsr_seen) so that the rows are there from the next start's first screens on, before the network's first frame. A host that cannot say: always.
+     * SidePanel also shows the rows whenever the presented picture is smaller than its display rectangle (Native.presentUpscale).
      */
-    static boolean shown(Context c, String titleId) {
+    static boolean ndsrShown(Context c, String titleId) {
         int st = Native.ndsrStatus();
         String k = Prefs.gameKey("ndsr_seen", titleId);
         if (st > 0 && !Prefs.of(c).getBoolean(k, false)) Prefs.of(c).edit().putBoolean(k, true).apply();
