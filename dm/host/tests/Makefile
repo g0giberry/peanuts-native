@@ -112,6 +112,8 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_android_fmtlist
 # PEANUTS: cross-format compute storage aliasing
 	$(B)/t_android_csalias
+# PEANUTS: depth feedback loop keep-pass without fb_loop
+	$(B)/t_android_dloop
 # PEANUTS: sampler chosen by the view format
 	$(B)/t_android_sampfilter
 # PEANUTS: bounded draw ranges
@@ -565,6 +567,10 @@ $(B)/t_android_fmtlist: t_android_fmtlist.c $(VKA)/vka_fmtlist.h | $(B)
 # PEANUTS: cross-format compute storage aliasing (vka_csalias.h; vka_draw.c cs_img_alias_prep)
 run: $(B)/t_android_csalias
 $(B)/t_android_csalias: t_android_csalias.c $(VKA)/vka_csalias.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ $<
+# PEANUTS: depth feedback loop keep-pass without fb_loop (vka_dloop.h; vka_draw.c draw_body)
+run: $(B)/t_android_dloop
+$(B)/t_android_dloop: t_android_dloop.c $(VKA)/vka_dloop.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ $<
 # PEANUTS: a direct sampler must fit the sampled image view's filter features
 run: $(B)/t_android_sampfilter

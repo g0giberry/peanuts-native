@@ -5442,3 +5442,18 @@ times reorder by one picture). Thor, Turnip and the system driver: 58.6 new pict
 | `dm/tools/docs_patches.py`, `docs/agents/game-patches.md`, `docs/agents/symptoms.md` | 1, generated, generated | the key's binding; regenerated | `# PEANUTS` / generated |
 
 Upstream candidate: yes (the pump change for every game; the SPS bound per profile until a host measures each stream's reordering).
+
+### Opt-in depth feedback keep-pass without VK_EXT_attachment_feedback_loop_layout (DM_VK_DLOOP_KEEP) (2026-12-01)
+
+Adds opt-in `DM_VK_DLOOP_KEEP=1` (live, default `0`) so drivers lacking `VK_EXT_attachment_feedback_loop_layout` (e.g., Qualcomm `V@0800.72`) can keep a render pass open across simultaneous depth read+write draws (`vka_dloop_action`) when a game profile opts in, instead of splitting into 1-draw passes via `R.dread`.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_dloop.h` | new | `vka_dloop_action` pure helper | `PEANUTS(upstream-candidate)` |
+| `dm/gfx/vk_android/vka_draw.c` | 4 | include `vka_dloop.h`, `dloop_keep_note`, both `draw_body` sites | `PEANUTS` |
+| `dm/host/tests/t_android_dloop.c` | new | 16-case truth table + default/read-only assertions | `PEANUTS:` |
+| `dm/host/tests/Makefile` | 2 | `t_android_dloop` list + ASan/UBSan run rule | `PEANUTS:` |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DLOOP_KEEP` rows | `[PEANUTS]` |
+| `docs/reference/rendering.md` | 1 | `DM_VK_DLOOP_KEEP` fix + Odin 3 Qualcomm `nxreplay` A/B numbers | `<!-- PEANUTS -->` (under existing entry) |
+
+Upstream candidate: yes (every-game switch, off by default).

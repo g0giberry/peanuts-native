@@ -530,6 +530,7 @@ DM_VK_DISPATCH_SKIP	developer	Diagnostics			text			both
 DM_VK_DISPATCH_SKIP_KEY	developer	Diagnostics			text			both						
 DM_VK_DISP_OBJ	developer	Diagnostics			text			both						
 DM_VK_DISP_OBJ_EVERY	developer	Diagnostics			text			both						
+DM_VK_DLOOP_KEEP	developer	Graphics			text			both						
 DM_VK_DLSS	developer	Graphics			text			both						
 DM_VK_DLSS_JX	developer	Diagnostics			text			both						
 DM_VK_DLSS_JY	developer	Diagnostics			text			both						
