@@ -55,7 +55,7 @@ The live lines refresh once a second while the tab shows.
 ### Performance
 - **Frame rate cap**: the same choices as on the game page ([Settings: Performance](Settings-Performance.md#frame-rate-cap)), applied now. A game's frame limit list is 60, 45, 40, 30, 20 fps; other games: The game's own, 60, 30, 20, 15 fps.
 - **Full game speed at low frame rates** (games whose speed follows their frame rate) and **Hold 60 fps: never drop to 30, no frame holds**.
-- **Upscaler** (and **FSR sharpness**): for a game whose upscaler the app replaces; applies from the next frame. Hidden for a game with Resolution presets unless Settings > Developer > Tester settings is on.
+- **Upscaler** (and **Sharpness** / **FSR sharpness**): for a game whose upscaler the app replaces; applies from the next frame. Hidden for a game with Resolution presets unless Settings > Developer > Tester settings is on.
 - **Dynamic resolution**: a slider from Off to 30 %.
 - **Frame generation**: the on switch, target, multiplier and motion estimation resolution ([Settings: Performance](Settings-Performance.md#frame-generation)). The on switch is kept for this game (the same as the game page's Frame generation); the other choices count for every game.
 - The game's own **live** switches, if its profile has any.
