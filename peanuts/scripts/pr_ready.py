@@ -70,7 +70,7 @@ KNOWN_GAME_KEYS = {
     'fps_steps', 'fps_target', 'fpslocker', 'fpslocker_plan', 'game_args', 'game_env', 'gpu_timestamps', 'graphics_scale', 'ipa',
     'link_play', 'low_ram_app_pool_mb', 'low_ram_img_cache_max_mb', 'low_ram_place_part_mb', 'mem_alias', 'mem_map_limit', 'mem_reserve',
     'mem_stack', 'mem_used', 'mesh_prepass_cut', 'mesh_vegetation_cut', 'modules', 'name', 'nro_build', 'occlusion_split_pass', 'op_mode',
-    'option', 'option_group', 'option_patch', 'package', 'perf_mode', 'place_join_mb', 'present_interval', 'program_id',
+    'option', 'option_group', 'option_patch', 'package', 'pad_anti_deadzone', 'perf_mode', 'place_join_mb', 'present_interval', 'program_id',
     'push_desc_qcom_old', 'recommend', 'render_base', 'render_cfg', 'render_cond', 'render_quality', 'res_levels', 'res_preset',
     'res_preset_from', 'romfs_check', 'romfs_marker', 'romfs_substitute', 'rt_pool', 'sb_gw', 'scene_arg', 'scene_output', 'scene_scale',
     'scene_scale_palette', 'shader_groups', 'shader_key_skip', 'shader_note', 'shader_versions', 'shared_font', 'skip_layers',

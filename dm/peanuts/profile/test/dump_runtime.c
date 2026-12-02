@@ -88,6 +88,7 @@ int main(int argc, char **argv) {
     printf("tex_pool_range=%d\n", (int)p->tex_pool_range);   // PEANUTS
     printf("avc_low_latency=%d\n", (int)p->avc_low_latency);   // PEANUTS
     printf("avc_reorder=%d\n", (int)p->avc_reorder);   // PEANUTS
+    printf("pad_anti_deadzone=%s\n", p->pad_anti_deadzone);   // PEANUTS
     printf("movie_nv12_colorspace=%d\n", (int)p->movie_nv12_colorspace);   // PEANUTS
     printf("sb_gw=%d\n", (int)p->sb_gw);   // PEANUTS
     printf("tbuf_copy_off=%d\n", (int)p->tbuf_copy_off);   // PEANUTS
