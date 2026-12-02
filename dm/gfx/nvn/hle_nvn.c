@@ -22,6 +22,7 @@
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #include "nvn_progkeys.h"   // PEANUTS(upstream-candidate): program keys by serial
+#include "nvn_vprun.h"      // PEANUTS(upstream-candidate): sorted virtual-pool mapped run table
 #if PLAT_APPLE
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
@@ -2920,7 +2921,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
 enum { NVRUN = 1024, VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; nvn_vpruns prun; /* PEANUTS(upstream-candidate) */ };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_vp_count;   // PEANUTS: lock-free sparse pool count for fast-path lookups
@@ -2961,6 +2962,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     // mapping exists" (nvn_mtl.m vbuf_unaligned), which an aliased pool such as Super Mario Bros. Wonder's must not turn on
     if (o->vmode == 2) atomic_fetch_add(&g_vp_gen, 1);
     // PEANUTS end
+    nvn_vpruns_free(&v->prun);   // PEANUTS(upstream-candidate)
     free(v->pt); free(v); o->vp = NULL;
 }
 static void vpool_release(pool_t *o) { pthread_mutex_lock(&g_vp_mu); vpool_drop(o); pthread_mutex_unlock(&g_vp_mu); }
@@ -2990,6 +2992,7 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
         if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
         (*l)[((voff + o) >> 12) & (VPT_LEAF - 1)] = (vpte){phys ? phys + o : NULL, gen};
     }
+    if (!nvn_vpruns_set(&v->prun, voff, size, phys ? (uint64_t)(uintptr_t)phys : 0)) die("sparse pool run table allocation failed");   // PEANUTS(upstream-candidate)
 }
 static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp_mu; → 0 on failure
     uint64_t pg = (uint64_t)getpagesize();
@@ -3502,31 +3505,38 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
 }
 int nvn_sparse_pool(const void *pool) { return pool && ((const pool_t *)pool)->vp; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
-// PEANUTS begin: lock-free sparse pool check, contiguous physical range lookup, and clipped run enumeration for Vulkan gmem_map
+// PEANUTS begin: lock-free sparse pool check, O(log R) contiguous physical range lookup, and O(R) clipped run enumeration for Vulkan gmem_map
 int nvn_sparse_has(void) { return atomic_load_explicit(&g_vp_count, memory_order_acquire) > 0; }
-uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
-    if (!nvn_sparse_has() || !n) return 0;
+int nvn_sparse_run_bounds(uint64_t a, uint64_t *vlo_out, uint64_t *vhi_out, uint64_t *plo_out) {
+    if (!nvn_sparse_has()) return 0;
     pthread_mutex_lock(&g_vp_mu);
+    int hit = 0;
     struct vpool *v = vpool_at(NULL, a);
-    uint64_t run = 0;
     if (v) {
-        uint64_t offset = a - (uint64_t)(uintptr_t)v->base;
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        uint64_t offset = a - base;
         uint64_t cap = v->len < v->size ? v->len : v->size;
-        uint64_t limit = offset < cap ? cap - offset : 0;
-        if (n > limit) n = limit;
-        while (run < n) {
-            uint64_t page_off = (offset + run) & 0xfff;
-            const vpte *entry = vpt_get(v, offset + run);
-            if (!entry || !entry->phys) break;
-            uint64_t ptr = (uint64_t)(uintptr_t)entry->phys + page_off;
-            if (!run) *physical = ptr;
-            else if (ptr != *physical + run) break;
-            uint64_t bytes = 0x1000 - page_off;
-            run += bytes < n - run ? bytes : n - run;
+        if (offset < cap) {
+            const nvn_vprun *r = nvn_vpruns_find(&v->prun, offset);
+            if (r) {
+                uint64_t rhi = r->vhi < cap ? r->vhi : cap;
+                *vlo_out = base + r->vlo;
+                *vhi_out = base + rhi;
+                *plo_out = r->plo;
+                hit = 1;
+            }
         }
     }
     pthread_mutex_unlock(&g_vp_mu);
-    return run;
+    return hit;
+}
+uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
+    if (!nvn_sparse_has() || !n) return 0;
+    uint64_t vlo = 0, vhi = 0, plo = 0;
+    if (!nvn_sparse_run_bounds(a, &vlo, &vhi, &plo)) return 0;
+    *physical = plo + (a - vlo);
+    uint64_t avail = vhi - a;
+    return avail < n ? avail : n;
 }
 int nvn_sparse_runs(uint64_t *vlo, uint64_t *vhi, uint64_t *plo, int max) {
     if (!nvn_sparse_has() || max <= 0) return 0;
@@ -3534,36 +3544,19 @@ int nvn_sparse_runs(uint64_t *vlo, uint64_t *vhi, uint64_t *plo, int max) {
     int out = 0;
     for (int i = 0; i < g_nvp && out < max; i++) {
         const struct vpool *v = g_vp[i];
-        if (!v || !v->pt || !v->base) continue;
+        if (!v || !v->base) continue;
         uint64_t base = (uint64_t)(uintptr_t)v->base;
         uint64_t cap = (v->len < v->size ? v->len : v->size) & ~(uint64_t)0xfff;
-        uint64_t nleaf = (cap + (2u << 20) - 1) >> 21;
-        uint64_t r_vlo = 0, r_vhi = 0, r_plo = 0;
-        for (uint64_t l = 0; l < nleaf && out < max; l++) {
-            const vpte *leaf = v->pt[l];
-            if (!leaf) {
-                if (r_vhi > r_vlo) { vlo[out] = r_vlo; vhi[out] = r_vhi; plo[out] = r_plo; out++; r_vlo = r_vhi = r_plo = 0; }
-                continue;
-            }
-            uint64_t rem_pages = (cap - (l << 21)) >> 12;
-            uint64_t pend = rem_pages < VPT_LEAF ? rem_pages : VPT_LEAF;
-            for (uint64_t p = 0; p < pend && out < max; p++) {
-                const uint8_t *ph = leaf[p].phys;
-                uint64_t va = base + (l << 21) + (p << 12);
-                if (ph) {
-                    uint64_t pa = (uint64_t)(uintptr_t)ph;
-                    if (r_vhi > r_vlo && va == r_vhi && pa == r_plo + (r_vhi - r_vlo)) {
-                        r_vhi += 0x1000;
-                    } else {
-                        if (r_vhi > r_vlo) { vlo[out] = r_vlo; vhi[out] = r_vhi; plo[out] = r_plo; out++; }
-                        if (out < max) { r_vlo = va; r_vhi = va + 0x1000; r_plo = pa; }
-                    }
-                } else if (r_vhi > r_vlo) {
-                    vlo[out] = r_vlo; vhi[out] = r_vhi; plo[out] = r_plo; out++; r_vlo = r_vhi = r_plo = 0;
-                }
-            }
+        for (int k = 0; k < v->prun.n && out < max; k++) {
+            const nvn_vprun *r = &v->prun.r[k];
+            if (r->vlo >= cap) break;
+            uint64_t rhi = r->vhi < cap ? r->vhi : cap;
+            if (rhi <= r->vlo) continue;
+            vlo[out] = base + r->vlo;
+            vhi[out] = base + rhi;
+            plo[out] = r->plo;
+            out++;
         }
-        if (r_vhi > r_vlo && out < max) { vlo[out] = r_vlo; vhi[out] = r_vhi; plo[out] = r_plo; out++; }
     }
     pthread_mutex_unlock(&g_vp_mu);
     return out;
