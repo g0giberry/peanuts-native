@@ -336,8 +336,9 @@ typedef struct vka_img {
     // and the video pool registrations count (dm_codec_video_epoch) at which it was last checked for lying in a video pool
     int live_ix; struct vka_img *mnext; uint64_t vep;
     // PEANUTS: resolution scale (vka_resscale.inc): rsc: its VkImage is DM_RES_SCALE times the texture's size (w, h are the image's, d.width / d.height the texture's);
-    // rs_no: it is not to be scaled (what it is, or its shape was denied): not asked again
-    uint8_t rsc, rs_no;
+    // rs_no: it is not to be scaled (what it is, or its shape was denied): not asked again;
+    // rs_img: bound or registered as a shader storage image (under g_tmu), distinguishing real storage use from a speculative NVN_TEXTURE_FLAGS_IMAGE flag
+    uint8_t rsc, rs_no, rs_img;
     // PEANUTS: region writes queued for it and not yet copied (vka_tex.c mtl_tex_write_region; each holds a reference): it is not evicted meanwhile, and a pool drop
     // takes them back (rw_cancel_locked), since both give the image up whatever its reference count says
     uint32_t rw_pend;

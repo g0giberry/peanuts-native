@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../nvn/include/nvn.h"
 
 enum { VKRS_ONE = 4 };   // the factor's unit: quarters
 // DM_RES_SCALE's value as quarters: one of the factors offered, else 1x (an unknown value changes nothing rather than guessing)
@@ -60,6 +61,13 @@ static inline int vkrs_deny_add(vkrs_deny *t, uint32_t w, uint32_t h, uint32_t f
     if (vkrs_deny_find(t, w, h, fmt, flags) >= 0) return 0;
     if (t->n == VKRS_DENY_MAX) return -1;
     t->e[t->n++] = (vkrs_shape){w, h, fmt, flags, why};
+    return 1;
+}
+// PEANUTS: static NVN texture flags that disallow resolution scaling (NVN_TEXTURE_FLAGS_IMAGE is deferred until actual storage-image use via rs_img)
+enum { VKRS_BAD_FLAGS = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE };
+static inline int vkrs_flags_ok(const vkrs_deny *deny, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags, int rs_img) {
+    if ((flags & VKRS_BAD_FLAGS) || rs_img) return 0;
+    if (deny && vkrs_deny_find(deny, w, h, fmt, flags) >= 0) return 0;
     return 1;
 }
 
