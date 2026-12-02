@@ -27,4 +27,11 @@ static inline int vka_tc_sampled_content(int nvn2, unsigned texflags, unsigned p
     if (nvn2) return !(texflags & NVN_TEXTURE_FLAGS_COMPRESSIBLE);
     return has_data;
 }
+
+// Whether a sparse virtual-pool IMAGE texture (not LINEAR/COMPRESSIBLE/SPARSE, not BUFFER) whose first use is a shader sample should be uploaded via ST_SPARSE.
+static inline int vka_tc_vpool_sampled_image(unsigned texflags, int target, int sampled) {
+    if (!sampled || target == NVN_TEXTURE_TARGET_BUFFER) return 0;
+    if (!(texflags & NVN_TEXTURE_FLAGS_IMAGE)) return 0;
+    return !(texflags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE));
+}
 #endif
