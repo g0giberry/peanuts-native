@@ -96,6 +96,27 @@ static void t_deny(void) {
     CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 0) == 0 && vkrs_deny_find(t, 255, 1, 1, 0) == 255, "a full table still finds what it holds");
     free(t);
 }
+// PEANUTS begin: deferred NVN_TEXTURE_FLAGS_IMAGE rejection and deny-table matching
+static void t_flags(void) {
+    vkrs_deny *t = calloc(1, sizeof *t);
+    const uint32_t img_comp = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE;
+    CHECK(vkrs_flags_ok(t, 1268, 716, 122, NVN_TEXTURE_FLAGS_IMAGE, 0), "speculative IMAGE flag allowed when never bound as storage");
+    CHECK(vkrs_flags_ok(t, 1268, 716, 122, img_comp, 0), "COMPRESSIBLE | IMAGE allowed when never bound as storage");
+    CHECK(!vkrs_flags_ok(t, 1268, 716, 122, img_comp, 1), "rs_img=1 rejects scaling");
+    CHECK(!vkrs_flags_ok(t, 1268, 716, 122, 0, 1), "rs_img=1 rejects even without static IMAGE flag");
+    const uint32_t bad[] = {NVN_TEXTURE_FLAGS_LINEAR, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, NVN_TEXTURE_FLAGS_SPARSE, NVN_TEXTURE_FLAGS_VIDEO_DECODE};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        CHECK(!vkrs_flags_ok(t, 1268, 716, 122, bad[i], 0), "static bad flag %#x rejected", bad[i]);
+        CHECK(!vkrs_flags_ok(t, 1268, 716, 122, bad[i] | img_comp, 0), "static bad flag %#x | img_comp rejected", bad[i]);
+    }
+    CHECK(vkrs_deny_add(t, 1268, 716, 122, img_comp, 3) == 1, "deny shape with COMPRESSIBLE | IMAGE");
+    CHECK(!vkrs_flags_ok(t, 1268, 716, 122, img_comp, 0), "denied shape rejected");
+    CHECK(vkrs_flags_ok(t, 1268, 716, 122, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 0), "different flags not denied");
+    CHECK(vkrs_flags_ok(t, 848, 476, 122, img_comp, 0), "different size not denied");
+    CHECK(vkrs_flags_ok(t, 1268, 716, 37, img_comp, 0), "different format not denied");
+    free(t);
+}
+// PEANUTS end
 
 // ---- The module scan: SPIR-V by hand ----
 static unsigned SCAN(const uint32_t *w, size_t n, uint32_t b) { return vkrs_spv_scan(w, n, b, NULL); }   // PEANUTS: #734
@@ -188,7 +209,7 @@ static void t_fetch_bindings(void) {
 }
 
 int main(void) {
-    t_parse(); t_dim(); t_px(); t_tile(); t_region(); t_deny(); t_scan(); t_fetch_bindings();   // PEANUTS: #734
+    t_parse(); t_dim(); t_px(); t_tile(); t_region(); t_deny(); t_flags(); t_scan(); t_fetch_bindings();   // PEANUTS: #734
     if (fails) { printf("t_android_resscale: %d FAILED\n", fails); return 1; }
     printf("t_android_resscale: ok\n");
     return 0;
