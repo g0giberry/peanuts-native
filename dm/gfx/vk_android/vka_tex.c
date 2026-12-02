@@ -904,7 +904,17 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
     // through the page table and uploaded again when its mappings or those pages change (ST_SPARSE); render targets and images are GPU content. Its address is reserved, inaccessible
     // memory where nothing is mapped (no host alias on Android), so mem_any and the other checks below must not read it
     int sp = 0; unsigned pf = 0; if (t->pool && !nvn_pool_live(t->pool, &pf, &sp)) return ST_ZERO;   // a finalized pool: its memory may be unmapped (treg_dead)
-    if (sp) return sparse_sampled(t, f) ? ST_SPARSE : ST_ZERO;
+    // PEANUTS(upstream-candidate) begin: a virtual-pool texture flagged IMAGE (not SPARSE or COMPRESSIBLE, so not sparse_gpu) whose first use is a shader sample
+    // (id Tech 7 / DOOM Eternal keeps its 1024x1024 R8 glyph atlas in a virtual pool with flags=IMAGE and fills the mapped physical pages on the CPU):
+    // read from its mapped physical pages (ST_SPARSE / vtrack); any later GPU write sets gpu_owned and stops vtrack.
+    if (sp) {
+        if (sparse_sampled(t, f)) return ST_SPARSE;
+        if (sampled && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && d->target != NVN_TEXTURE_TARGET_BUFFER
+            && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE)))
+            return ST_SPARSE;
+        return ST_ZERO;
+    }
+    // PEANUTS(upstream-candidate) end
     int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0, comp = compressed(f);
     int is_vid = t->mem && dm_codec_is_video_mem(t->mem, t->L.size, NULL);
     // PEANUTS begin: profile tex_dirty_upload on Android. hle_nvn.c ft_add write-protected every texture it registered at nvnTextureInitialize, and nvn_ft_poll found the CPU's
