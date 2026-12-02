@@ -24,12 +24,44 @@ static void t_keys(void) {
     CHECK(all == 0xffff, "all sixteen buttons: %#llx", (unsigned long long)all);
 }
 // PEANUTS(upstream-candidate) begin
-// anti-deadzone: inside dz stays 0, just past dz jumps to anti_dz, full tilt stays DM_STICK_MAX
+// anti-deadzone: inside dz stays 0, just past dz jumps to anti_dz, full tilt stays DM_STICK_MAX; profile default and env override resolution
 static void t_anti_dz(void) {
     int32_t ax, ay;
     nxin_stick_ex(0.01f, 0, 0.02f, 0.30f, &ax, &ay); CHECK(ax == 0 && ay == 0, "anti-dz inside dz: %d %d", ax, ay);
     nxin_stick_ex(0.03f, 0, 0.02f, 0.30f, &ax, &ay); CHECK(ax > DM_STICK_MAX * 0.29 && ax < DM_STICK_MAX * 0.33 && ay == 0, "anti-dz just past dz: %d %d", ax, ay);
     nxin_stick_ex(1.0f, 0, 0.02f, 0.30f, &ax, &ay); CHECK(ax == DM_STICK_MAX && ay == 0, "anti-dz full tilt: %d %d", ax, ay);
+
+    float l = -1, r = -1;
+    CHECK(nxin_anti_deadzone_resolve(NULL, NULL, &l, &r) == 0 && l == 0 && r == 0, "unset both: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve(NULL, "", &l, &r) == 0 && l == 0 && r == 0, "unset env, empty profile: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("", "", &l, &r) == 0 && l == 0 && r == 0, "empty both: %f %f", l, r);
+
+    // profile default used when env is unset or empty
+    CHECK(nxin_anti_deadzone_resolve(NULL, "0.25", &l, &r) == 2 && fabsf(l - 0.25f) < 1e-6f && fabsf(r - 0.25f) < 1e-6f, "profile symmetric: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("", "0.15,0.30", &l, &r) == 2 && fabsf(l - 0.15f) < 1e-6f && fabsf(r - 0.30f) < 1e-6f, "profile asymmetric: %f %f", l, r);
+
+    // explicit env=0 overrides a non-zero profile default
+    CHECK(nxin_anti_deadzone_resolve("0", "0.25", &l, &r) == 1 && l == 0 && r == 0, "env 0 overrides profile: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("0,0", "0.15,0.30", &l, &r) == 1 && l == 0 && r == 0, "env 0,0 overrides profile: %f %f", l, r);
+
+    // explicit non-zero env overrides profile default
+    CHECK(nxin_anti_deadzone_resolve("0.20", "0.25", &l, &r) == 1 && fabsf(l - 0.20f) < 1e-6f && fabsf(r - 0.20f) < 1e-6f, "env symmetric overrides profile: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("0.10,0.40", "0.15,0.30", &l, &r) == 1 && fabsf(l - 0.10f) < 1e-6f && fabsf(r - 0.40f) < 1e-6f, "env asymmetric overrides profile: %f %f", l, r);
+
+    // clamping and malformed values
+    CHECK(nxin_anti_deadzone_resolve("-0.2", "0.25", &l, &r) == 1 && l == 0 && r == 0, "clamp negative: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve(NULL, "1.5", &l, &r) == 2 && fabsf(l - 0.9f) < 1e-6f && fabsf(r - 0.9f) < 1e-6f, "clamp >0.9: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("-0.1,1.2", NULL, &l, &r) == 1 && l == 0 && fabsf(r - 0.9f) < 1e-6f, "clamp pair: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("nan", NULL, &l, &r) == 1 && l == 0 && r == 0, "nan: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("inf", NULL, &l, &r) == 1 && l == 0 && r == 0, "inf: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("-inf", NULL, &l, &r) == 1 && l == 0 && r == 0, "-inf: %f %f", l, r);
+    CHECK(nxin_anti_deadzone_resolve("abc", NULL, &l, &r) == 1 && l == 0 && r == 0, "abc: %f %f", l, r);
+
+    // asymmetric l,r applied distinctly through nxin_pad_out_ex
+    nxin_pad p = {0}; uint64_t b; int32_t lx, ly, rx, ry;
+    nxin_pad_axis(&p, AA_X, 0.11f); nxin_pad_axis(&p, AA_Z, 0.11f);
+    nxin_pad_out_ex(&p, 0.1f, 0.0f, 0.40f, &b, &lx, &ly, &rx, &ry);
+    CHECK(lx > 0 && lx < DM_STICK_MAX * 0.05 && rx > DM_STICK_MAX * 0.39 && rx < DM_STICK_MAX * 0.42, "pad_out_ex asymmetric: lx=%d rx=%d", lx, rx);
 }
 // PEANUTS(upstream-candidate) end
 static void t_pad(void) {

@@ -158,6 +158,8 @@ SWITCH_BINDING = [
      'why': "a host gap, not the game's: the host asks for the text on a fixed Calc tick after Appear, while the applet on hardware answers once its own appear sequence has run, and some games (Monster Hunter Stories 2) miss the callbacks on the first tick; defaults to 0 (1 tick). The key goes once hle_swkbd.c times the text after Appear as the applet does, for every game"}),
     ('ikb_word_guard', 'on', {'what': 'InlineKeyboard UnsetUserWordInfo and empty SetUserWordInfo fire the released callback only when words were set', 'now': 'game', 'goal': 'host', 'purpose': 'runtime',   # PEANUTS
      'why': "a host gap, not the game's: the host does not follow the applet's release semantics for user words (whether UnsetUserWordInfo, or an empty SetUserWordInfo, calls the released callback when no words were registered), so off keeps the old behavior Monster Hunter Rise was checked with. The key goes once hle_swkbd.c follows the applet's release semantics for every game"}),
+    ('pad_anti_deadzone', '', {'what': 'default radial gamepad stick anti-deadzone (Android)', 'now': 'game', 'goal': 'game', 'purpose': 'runtime',   # PEANUTS(upstream-candidate)
+     'why': "compensates for a game's own internal stick deadzone (DM_PAD_ANTI_DEADZONE overrides)"}),
     ('movie_nv12_colorspace', '', {'what': 'per-game nv12-colorspace override for movie decoders (1..5)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',   # PEANUTS
      'why': "for games whose movie shader expects a fixed nv12-colorspace (e.g. 2 for Devil May Cry 3 SE) even when the H.264 stream has no VUI"}),
     ('vconv_range', '', {'what': 'CPU vertex conversion over the vertices a draw reads', 'now': 'game', 'goal': 'host', 'purpose': 'power',

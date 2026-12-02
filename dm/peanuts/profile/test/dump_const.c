@@ -65,6 +65,7 @@ int main(void) {
     printf("address_space=%d\n", (int)DM_GAME_ADDRESS_SPACE);
     printf("ikb_appear_delay=%d\n", (int)DM_GAME_IKB_APPEAR_DELAY);
     printf("ikb_word_guard=%d\n", (int)DM_GAME_IKB_WORD_GUARD);
+    printf("pad_anti_deadzone=%s\n", DM_GAME_PAD_ANTI_DEADZONE);
 // END GENERATED: scalar-dump
     { static const char *mods[] = DM_GAME_MODULES; for (int i = 0; i < DM_GAME_NMOD; i++) printf("modules[%d]=%s\n", i, mods[i]); }
     { static const struct { const char *build, *ver; } dv[] = {DM_GAME_DISPLAY_VERSIONS};   // real call sites wrap it in braces (hle_sdk16.c:16, hle_cheats.c:1719); no NDISPLAY_VERSIONS counterpart, sizeof is the count

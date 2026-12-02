@@ -2,6 +2,7 @@
 #include "input_map.h"
 #include "../motion_fusion.h"
 #include <math.h>
+#include <stdio.h>   // PEANUTS(upstream-candidate)
 #include <string.h>
 
 uint64_t nxin_key_button(int k, int labelled) {
@@ -112,6 +113,27 @@ void nxin_pad_out_ex(nxin_pad *p, float dz, float anti_l, float anti_r, uint64_t
 }
 void nxin_pad_out(nxin_pad *p, float dz, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     nxin_pad_out_ex(p, dz, 0, 0, buttons, lx, ly, rx, ry);
+}
+static void parse_anti_dz(const char *spec, float *l, float *r) {
+    float a = 0, b = 0;
+    if (spec && *spec) {
+        int n = sscanf(spec, "%f,%f", &a, &b);
+        if (n == 1) b = a;
+        else if (n < 1) a = b = 0;
+        if (!isfinite(a) || a < 0) a = 0;
+        else if (a > 0.9f) a = 0.9f;
+        if (!isfinite(b) || b < 0) b = 0;
+        else if (b > 0.9f) b = 0.9f;
+    }
+    if (l) *l = a;
+    if (r) *r = b;
+}
+int nxin_anti_deadzone_resolve(const char *env, const char *profile_def, float *l, float *r) {
+    if (env && *env) { parse_anti_dz(env, l, r); return 1; }
+    if (profile_def && *profile_def) { parse_anti_dz(profile_def, l, r); return 2; }
+    if (l) *l = 0;
+    if (r) *r = 0;
+    return 0;
 }
 // PEANUTS(upstream-candidate) end
 

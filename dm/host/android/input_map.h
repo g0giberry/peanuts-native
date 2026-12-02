@@ -52,6 +52,9 @@ void nxin_pad_out(nxin_pad *p, float deadzone, uint64_t *buttons, int32_t *lx, i
 void nxin_pad_out_ex(nxin_pad *p, float deadzone, float anti_l, float anti_r, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 void nxin_stick(float x, float y, float deadzone, int32_t *ox, int32_t *oy);   // one stick, Android axes in (y down), Switch axes out (y up)
 void nxin_stick_ex(float x, float y, float deadzone, float anti_deadzone, int32_t *ox, int32_t *oy);
+// Resolves gamepad anti-deadzone from env (DM_PAD_ANTI_DEADZONE) over profile_def (game.tsv pad_anti_deadzone):
+// "<r>" or "<l>,<r>", each clamped to 0..0.9. Returns 1 if env is non-empty (including "0"), 2 if profile_def is used, 0 if neither is set.
+int nxin_anti_deadzone_resolve(const char *env, const char *profile_def, float *l, float *r);
 // PEANUTS(upstream-candidate) end
 
 // ---------- On-screen controls ----------

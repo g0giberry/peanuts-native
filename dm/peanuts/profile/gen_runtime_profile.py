@@ -57,6 +57,7 @@ SCALAR = {
     'ADDRESS_SPACE': ('address_space', 'int'),   # hle_svc.c mem_init_once, guest_layout.h (game.tsv address_space, the NPDM's address space type)
     'IKB_APPEAR_DELAY': ('ikb_appear_delay', 'int'),   # PEANUTS: hle_swkbd.c h_ikb_Appear (game.tsv ikb_appear_delay)
     'IKB_WORD_GUARD': ('ikb_word_guard', 'int'),   # PEANUTS: hle_swkbd.c h_ikb_UnsetWords (game.tsv ikb_word_guard)
+    'PAD_ANTI_DEADZONE': ('pad_anti_deadzone', 'str'),   # PEANUTS: input_android.c anti_deadzone (game.tsv pad_anti_deadzone)
 }
 # PRESENCE: macros header() emits only when the game.tsv key is set (optional; absent means "the host decides some other way", e.g. by SDK version).
 PRESENCE = {'NVN_API_MAJOR': 'nvn_api_major', 'NVN_API_MINOR': 'nvn_api_minor'}
@@ -97,6 +98,7 @@ LAYOUT = [
     ('address_space', 'u32'),
     ('ikb_appear_delay', 'u32'),   # PEANUTS
     ('ikb_word_guard', 'u32'),   # PEANUTS
+    ('pad_anti_deadzone', 'char[32]'),   # PEANUTS
 ]
 
 
@@ -391,7 +393,9 @@ def build_profile_bytes(g, modules_override=None):
         macro = FIELD_MACRO.get(field)
         problem = appended_field_problem(field, typ)
         if problem: sys.exit(f'gen_runtime_profile.py: {problem}')
-        (p.u32 if typ == 'u32' else p.u64)(as_int(val(macro)))
+        m = re.fullmatch(r'char\[(\d+)\]', typ)
+        if m: p.raw(unq(val(macro)), int(m[1]))
+        else: (p.u32 if typ == 'u32' else p.u64)(as_int(val(macro)))
 
     out, _ = p.finish()
     return out
@@ -419,6 +423,7 @@ FIELD_NOTES = {
     'address_space': "game.tsv address_space, the NPDM's address space type: 39 = the Switch's 64 GB alias region (hle_svc.c mem_init_once, guest_layout.h)",
     'ikb_appear_delay': 'PEANUTS: game.tsv ikb_appear_delay (hle_swkbd.c h_ikb_Appear)',
     'ikb_word_guard': 'PEANUTS: game.tsv ikb_word_guard (hle_swkbd.c h_ikb_UnsetWords)',
+    'pad_anti_deadzone': 'PEANUTS: game.tsv pad_anti_deadzone (input_android.c anti_deadzone)',
 }
 # Scalar macros whose call sites want an int (the field itself keeps its LAYOUT width): the #define casts, and the dump files print it as %d.
 INT_CAST = {'MOVIE_NV12_COLORSPACE', 'IKB_APPEAR_DELAY'}
@@ -506,8 +511,8 @@ def appended_field_problem(field, typ):
     """Why a field appended after drs_ctl cannot be packed by the loop in build_profile_bytes, or None"""
     macro = FIELD_MACRO.get(field)
     if macro is None: return f'LAYOUT field {field} has no SCALAR row (add one: macro -> (field, kind))'
-    if typ not in ('u32', 'u64'): return f'LAYOUT field {field} is {typ}: a key appended after drs_ctl is a number (u32 or u64); a string or array needs its own encoder'
-    return None
+    if typ in ('u32', 'u64') or re.fullmatch(r'char\[\d+\]', typ): return None
+    return f'LAYOUT field {field} is {typ}: a key appended after drs_ctl is a number (u32 or u64) or string (char[N]); an array needs its own encoder'
 
 
 def layout_problems():

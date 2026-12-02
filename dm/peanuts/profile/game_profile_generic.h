@@ -83,6 +83,7 @@
 #define DM_GAME_ADDRESS_SPACE (g_profile.address_space)   // game.tsv address_space, the NPDM's address space type: 39 = the Switch's 64 GB alias region (hle_svc.c mem_init_once, guest_layout.h)
 #define DM_GAME_IKB_APPEAR_DELAY ((int)g_profile.ikb_appear_delay)   // PEANUTS: game.tsv ikb_appear_delay (hle_swkbd.c h_ikb_Appear)
 #define DM_GAME_IKB_WORD_GUARD (g_profile.ikb_word_guard)   // PEANUTS: game.tsv ikb_word_guard (hle_swkbd.c h_ikb_UnsetWords)
+#define DM_GAME_PAD_ANTI_DEADZONE (g_profile.pad_anti_deadzone)   // PEANUTS: game.tsv pad_anti_deadzone (input_android.c anti_deadzone)
 // END GENERATED: scalar-defines
 
 // Presence macros: upstream's #ifdef/#if-defined call sites are themselves converted (hle_sdk16.c, hle_nvn.c) to read g_profile.has_x at run time under

@@ -52,18 +52,22 @@ static float deadzone(void) {
     return g_dz;
 }
 // PEANUTS(upstream-candidate) begin
+#ifndef DM_GAME_PAD_ANTI_DEADZONE
+#define DM_GAME_PAD_ANTI_DEADZONE ""
+#endif
 static void anti_deadzone(float *l, float *r) {
     if (g_adz_l < 0) {
+#ifdef DM_RUNTIME_PROFILE
+        if (g_profile.magic != DM_PROFILE_MAGIC) { *l = 0; *r = 0; return; }
+#endif
         const char *e = getenv("DM_PAD_ANTI_DEADZONE");
+        const char *def = DM_GAME_PAD_ANTI_DEADZONE;
         float a = 0, b = 0;
-        if (e && *e) {
-            int n = sscanf(e, "%f,%f", &a, &b);
-            if (n == 1) b = a;
-            else if (n < 1) a = b = 0;
-            if (!(a >= 0)) a = 0; if (a > 0.9f) a = 0.9f;
-            if (!(b >= 0)) b = 0; if (b > 0.9f) b = 0.9f;
-            if (a > 0 || b > 0) LOG("input: DM_PAD_ANTI_DEADZONE=%.3f,%.3f", a, b);
-        }
+        int src = nxin_anti_deadzone_resolve(e, def, &a, &b);
+        if (src == 1 && (a > 0 || b > 0 || (def && *def)))
+            LOG("input: DM_PAD_ANTI_DEADZONE=%.3f,%.3f", a, b);
+        else if (src == 2 && (a > 0 || b > 0))
+            LOG("input: DM_PAD_ANTI_DEADZONE=%.3f,%.3f (profile)", a, b);
         g_adz_l = a; g_adz_r = b;
     }
     *l = g_adz_l; *r = g_adz_r;
@@ -150,6 +154,7 @@ static int take(int device, const char *name, int labelled) {   // under g_mu
     if (!had) {
         const char *e = getenv("DM_PAD_LABELLED");
         g_labelled[p] = e ? atoi(e) : labelled; memset(&g_pad[p], 0, sizeof g_pad[p]); g_pad[p].map = pad_map();   // 1: all four face buttons by label; 2: A and B by label, X and Y by position
+        { float al, ar; anti_deadzone(&al, &ar); }   // PEANUTS(upstream-candidate)
         g_since[p] = now_ns();
         dm_pad_players(pad_slot_mask(&g_slots));
         LOG("input: device %d (%s) is player %d%s", device, name && *name ? name : "unnamed", p + 1, g_labelled[p] == 1 ? ", face buttons by label" : g_labelled[p] == 2 ? ", A and B by label, X and Y by position" : "");

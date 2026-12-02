@@ -222,5 +222,26 @@ class UeMalloc(unittest.TestCase):   # PEANUTS: ue_malloc <main build> <layout> 
             self.assertIn(': ue_malloc takes <registered main build, once>', out, rows)
 
 
+class PadAntiDeadzone(unittest.TestCase):   # PEANUTS(upstream-candidate): pad_anti_deadzone (<r> or <l>,<r>, each 0..0.9)
+    def macro(self, rows):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir()
+            (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+            r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(Path(d, ID) / 'game.h')], env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return next(ln for ln in (Path(d, ID) / 'game.h').read_text().splitlines() if 'DM_GAME_PAD_ANTI_DEADZONE' in ln)
+
+    def test_valid(self):
+        self.assertEqual(self.macro(''), '#define DM_GAME_PAD_ANTI_DEADZONE ""')
+        for val in ('0', '0.25', '.3', '0.9', '0.15,0.30', '0,0.25'):
+            self.assertEqual(self.macro(f'pad_anti_deadzone\t{val}\n'), f'#define DM_GAME_PAD_ANTI_DEADZONE "{val}"', val)
+
+    def test_rejected(self):
+        for val in ('-0.1', '0.95', '1.0', '0.2,1.2', '0.1,0.2,0.3', 'nan', 'inf', 'abc', '0.1 0.2', '0.' + '1' * 30):
+            rc, out = header(f'pad_anti_deadzone\t{val}\n')
+            self.assertNotEqual(rc, 0, val)
+            self.assertIn(': pad_anti_deadzone must be <r> or <l>,<r>, each 0 to 0.9', out, val)
+
+
 if __name__ == '__main__':
     unittest.main()
