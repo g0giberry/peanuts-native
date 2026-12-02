@@ -46,30 +46,31 @@ static inline int vkrs_region(int32_t *off, int32_t *len, uint32_t side, uint32_
 // The bytes a scaled image takes for one that takes `bytes` at 1x (an estimate before it is made: the memory limit's question)
 static inline uint64_t vkrs_bytes(uint64_t bytes, uint32_t q) { return bytes * q * q / 16; }
 
-// Shapes that are not scaled again: a texture of this size, format and flags was scaled and then used in a way a scaled image does not take (vka_resscale.inc
-// rs_set_locked's reasons), so the next image of that shape is made at 1x and nothing changes scale back and forth. For the run; a full table denies nothing new
-// (the images then keep changing when the use comes again, each change logged)
+// Shapes that are not scaled again: a texture of this size, format, flags, target and layer count was scaled and then used in a way a scaled image does not take
+// (vka_resscale.inc rs_set_locked's reasons), so the next image of that shape is made at 1x and nothing changes scale back and forth. For the run; a full table
+// denies nothing new (the images then keep changing when the use comes again, each change logged)
 enum { VKRS_DENY_MAX = 256 };
-typedef struct { uint32_t w, h, fmt, flags; uint8_t why; } vkrs_shape;
+typedef struct { uint32_t w, h, fmt, flags, layers; uint8_t target, why; } vkrs_shape;
 typedef struct { uint32_t n; vkrs_shape e[VKRS_DENY_MAX]; } vkrs_deny;
-static inline int vkrs_deny_find(const vkrs_deny *t, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags) {
-    for (uint32_t i = 0; i < t->n; i++) if (t->e[i].w == w && t->e[i].h == h && t->e[i].fmt == fmt && t->e[i].flags == flags) return (int)i;
+static inline int vkrs_deny_find(const vkrs_deny *t, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags, uint8_t target, uint32_t layers) {
+    for (uint32_t i = 0; i < t->n; i++)
+        if (t->e[i].w == w && t->e[i].h == h && t->e[i].fmt == fmt && t->e[i].flags == flags && t->e[i].target == target && t->e[i].layers == layers) return (int)i;
     return -1;
 }
-static inline int vkrs_deny_add(vkrs_deny *t, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags, uint8_t why) {   // 1 = added, 0 = there already, -1 = full
-    if (vkrs_deny_find(t, w, h, fmt, flags) >= 0) return 0;
+static inline int vkrs_deny_add(vkrs_deny *t, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags, uint8_t target, uint32_t layers, uint8_t why) {   // 1 = added, 0 = there already, -1 = full
+    if (vkrs_deny_find(t, w, h, fmt, flags, target, layers) >= 0) return 0;
     if (t->n == VKRS_DENY_MAX) return -1;
-    t->e[t->n++] = (vkrs_shape){w, h, fmt, flags, why};
+    t->e[t->n++] = (vkrs_shape){w, h, fmt, flags, layers, target, why};
     return 1;
 }
 
 // What a translated module does with the resolution scale (the Ryujinx translator's own scale code, read from its support buffer: SupportBuffer.cs, member 5
 // render_scale; InstEmitAttribute.cs, TexturePass.cs, HelperFunctionManager.cs): VKRS_SPV_RT: it divides gl_FragCoord by render_scale[0]; VKRS_SPV_TEX: it reads
-// render_scale[1 + i] (the helpers of a fetch by integer coordinates from, or a size query of, a plain 2D texture); VKRS_SPV_PIXEL: it has a fetch, an image read or
-// a size query of an image that is no buffer or 1D texture (with VKRS_SPV_TEX unset: none of them goes through a helper, which is how the translator leaves texture
-// arrays, pool reads and other shapes). binding: the support buffer's binding in set 0 (UINT32_MAX: the module has none). 0 for words that are no module.   // PEANUTS: #734
-// fb (may be NULL): the set 0 bindings of the plain 2D textures the module fetches from or sizes by pixel, the ones whose scale the helpers read; a texture it only
-// samples by normalized coordinates reads right at any scale (#703: Digimon Story Time Stranger's lighting pass samples a 512x512 asset beside its scaled G-buffer).
+// render_scale[1 + i] (the helpers of a fetch by integer coordinates from, or a size query of, a 2D or 2D-array texture); VKRS_SPV_PIXEL: it has a fetch, an image
+// read or a size query of an image that is no buffer or 1D texture (with VKRS_SPV_TEX unset: none of them goes through a helper, which is how the translator leaves
+// descriptor arrays, pool reads and other shapes). binding: the support buffer's binding in set 0 (UINT32_MAX: the module has none). 0 for words that are no module.   // PEANUTS: #734
+// fb (may be NULL): the set 0 bindings of the 2D or 2D-array textures the module fetches from or sizes by pixel, the ones whose scale the helpers read; a texture it
+// only samples by normalized coordinates reads right at any scale (#703: Digimon Story Time Stranger's lighting pass samples a 512x512 asset beside its scaled G-buffer).
 // all: such a fetch or query whose image comes from no variable with a binding, or more bindings than b holds: every 2D texture of the stage counts
 #define VKRS_FB_MAX 24
 typedef struct { uint16_t b[VKRS_FB_MAX]; uint8_t n, all; } vkrs_fb;

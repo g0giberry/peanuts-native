@@ -86,14 +86,18 @@ static void t_region(void) {
 }
 static void t_deny(void) {
     vkrs_deny *t = calloc(1, sizeof *t);
-    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8) < 0, "an empty table denies");
-    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 2) == 1 && t->n == 1, "first add");
-    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 3) == 0 && t->n == 1 && t->e[0].why == 2, "the same shape is not added twice, its first reason stays");
-    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8) == 0, "found");
-    CHECK(vkrs_deny_find(t, 1280, 720, 37, 0) < 0 && vkrs_deny_find(t, 1280, 720, 44, 8) < 0 && vkrs_deny_find(t, 1280, 721, 37, 8) < 0 && vkrs_deny_find(t, 1281, 720, 37, 8) < 0, "another shape is not denied");
-    for (uint32_t i = 1; i < VKRS_DENY_MAX; i++) CHECK(vkrs_deny_add(t, i, 1, 1, 0, 0) == 1, "add %u", i);
-    CHECK(t->n == VKRS_DENY_MAX && vkrs_deny_add(t, 9999, 9, 9, 9, 0) == -1 && t->n == VKRS_DENY_MAX, "a full table takes nothing more");
-    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 0) == 0 && vkrs_deny_find(t, 255, 1, 1, 0) == 255, "a full table still finds what it holds");
+    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8, 1, 1) < 0, "an empty table denies");
+    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 1, 1, 2) == 1 && t->n == 1, "first add");
+    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 1, 1, 3) == 0 && t->n == 1 && t->e[0].why == 2, "the same shape is not added twice, its first reason stays");
+    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8, 1, 1) == 0, "found");
+    CHECK(vkrs_deny_find(t, 1280, 720, 37, 0, 1, 1) < 0 && vkrs_deny_find(t, 1280, 720, 44, 8, 1, 1) < 0 && vkrs_deny_find(t, 1280, 721, 37, 8, 1, 1) < 0 && vkrs_deny_find(t, 1281, 720, 37, 8, 1, 1) < 0, "another shape is not denied");
+    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8, 4, 1) < 0 && vkrs_deny_find(t, 1280, 720, 37, 8, 4, 2) < 0, "2D_ARRAY shapes do not collide with 2D");
+    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 4, 1, 4) == 1 && t->n == 2, "add 2D_ARRAY layers=1");
+    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 4, 2, 5) == 1 && t->n == 3, "add 2D_ARRAY layers=2");
+    CHECK(vkrs_deny_find(t, 1280, 720, 37, 8, 1, 1) == 0 && vkrs_deny_find(t, 1280, 720, 37, 8, 4, 1) == 1 && vkrs_deny_find(t, 1280, 720, 37, 8, 4, 2) == 2, "target and layers stay isolated");
+    for (uint32_t i = 3; i < VKRS_DENY_MAX; i++) CHECK(vkrs_deny_add(t, i, 1, 1, 0, 1, 1, 0) == 1, "add %u", i);
+    CHECK(t->n == VKRS_DENY_MAX && vkrs_deny_add(t, 9999, 9, 9, 9, 1, 1, 0) == -1 && t->n == VKRS_DENY_MAX, "a full table takes nothing more");
+    CHECK(vkrs_deny_add(t, 1280, 720, 37, 8, 1, 1, 0) == 0 && vkrs_deny_find(t, 255, 1, 1, 0, 1, 1) == 255, "a full table still finds what it holds");
     free(t);
 }
 
@@ -106,21 +110,23 @@ static void op(mod *m, uint32_t opc, int n, ...) {
     for (int i = 0; i < n; i++) m->w[m->n++] = __builtin_va_arg(ap, uint32_t);
     __builtin_va_end(ap);
 }
-enum { T_FLOAT = 1, T_INT, T_IMG2D, T_SIMG2D, T_PSIMG2D, V_TEX, C_5, C_0, C_1, T_PF, V_SUP, T_IMGBUF, T_SIMGBUF, T_PSIMGBUF, V_TBUF, T_ARR, T_PARR, V_ARR, C_4, T_IMG3D, T_PIMG3D, V_IMG3D, FIRST_FREE };
-// A module with a support buffer at set 0 binding sup (set sup_set), a 2D texture, a buffer texture, an array of 2D textures and a 3D storage image; body adds the function's instructions
+enum { T_FLOAT = 1, T_INT, T_IMG2D, T_SIMG2D, T_PSIMG2D, V_TEX, C_5, C_0, C_1, T_PF, V_SUP, T_IMGBUF, T_SIMGBUF, T_PSIMGBUF, V_TBUF, T_ARR, T_PARR, V_ARR, C_4, T_IMG3D, T_PIMG3D, V_IMG3D, T_IMG2DA, T_SIMG2DA, T_PSIMG2DA, V_TEX2DA, FIRST_FREE };
+// A module with a support buffer at set 0 binding sup (set sup_set), a 2D texture, a 2D-array texture, a buffer texture, an array of 2D textures and a 3D storage image; body adds the function's instructions
 static void base(mod *m, uint32_t sup, uint32_t sup_set) {
     memset(m, 0, sizeof *m);
     m->w[0] = 0x07230203u; m->w[1] = 0x00010500; m->w[2] = 0; m->w[3] = 200; m->w[4] = 0; m->n = 5;
     op(m, 71, 3, (uint32_t)V_SUP, 33u, sup); op(m, 71, 3, (uint32_t)V_SUP, 34u, sup_set);
     op(m, 71, 3, (uint32_t)V_TEX, 33u, 7u); op(m, 71, 3, (uint32_t)V_TEX, 34u, 0u);
+    op(m, 71, 3, (uint32_t)V_TEX2DA, 33u, 11u); op(m, 71, 3, (uint32_t)V_TEX2DA, 34u, 0u);
     op(m, 22, 2, (uint32_t)T_FLOAT, 32u); op(m, 21, 3, (uint32_t)T_INT, 32u, 1u);
     op(m, 25, 8, (uint32_t)T_IMG2D, (uint32_t)T_FLOAT, 1u, 0u, 0u, 0u, 1u, 0u); op(m, 27, 2, (uint32_t)T_SIMG2D, (uint32_t)T_IMG2D); op(m, 32, 3, (uint32_t)T_PSIMG2D, 0u, (uint32_t)T_SIMG2D);
+    op(m, 25, 8, (uint32_t)T_IMG2DA, (uint32_t)T_FLOAT, 1u, 0u, 1u, 0u, 1u, 0u); op(m, 27, 2, (uint32_t)T_SIMG2DA, (uint32_t)T_IMG2DA); op(m, 32, 3, (uint32_t)T_PSIMG2DA, 0u, (uint32_t)T_SIMG2DA);
     op(m, 25, 8, (uint32_t)T_IMGBUF, (uint32_t)T_FLOAT, 5u, 0u, 0u, 0u, 1u, 0u); op(m, 27, 2, (uint32_t)T_SIMGBUF, (uint32_t)T_IMGBUF); op(m, 32, 3, (uint32_t)T_PSIMGBUF, 0u, (uint32_t)T_SIMGBUF);
     op(m, 43, 3, (uint32_t)T_INT, (uint32_t)C_5, 5u); op(m, 43, 3, (uint32_t)T_INT, (uint32_t)C_0, 0u); op(m, 43, 3, (uint32_t)T_INT, (uint32_t)C_1, 1u); op(m, 43, 3, (uint32_t)T_INT, (uint32_t)C_4, 4u);
     op(m, 28, 3, (uint32_t)T_ARR, (uint32_t)T_SIMG2D, (uint32_t)C_4); op(m, 32, 3, (uint32_t)T_PARR, 0u, (uint32_t)T_ARR);
     op(m, 25, 8, (uint32_t)T_IMG3D, (uint32_t)T_FLOAT, 2u, 0u, 0u, 0u, 2u, 0u); op(m, 32, 3, (uint32_t)T_PIMG3D, 0u, (uint32_t)T_IMG3D);
     op(m, 32, 3, (uint32_t)T_PF, 2u, (uint32_t)T_FLOAT);
-    op(m, 59, 3, (uint32_t)T_PSIMG2D, (uint32_t)V_TEX, 0u); op(m, 59, 3, (uint32_t)T_PSIMGBUF, (uint32_t)V_TBUF, 0u); op(m, 59, 3, (uint32_t)T_PARR, (uint32_t)V_ARR, 0u);
+    op(m, 59, 3, (uint32_t)T_PSIMG2D, (uint32_t)V_TEX, 0u); op(m, 59, 3, (uint32_t)T_PSIMG2DA, (uint32_t)V_TEX2DA, 0u); op(m, 59, 3, (uint32_t)T_PSIMGBUF, (uint32_t)V_TBUF, 0u); op(m, 59, 3, (uint32_t)T_PARR, (uint32_t)V_ARR, 0u);
     op(m, 59, 3, (uint32_t)T_PIMG3D, (uint32_t)V_IMG3D, 0u); op(m, 59, 3, (uint32_t)T_PF, (uint32_t)V_SUP, 2u);
 }
 static void fetch(mod *m, uint32_t ptr_ty, uint32_t var, uint32_t simg_ty, uint32_t img_ty, uint32_t id0) {   // load, OpImage, OpImageFetch
@@ -145,6 +151,10 @@ static void t_scan(void) {
     CHECK(SCAN(m.w, m.n, 130) == VKRS_SPV_PIXEL, "a 2D fetch without a helper: %u", SCAN(m.w, m.n, 130));   // PEANUTS: #734
     base(&m, 130, 0); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, f); op(&m, 65, 5, (uint32_t)T_PF, f + 9, (uint32_t)V_SUP, (uint32_t)C_5, f + 50);
     CHECK(SCAN(m.w, m.n, 130) == (VKRS_SPV_PIXEL | VKRS_SPV_TEX), "a 2D fetch with the helper");   // PEANUTS: #734
+    base(&m, 130, 0); fetch(&m, T_PSIMG2DA, V_TEX2DA, T_SIMG2DA, T_IMG2DA, f);
+    CHECK(SCAN(m.w, m.n, 130) == VKRS_SPV_PIXEL, "a 2D-array fetch without a helper");
+    base(&m, 130, 0); fetch(&m, T_PSIMG2DA, V_TEX2DA, T_SIMG2DA, T_IMG2DA, f); op(&m, 65, 5, (uint32_t)T_PF, f + 9, (uint32_t)V_SUP, (uint32_t)C_5, f + 50);
+    CHECK(SCAN(m.w, m.n, 130) == (VKRS_SPV_PIXEL | VKRS_SPV_TEX), "a 2D-array fetch with the helper");
     base(&m, 130, 0); fetch(&m, T_PSIMGBUF, V_TBUF, T_SIMGBUF, T_IMGBUF, f);
     CHECK(SCAN(m.w, m.n, 130) == 0, "a buffer texture's fetch is no pixel fetch");   // PEANUTS: #734
     base(&m, 130, 0); op(&m, 65, 4, (uint32_t)T_PSIMG2D, f, (uint32_t)V_ARR, (uint32_t)C_1); fetch(&m, T_PSIMG2D, f, T_SIMG2D, T_IMG2D, f + 1);
@@ -164,6 +174,12 @@ static void t_fetch_bindings(void) {
     mod m; uint32_t f = FIRST_FREE; vkrs_fb fb;
     base(&m, 130, 0); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, f);
     vkrs_spv_scan(m.w, m.n, 130, &fb); CHECK(!fb.all && fb.n == 1 && fb.b[0] == 7 && vkrs_fb_has(&fb, 7) && !vkrs_fb_has(&fb, 8), "a 2D fetch names its binding: n %u all %u", fb.n, fb.all);
+    base(&m, 130, 0); fetch(&m, T_PSIMG2DA, V_TEX2DA, T_SIMG2DA, T_IMG2DA, f);
+    vkrs_spv_scan(m.w, m.n, 130, &fb); CHECK(!fb.all && fb.n == 1 && fb.b[0] == 11 && vkrs_fb_has(&fb, 11), "a 2D-array fetch names its binding");
+    base(&m, 130, 0); op(&m, 61, 3, (uint32_t)T_SIMG2DA, f, (uint32_t)V_TEX2DA); op(&m, 100, 3, (uint32_t)T_IMG2DA, f + 1, f); op(&m, 103, 4, (uint32_t)T_INT, f + 2, f + 1, (uint32_t)C_0);
+    vkrs_spv_scan(m.w, m.n, 130, &fb); CHECK(!fb.all && fb.n == 1 && fb.b[0] == 11, "a 2D-array size query names its binding");
+    base(&m, 130, 0); op(&m, 61, 3, (uint32_t)T_SIMG2DA, f, (uint32_t)V_TEX2DA); op(&m, 87, 4, (uint32_t)T_FLOAT, f + 1, f, (uint32_t)C_0);   // OpImageSampleImplicitLod
+    vkrs_spv_scan(m.w, m.n, 130, &fb); CHECK(!fb.all && fb.n == 0 && !vkrs_fb_has(&fb, 11), "a 2D-array sample by normalized coordinates names nothing");
     base(&m, 130, 0); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, f); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, f + 3);
     vkrs_spv_scan(m.w, m.n, 130, &fb); CHECK(!fb.all && fb.n == 1, "two fetches of one binding name it once: n %u", fb.n);
     base(&m, 130, 0); op(&m, 61, 3, (uint32_t)T_SIMG2D, f, (uint32_t)V_TEX); op(&m, 87, 4, (uint32_t)T_FLOAT, f + 1, f, (uint32_t)C_0);   // OpImageSampleImplicitLod
