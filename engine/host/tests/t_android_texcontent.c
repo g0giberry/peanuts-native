@@ -42,6 +42,16 @@ int main(void) {
     // a CPU_UNCACHED pool is CPU-writable: the fill's conditions (a flush, data) stay in storage_mode, not here
     CHECK(vka_tc_sampled_content(0, OK_T, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED, 0, 0, 1, 1, 1) == 1, "a CPU_UNCACHED pool's texture with data was kept out");
 
+    // virtual-pool sampled IMAGE textures (e.g. id Tech 7 / DOOM Eternal R8 glyph atlas)
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE, NVN_TEXTURE_TARGET_2D, 1) == 1, "a sampled virtual-pool IMAGE texture was kept out");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE, NVN_TEXTURE_TARGET_2D, 0) == 0, "an unsampled virtual-pool IMAGE texture was accepted");
+    CHECK(vka_tc_vpool_sampled_image(0u, NVN_TEXTURE_TARGET_2D, 1) == 0, "a non-IMAGE virtual-pool texture was accepted by vpool_sampled_image");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE, NVN_TEXTURE_TARGET_BUFFER, 1) == 0, "a BUFFER virtual-pool IMAGE texture was accepted");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_LINEAR, NVN_TEXTURE_TARGET_2D, 1) == 0, "a LINEAR virtual-pool IMAGE texture was accepted");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, NVN_TEXTURE_TARGET_2D, 1) == 0, "a LINEAR_RENDER_TARGET virtual-pool IMAGE texture was accepted");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE, NVN_TEXTURE_TARGET_2D, 1) == 0, "a COMPRESSIBLE virtual-pool IMAGE texture was accepted");
+    CHECK(vka_tc_vpool_sampled_image(NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE, NVN_TEXTURE_TARGET_2D, 1) == 0, "a SPARSE virtual-pool IMAGE texture was accepted");
+
     printf("t_android_texcontent: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

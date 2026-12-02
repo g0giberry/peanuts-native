@@ -627,11 +627,16 @@ static uint64_t g_nvn2_first[2];   // textures taken from their storage at a fir
 static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int cpuw, int rule_cpuw, int sampled, int copy_src) {   // copy_src (vka_tex_get_src). c: the storage's content as the GPU will see it (t->mem or gw_content's copy)
     const nvn_texdesc *d = &t->d;
     if (!t->mem || d->samples > 1 || f->kind >= 3) return ST_ZERO;   // TARGET_BUFFER dropped from this early-out (buffer textures tracked below)
-    // A sparse virtual pool's texture (nvn_mtl.m tex_from_storage): a sampled one holds what the CPU wrote into the physical pages mapped behind it (streamed textures), read
-    // through the page table and uploaded again when its mappings or those pages change (ST_SPARSE); render targets and images are GPU content. Its address is reserved, inaccessible
-    // memory where nothing is mapped (no host alias on Android), so mem_any and the other checks below must not read it
+    // A sparse virtual pool's texture (nvn_mtl.m tex_from_storage): a sampled one (including a sampled IMAGE texture without LINEAR/COMPRESSIBLE/SPARSE, e.g. id Tech 7's
+    // CPU-filled R8 glyph atlas) holds what the CPU wrote into the physical pages mapped behind it, read through the page table and uploaded again when its mappings or those
+    // pages change (ST_SPARSE); render targets and non-sampled/GPU-written images are GPU content. Its address is reserved, inaccessible memory where nothing is mapped (no host
+    // alias on Android), so mem_any and the other checks below must not read it
     int sp = 0; unsigned pf = 0; if (t->pool && !nvn_pool_live(t->pool, &pf, &sp)) return ST_ZERO;   // a finalized pool: its memory may be unmapped (treg_dead)
-    if (sp) return sparse_sampled(t, f) ? ST_SPARSE : ST_ZERO;
+    if (sp) {
+        if (sparse_sampled(t, f)) return ST_SPARSE;
+        if (vka_tc_vpool_sampled_image(d->flags, d->target, sampled)) return ST_SPARSE;
+        return ST_ZERO;
+    }
     int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0, comp = compressed(f);
     int is_vid = t->mem && dm_codec_is_video_mem(t->mem, t->L.size, NULL);
     // profile tex_dirty_upload on Android. nvn_texture.c ft_add write-protected every texture it registered at nvnTextureInitialize, and nvn_ft_poll found the CPU's
