@@ -574,7 +574,8 @@ def glslc_shaders(d, label, need=True, skip=(), sink=None, wide=False):   # PEAN
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
         if c < 0: continue
         if d.find(CTL_MAGIC, c + 4, h + size) >= 0:
-            out += glslc_program(d, h, size, label); continue
+            prog = glslc_program(d, h, size, label)   # PEANUTS(upstream-candidate): a spurious CTL_MAGIC hit in a 1-stage output makes find() see >=2 occurrences; fall through to glslc_section when glslc_program returns []
+            if prog: out += prog; continue   # PEANUTS(upstream-candidate)
         nctl, ncode = (struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]) if c + 0x708 <= h + size else (0, 0)   # 0: a control section the output does not hold
         ctl, code = d[c:c + nctl], d[c + nctl:c + nctl + ncode]
         st = glslc_stage(ctl, code) if nctl >= 0x760 and not nctl & 3 and c + nctl + ncode <= h + size else None
@@ -1454,6 +1455,108 @@ def idtech6_shaders(path, rel, ents, out):
             try: dec = zlib.decompressobj(-15).decompress(raw) if csz != sz else raw
             except zlib.error as x:
                 print(f'[RED] /{rel}#{nm}: {x}; not scanned', flush=True); continue
+            out += glslc_shaders(dec, f'/{rel}#{nm}', need=False)
+# PEANUTS(upstream-candidate) end
+
+# PEANUTS(upstream-candidate) begin: id Tech 7 IDCL v12 .resources archives (DOOM Eternal).
+IDTECH7_IDCL = b'IDCL'
+
+def _id7_parse_resources(f, rel):
+    """Parse an id Tech 7 IDCL v12 .resources archive -> [(name, data_off, comp_sz, uncomp_sz, comp_mode)] for renderProgResource entries."""
+    hdr = f.read(0x7c)
+    if len(hdr) != 0x7c or hdr[:4] != IDTECH7_IDCL:
+        raise ValueError('not a valid IDCL header')
+    ver = struct.unpack_from('<I', hdr, 4)[0]
+    if ver != 12:
+        raise ValueError(f'unsupported IDCL version {ver}')
+    num_files, _, num_dep_idx, num_str_idx = struct.unpack_from('<4I', hdr, 0x20)
+    sz_strings, off_strings, _, off_entries, _, off_60, _ = struct.unpack_from('<7Q', hdr, 0x38)
+    if sz_strings < 8:
+        raise ValueError('truncated IDCL string table header')
+    f.seek(off_strings)
+    st_hdr = f.read(8)
+    if len(st_hdr) != 8:
+        raise ValueError('truncated IDCL string count')
+    num_strs = struct.unpack('<Q', st_hdr)[0]
+    offs_sz = 8 * num_strs
+    blob_sz = sz_strings - 8 - offs_sz
+    if blob_sz < 0:
+        raise ValueError('invalid IDCL string table size')
+    offs_raw = f.read(offs_sz)
+    str_blob = f.read(blob_sz)
+    if len(offs_raw) != offs_sz or len(str_blob) != blob_sz:
+        raise ValueError('truncated IDCL string table')
+    str_offs = struct.unpack(f'<{num_strs}Q', offs_raw)
+
+    def get_str(idx):
+        if idx >= num_strs:
+            raise ValueError(f'IDCL string index {idx} out of range ({num_strs})')
+        o = str_offs[idx]
+        if o >= blob_sz:
+            raise ValueError(f'IDCL string offset {o} out of range ({blob_sz})')
+        e = str_blob.find(b'\0', o)
+        return (str_blob[o:] if e < 0 else str_blob[o:e]).decode('utf-8', 'replace')
+
+    f.seek(off_60 + num_dep_idx * 4)
+    str_idx_raw = f.read(8 * num_str_idx)
+    if len(str_idx_raw) != 8 * num_str_idx:
+        raise ValueError('truncated IDCL string index table')
+    str_idx_tbl = struct.unpack(f'<{num_str_idx}Q', str_idx_raw)
+
+    f.seek(off_entries)
+    entries_raw = f.read(num_files * 0x90)
+    if len(entries_raw) != num_files * 0x90:
+        raise ValueError('truncated IDCL file entry table')
+
+    out = []
+    for i in range(num_files):
+        q = struct.unpack_from('<18Q', entries_raw, i * 0x90)
+        si = q[4]
+        if si + 1 >= num_str_idx:
+            raise ValueError(f'IDCL entry {i} string index {si} out of range ({num_str_idx})')
+        ts = get_str(str_idx_tbl[si])
+        if ts != 'renderProgResource':
+            continue
+        ns = get_str(str_idx_tbl[si + 1])
+        data_off, comp_sz, uncomp_sz, comp_mode = q[7], q[8], q[9], q[14] & 0xffff
+        if comp_sz > 0 and uncomp_sz > 0:
+            out.append((ns, data_off, comp_sz, uncomp_sz, comp_mode))
+    return out
+
+def idtech7_jobs(files, parts=64):
+    """id Tech 7 IDCL v12 .resources archives (DOOM Eternal: renderProgResource entries in base/gameresources*.resources). -> (jobs, taken paths)"""
+    jobs, taken = [], set()
+    for p, r in files:
+        if not r.lower().endswith('.resources'): continue
+        with open(p, 'rb') as f:
+            h = f.read(8)
+            if len(h) < 8 or h[:4] != IDTECH7_IDCL or struct.unpack_from('<I', h, 4)[0] != 12: continue
+            taken.add(p)
+            f.seek(0)
+            try: ents = _id7_parse_resources(f, r)
+            except ValueError as x:
+                print(f'[RED] /{r}: {x}; not scanned', flush=True); continue
+        if not ents: continue
+        ents.sort(key=lambda e: e[1])
+        step = max(sum(e[2] for e in ents) / parts, 1)
+        cur, acc = [], 0
+        for e in ents:
+            cur.append(e); acc += e[2]
+            if acc >= step: jobs.append((p, r, (IDTECH7_IDCL, tuple(cur)))); cur, acc = [], 0
+        if cur: jobs.append((p, r, (IDTECH7_IDCL, tuple(cur))))
+    return jobs, taken
+
+def idtech7_shaders(path, rel, ents, out):
+    """A range of id Tech 7 renderProgResource shader bundles from an IDCL v12 .resources archive, Oodle-decompressed when comp_mode == 2."""
+    with open(path, 'rb') as f:
+        for nm, off, csz, usz, cm in ents:
+            f.seek(off); raw = f.read(csz)
+            if len(raw) != csz:
+                print(f'[RED] /{rel}#{nm}: short read {len(raw)} != {csz}; not scanned', flush=True); continue
+            if cm == 0: dec = raw
+            elif cm == 2: dec = oodle(raw, usz)
+            else:
+                print(f'[RED] /{rel}#{nm}: unsupported IDCL compression mode {cm}; not scanned', flush=True); continue
             out += glslc_shaders(dec, f'/{rel}#{nm}', need=False)
 # PEANUTS(upstream-candidate) end
 
@@ -4398,6 +4501,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == IDTECH6_SER:   # PEANUTS(upstream-candidate): id Tech 6 .resources/.patch .sb shader bundles (idtech6_jobs)
         idtech6_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == IDTECH7_IDCL:   # PEANUTS(upstream-candidate): id Tech 7 IDCL v12 renderProgResource shader bundles (idtech7_jobs)
+        idtech7_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] == CPK:   # entries of a CRI CPK (cpk_jobs)
         cpk_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -5281,9 +5387,10 @@ def scan_jobs(files, want=None, mains=(), nros=()):
     mv_jobs, mvgls = mvgl_jobs(by_head)   # PEANUTS: Digimon Story Time Stranger's 64-bit MVGL archives
     tt_jobs, tts = ttdat_jobs(by_head)   # PEANUTS: LEGO CITY UNDERCOVER's TT Games DAT archives
     id6_jobs, id6s = idtech6_jobs(files)   # PEANUTS(upstream-candidate): id Tech 6 .resources/.patch archives (DOOM)
+    id7_jobs, id7s = idtech7_jobs(files)   # PEANUTS(upstream-candidate): id Tech 7 IDCL v12 .resources archives (DOOM Eternal)
     # PEANUTS: Schedule package ranges alongside other split jobs.
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs + id6_jobs   # PEANUTS: + mv_jobs, + tt_jobs, + id6_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts and p not in id6s]   # PEANUTS: and mvgls, and tts, and id6s
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs + id6_jobs + id7_jobs   # PEANUTS: + mv_jobs, + tt_jobs, + id6_jobs, + id7_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts and p not in id6s and p not in id7s]   # PEANUTS: and mvgls, and tts, and id6s, and id7s
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
     return big, files
 
