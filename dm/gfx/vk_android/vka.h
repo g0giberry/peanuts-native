@@ -374,6 +374,7 @@ int vka_tex_rs_up(vka_img *im, VkCommandBuffer cb);               // 1 = scaled 
 int vka_tex_rs_down(vka_img *im, VkCommandBuffer cb, int why);    // 1 = at 1x (now or already), 0 = it could not be made 1x now; no render pass open in cb
 void vka_rs_stats(char *b, size_t n, double frames);
 int vka_rp_rs(const p_set_rt *rt, int has_rt);                    // vka_draw.c: the targets brought to one scale: 1 scaled, 0 at 1x, -1 not possible this time
+void vka_tex_rs_mix_note(vka_img *const *im, int n);              // log why unscalable target(s) in a mixed pass failed rs_can_locked
 // A rectangle of the texture's level 0 as im's pixels (unchanged for an unscaled image); 0 = nothing of it lies inside
 static inline int vka_rs_rect(const vka_img *im, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
     if (!im->rsc) return 1;
