@@ -67,6 +67,21 @@ class Type2Sampler(unittest.TestCase):
         self.assertIn("if type2_sampler(nm): e['flags'] |= VK['BF_SAMP_RAW']", src)
         self.assertIn('DMSH_VK_BF_SAMP_RAW', BIND.read_text())
 
+    def test_ubo_tex_type2_sampler(self):   # PEANUTS(upstream-candidate)
+        u2 = functions()['ubo_tex_type2_sampler']
+        self.assertEqual(u2('fp_t_cb393220_20E10012'), ((1, 0x12 * 4), (2, 0x384 * 4)))
+        self.assertEqual(u2('fp_t_cb393221_21568511'), ((2, 0x511 * 4), (2, 0x55A * 4)))
+        self.assertEqual(u2('cp_t_cb393219_20E5800A'), ((0, 0xA * 4), (2, 0x396 * 4)))
+        self.assertEqual(u2('vp_t_cb917517_20E6032D'), ((10, 0x32D * 4), (10, 0x398 * 4)))
+        self.assertEqual(u2('fp_t_cb5_20004010'), ((2, 0x10 * 4), (2, 0x1 * 4)))
+        self.assertIsNone(u2('fp_t_cb720898_2000005A'))      # c2 texture
+        self.assertIsNone(u2('fp_t2d_cb196615_10568000'))   # type 1
+        self.assertIsNone(u2('fp_t_cb65538_3041005C'))      # type 3
+        self.assertIsNone(u2('fp_t_cb131076_20000010'))     # sb=1 (not a game UBO)
+        self.assertIsNone(u2('fp_i_cb393220_20E10012'))     # image
+        src = BUILD.read_text()
+        self.assertIn("if ubo_tex_type2_sampler(nm): e['flags'] |= VK['BF_SAMP_RAW']", src)
+
 
 if __name__ == '__main__':
     unittest.main()

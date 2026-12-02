@@ -436,6 +436,19 @@ def type2_texture(name):
     if abi.C2_TEX <= b < abi.C2_SEPTEX and (b - abi.C2_TEX) % abi.C2_ROW == 0: return (b - abi.C2_TEX) // abi.C2_ROW
     if abi.C2_SEPTEX <= b < abi.C2_SAMP and (b - abi.C2_SEPTEX) % abi.C2_ROW == 0: return abi.SEPTEX_SLOT0 + (b - abi.C2_SEPTEX) // abi.C2_ROW
     return None
+
+
+def ubo_tex_type2_sampler(name):
+    """Handle type 2 (Ryujinx's SeparateSamplerId) where both the texture handle and the raw sampler ID live in the game's own uniform buffers
+    (3 <= tb <= 16 and 3 <= sb <= 16; id Tech 7 / DOOM Eternal: fp_t_cb393220_20E10012 = texture in c[4] byte 0x48, sampler ID in c[5] byte 0xE10).
+    → ((tex uniform slot, tex byte offset), (samp uniform slot, samp byte offset)) or None"""
+    m = re.fullmatch(r'[a-z]+_t\w*?_cb(\d+)_([0-9A-F]+)', name)
+    if not m: return None
+    slots, h = int(m.group(1)), int(m.group(2), 16)
+    tb = slots & 0xffff
+    sb = (slots >> 16) - 1 if slots >> 16 else tb
+    if not (h >> 28 == 2 and 3 <= tb <= 16 and 3 <= sb <= 16): return None
+    return (tb - 3, (h & 0x3fff) * 4), (sb - 3, ((h >> 14) & 0x3fff) * 4)
 # PEANUTS(upstream-candidate) end
 
 
@@ -443,6 +456,8 @@ def sampler_half(name):
     """The sampler of a texture name, as dmsh_build.py reflect gives the MSL <name>Smplr member: (kind, reg, off)"""
     t2 = type2_sampler(name)   # PEANUTS(upstream-candidate): the sampler ID in a uniform word (flag BF_SAMP_RAW, set by the caller)
     if t2: return abi.KIND_SAMP_UBO, t2[0], t2[1]
+    u2 = ubo_tex_type2_sampler(name)   # PEANUTS(upstream-candidate): type-2 handle with both texture and raw sampler ID in game UBOs
+    if u2: return abi.KIND_SAMP_UBO, u2[1][0], u2[1][1]
     ut = NS['decode_ubo_tex'](name)
     if ut: return (abi.KIND_SAMP_ID, ut[1][1], 0) if ut[1][0] == 'id' else (abi.KIND_SAMP_UBO, ut[1][0], ut[1][1])
     d = NS['decode_tex'](name)
@@ -508,6 +523,10 @@ def classify(stage, r, res, m):
     elif texlike and desc != spv.VK_UNIFORM_TEXEL and ubo_tex_c2_sampler(nm):   # PEANUTS: texture in a game uniform buffer, sampler in c2 (its sampler half: sampler_half, KIND_SAMP)
         (treg, toff), s = ubo_tex_c2_sampler(nm)
         e.update(kind=abi.KIND_SAMP, reg=s) if desc == spv.VK_SAMPLER else e.update(kind=abi.KIND_TEX_UBO, reg=treg, off=toff)
+    elif texlike and desc != spv.VK_UNIFORM_TEXEL and (u2 := ubo_tex_type2_sampler(nm)):   # PEANUTS(upstream-candidate): handle type 2 with texture and raw sampler ID in game UBOs
+        (treg, toff), (sreg, soff) = u2
+        if desc == spv.VK_SAMPLER: e.update(kind=abi.KIND_SAMP_UBO, reg=sreg, off=soff, flags=e['flags'] | VK['BF_SAMP_RAW'])
+        else: e.update(kind=abi.KIND_TEX_UBO, reg=treg, off=toff)
     elif texlike:
         d = NS['decode_tex'](nm)
         if not d: e['kind'] = abi.KIND_UNKNOWN
@@ -523,6 +542,7 @@ def classify(stage, r, res, m):
     if desc == spv.VK_COMBINED and e['kind'] in (abi.KIND_TEX, abi.KIND_TEX_UBO):
         e['skind'], e['sreg'], e['soff'] = sampler_half(nm)
         if type2_sampler(nm): e['flags'] |= VK['BF_SAMP_RAW']   # PEANUTS(upstream-candidate)
+        if ubo_tex_type2_sampler(nm): e['flags'] |= VK['BF_SAMP_RAW']   # PEANUTS(upstream-candidate)
     return e
 
 
