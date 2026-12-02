@@ -1,0 +1,32 @@
+# PEANUTS: Provisional profile for DOOM Eternal (0100B1A00D8CE000), 1.15 (v983040), SDK 12.3.1
+
+# ---- Identity ----
+title_id	0100B1A00D8CE000
+program_id	0100B1A00D8CE000
+
+# ---- App ----
+name	DOOM Eternal
+ipa	doom_eternal.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v983040	1.15	main=3aaa4d3e5a1a0f88aebdb473568ed36d	sdk=2217a4a3c1f3c883278de72f8b008224
+package	v983040
+shader_versions	v983040
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	base/gameresources.resources
+zip_store	.bk2:.lightdb:.pck:.resources:.snd:.streamdb:.wad
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x400000000
+mem_stack	0x10000000
+mem_used	0xB000000
+app_pool	0xCD500000
+sys_resource	0x800000
+
+# ---- Shader split ----
+shader_groups	/base/=base
+shader_note	DOOM Eternal shaders (id Tech 7 IDCL v12 renderProgResource in gameresources*.resources)
