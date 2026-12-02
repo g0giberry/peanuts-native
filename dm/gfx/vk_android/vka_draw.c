@@ -260,6 +260,7 @@ static void ub_flush(void) {
     for (int i = 0; i < n; i++) {
         uint64_t dst = UB.q.e[i].dst, sz = UB.q.e[i].n; const uint8_t *data = UB.q.e[i].data;
         if (!sz) continue;
+        vka_tex_gw_update(dst, sz, data);   // PEANUTS(upstream-candidate): record into g_gw once per coalesced flush entry instead of per OP_UPDATE_UB
         for (int j = 0; j < i; j++) if (UB.q.e[j].dst < dst + sz && dst < UB.q.e[j].dst + UB.q.e[j].n) {   // PEANUTS: #503 #505 #562 #563
             vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             break;
@@ -293,8 +294,7 @@ int vka_rp_ub_defer(uint64_t dst, uint64_t n, const void *data) {
     int changed = 0;
     if (!vka_ub_defer(&UB.q, dst, n, data, &changed)) return 0;   // PEANUTS: coalesced inline uniform buffer updates
     if (!changed) return 1;
-    // PEANUTS: the update log in vka_ub_defer.h replaces UB.seq and UB.m_valid here
-    vka_tex_gw_update(dst, n, data);
+    // PEANUTS: the update log in vka_ub_defer.h replaces UB.seq and UB.m_valid here; g_gw is updated at ub_flush()
     { void inst_reset_on_ub(void); inst_reset_on_ub(); }
     return 1;
 }
@@ -1153,23 +1153,36 @@ static int texstats_table(const vka_bstate *s, uint64_t fs, const vka_res *r, in
     return m;
 }
 int vka_mesh_on(void) { return V.mesh && !V.memu; }
+// PEANUTS(upstream-candidate): clamp a uniform buffer's overlap/shadow size to the shader's proven static byte extent when available
+static uint64_t ub_clamp_size(const vka_shader *sh, uint32_t binding, uint64_t size) {
+    if (!size || size > V.ub_range) size = size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range);
+    if (VKA_ENV("DM_VK_UB_EXTENT", 1) && sh && !(sh->inst_bind && sh->inst_bind - 1 == binding)) {
+        uint32_t ext = vkue_find(&sh->ubext, binding);
+        if (ext && ext < size) size = ext;
+    }
+    return size;
+}
 // A uniform buffer: bound in place when Vulkan's offset alignment allows (and no inline update is deferred over it in the open pass), else a scratch copy
-static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
-    if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
+static int ubo_desc(const vka_shader *sh, uint32_t binding, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
+    uint64_t full = !size || size > V.ub_range ? (size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range)) : size;
+    uint64_t ext = ub_clamp_size(sh, binding, full);
     VkBuffer b; VkDeviceSize o;
-    uint64_t run = vka_gpu_addr_run(addr, size, &b, &o);   // PEANUTS: resolve virtual pool UBOs
-    if (UB.q.n && ub_overlaps(addr, run ? run : size)) {   // PEANUTS
-        uint64_t sz = run && run < size ? run : size;
+    uint64_t run = vka_gpu_addr_run(addr, full, &b, &o);   // PEANUTS: resolve virtual pool UBOs
+    uint64_t csz = run && run < ext ? run : ext;
+    if (UB.q.n && ub_overlaps(addr, csz)) {   // PEANUTS
+        uint64_t sz = csz;
         // PEANUTS: a shadow made earlier in this pass is reused while no update since touched its range and no other write was recorded (vka_ub_defer.h memo)
         uint64_t oth = vka_tex_gw_other();
         int mi = vka_ub_memo_find(&UB.q, addr, sz, oth);
         if (mi >= 0) { *bi = (VkDescriptorBufferInfo){UB.m_span[mi].buf, UB.m_span[mi].off, sz}; return 1; }
         vka_span s; if (!vka_scratch(sz, V.ub_align, &s)) return 0;
-        if (!vka_tex_gw_read(addr, sz, s.ptr) && !cpu_read(addr, s.ptr, (size_t)sz)) memset(s.ptr, 0, (size_t)sz);
+        if (vka_tex_gw_read(addr, sz, s.ptr)) ub_apply(addr, s.ptr, (size_t)sz);
+        else if (!cpu_read(addr, s.ptr, (size_t)sz)) memset(s.ptr, 0, (size_t)sz);
         mi = vka_ub_memo_put(&UB.q, addr, sz, oth); UB.m_span[mi] = s;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
     if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
+    size = full;
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
     if (!cpu_read(addr, s.ptr, size)) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
     else if (run) VRED_ONCE("uniform buffer at %#llx is not %llu-byte aligned: bound as a copy of the CPU's bytes", (unsigned long long)addr, (unsigned long long)V.ub_align);
@@ -1912,7 +1925,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (r[i].what) {
-            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
+            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(sh, r[i].binding, r[i].addr, r[i].size, bi);
                 // A storage buffer bound shorter than the game bound it (a range of a virtual pool cut at the first run of physical memory, ssbo_desc): the shader's reads past what is bound are undefined
                 if (ok && storage && r[i].size && bi->range < r[i].size) {
                     static struct { uint64_t key, addr, size; unsigned binding; } seen[64]; static int ns; int dup = 0;   // (render thread only) each distinct shader, binding and buffer once
@@ -2463,11 +2476,18 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
             return 1;
         }
         for (int i = 0; i < g_wk.n[st]; i++) {
+            if (r[i].what == VKA_R_TBUF || (r[i].what == VKA_R_IMG && (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER))) {
+                uint64_t ta = 0, tb = 0; VkFormat tf; uint32_t tx;
+                int want = r[i].dim & DMSH_VK_DIM_SINT ? 2 : r[i].dim & DMSH_VK_DIM_UINT ? 1 : 0;
+                int stor = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                if (r[i].tid && vka_tex_id_tbuf_rec(r[i].tid, want, stor, &ta, &tb, &tf, &tx) && ub_overlaps(ta, tb)) return 1;
+                continue;
+            }
             if (r[i].what != VKA_R_BUF) continue;
             if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                 if (ub_overlaps(r[i].addr, r[i].size ? r[i].size : V.sb_range)) return 1;
             } else if (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                uint64_t sz = !r[i].size || r[i].size > V.ub_range ? (r[i].size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range)) : r[i].size;
+                uint64_t sz = ub_clamp_size(sh[st], r[i].binding, r[i].size);
                 if (ub_overlaps(r[i].addr, sz) && !vka_tex_gw_read(r[i].addr, sz, NULL)) return 1;
             }
         }
