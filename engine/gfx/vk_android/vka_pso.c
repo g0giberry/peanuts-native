@@ -170,7 +170,7 @@ static uint64_t pck_hash_of(void *ctx, uint64_t key) { (void)ctx; return vka_sha
 static VkPipelineCache g_pc; static char g_pc_path[1024], g_pw_path[1100]; static uint64_t g_made, g_saved_at, g_save_ns; static double g_create_ms;
 static size_t g_pc_bytes;   // the pipeline cache file's size at its last read or save (vka_pso_save)
 static uint64_t g_ngfx, g_ncs, g_nfail, g_ncs_over, g_create_ns, g_frame_made;   // all pipelines made (frame path, background and prewarm); g_frame_made / g_create_ns: on the frame path only
-static uint64_t g_probe_hit, g_probe_miss, g_probe_miss_ns;          // GPL: the cache-only try before a link (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+static uint64_t g_probe_hit, g_probe_miss, g_probe_miss_ns;          // cache-only tries (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
 static _Atomic uint64_t g_save_ns_total, g_hy_draws, g_pw_wait_ns;
 // startup pipeline prewarm and its progress counters.
 static void pw_load(void); static void pw_start(int wait); static int pw_save(void);
@@ -407,7 +407,7 @@ void gpb_pso_line(char *out, size_t n) {
     if (!n) return;
     int k = snprintf(out, n, "%llu graphics + %llu compute pipelines (%llu failed, %llu compute (program, layout) pairs not made for shared memory, %llu on the frame path), %llu set layouts, %.0f ms creating", (unsigned long long)g_ngfx, (unsigned long long)g_ncs,
                      (unsigned long long)g_nfail, (unsigned long long)g_ncs_over, (unsigned long long)g_frame_made, (unsigned long long)g_nlayouts, g_create_ms);
-    if (V.gpl && k > 0 && (size_t)k + 3 < n) { memcpy(out + k, "; ", 3); vka_gpl_line(out + k + 2, n - (size_t)k - 2); }
+    if ((V.gpl || V.cache_ctl) && k > 0 && (size_t)k + 3 < n) { memcpy(out + k, "; ", 3); vka_gpl_line(out + k + 2, n - (size_t)k - 2); }
     size_t o = strlen(out); char a[960]; vka_pso_async_line(a, sizeof a);   // 960, was 200: the line was cut before the counts of the draws not skipped (vka_gfx_pipeline_now)
     if (a[0] && o + 2 < n) snprintf(out + o, n - o, "; %s", a);
     // the prefetch and the frame path's links on a line of their own, when they changed (the line above is already cut by some callers)
@@ -1101,11 +1101,17 @@ static void opt_queue(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layou
 }
 void vka_gpl_line(char *out, size_t n) {
     pthread_mutex_lock(&g_mu);
-    if (n) snprintf(out, n, "libraries %llu vertex input / %llu pre-rasterization / %llu fragment shader / %llu fragment output / %llu combined, %.0f ms; %llu linked (%.1f ms), %llu optimized in the background, %llu waiting; "
-                    "cache-only tries %llu hit / %llu missed (%.0f ms in the misses)%s",
-                    (unsigned long long)g_nlib[L_VI], (unsigned long long)g_nlib[L_PRE], (unsigned long long)g_nlib[L_FS], (unsigned long long)g_nlib[L_FO], (unsigned long long)g_nlib[L_PREFS], g_lib_ms,
-                    (unsigned long long)g_nlinked, g_link_ms, (unsigned long long)g_nopt, (unsigned long long)atomic_load(&g_opt_waiting), (unsigned long long)g_probe_hit, (unsigned long long)g_probe_miss,
-                    g_probe_miss_ns / 1e6, atomic_load(&g_gpl_off) ? "; OFF for this run (pre-rasterization refused)" : "");
+    if (n) {
+        if (V.gpl)
+            snprintf(out, n, "libraries %llu vertex input / %llu pre-rasterization / %llu fragment shader / %llu fragment output / %llu combined, %.0f ms; %llu linked (%.1f ms), %llu optimized in the background, %llu waiting; "
+                     "cache-only tries %llu hit / %llu missed (%.0f ms in the misses)%s",
+                     (unsigned long long)g_nlib[L_VI], (unsigned long long)g_nlib[L_PRE], (unsigned long long)g_nlib[L_FS], (unsigned long long)g_nlib[L_FO], (unsigned long long)g_nlib[L_PREFS], g_lib_ms,
+                     (unsigned long long)g_nlinked, g_link_ms, (unsigned long long)g_nopt, (unsigned long long)atomic_load(&g_opt_waiting), (unsigned long long)g_probe_hit, (unsigned long long)g_probe_miss,
+                     g_probe_miss_ns / 1e6, atomic_load(&g_gpl_off) ? "; OFF for this run (pre-rasterization refused)" : "");
+        else
+            snprintf(out, n, "cache-only tries %llu hit / %llu missed (%.0f ms in the misses)",
+                     (unsigned long long)g_probe_hit, (unsigned long long)g_probe_miss, g_probe_miss_ns / 1e6);
+    }
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -2490,9 +2496,9 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
         pstate *P = malloc(sizeof *P);
         int filled = 0;   // P is whole (pstate_fill counts its stages before it can fail: a count alone does not say so)
         uint64_t tf = now_ns();   // the fill's time (g_pfill_ns)
-        if (P && gpl_on()) { filled = pstate_fill(P, sh, lay, k); uint64_t d = now_ns() - tf, mx = atomic_load(&g_pfill_max_ns);
+        if (P && (V.cache_ctl || gpl_on())) { filled = pstate_fill(P, sh, lay, k); uint64_t d = now_ns() - tf, mx = atomic_load(&g_pfill_max_ns);   // cache-only try needs V.cache_ctl, not GPL
                              atomic_fetch_add(&g_pfill_n, 1); atomic_fetch_add(&g_pfill_ns, d); while (d > mx && !atomic_compare_exchange_weak(&g_pfill_max_ns, &mx, d)) {} }
-        if (filled) {   // filled   // (the cache-only try needs pipelineCreationCacheControl, which GPL is on with)
+        if (filled && V.cache_ctl) {   // gate cache-only try on V.cache_ctl (like cs_obtain), not gpl_on()
             P->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             uint64_t t0 = now_ns();
             VkResult r = vk.vkCreateGraphicsPipelines(V.dev, g_pc, 1, &P->ci, NULL, &p);
