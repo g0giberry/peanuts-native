@@ -181,7 +181,8 @@ static _Atomic uint32_t g_pw_processed;
 static pthread_t g_pw_workers[4];
 static int g_pw_threads;
 static _Atomic int g_pp_skip;   // PEANUTS: Play anyway (nxhost_prewarm_skip): the startup prewarm and the preparing step stop where they are
-static _Atomic int g_pw_running;   // PEANUTS: prewarm threads not yet returned (pp_prepare waits for them before it drops the shader modules)
+static _Atomic int g_pw_running;   // PEANUTS: prewarm threads not yet returned (pp_prepare skips dropping shader modules while any are running)
+static _Atomic int g_pp_busy;   // PEANUTS: vka_pso_prepare_launch is running pp_prepare (cw_main waits for it before using shader modules)
 static _Atomic uint32_t g_sw_new; static _Atomic int g_sw_open;   // PEANUTS: the records new to the list this run, and whether pw_load has run (vka_pso_watch)
 // PEANUTS: Smoother next start, learning on (sw_*, after pw_mark_bad): the switch (-1 not read yet), the file, the records the start makes first and waits for
 static _Atomic int g_sw_on = -1, g_sw_dirty, g_sw_loaded, g_sw_wait; static char g_sw_path[1200]; static uint32_t g_sw_hot_n; static _Atomic uint32_t g_sw_hot_done; static int g_sw_only;   // PEANUTS
@@ -367,6 +368,7 @@ void vka_pso_save(int force) {
 }
 // PEANUTS: the Android front end calls this after the profile and pack are loaded, before entering guest code.
 void vka_pso_prepare_launch(void) {
+    atomic_store(&g_pp_busy, 1);   // PEANUTS: keep cw_main idle until pp_prepare (and vka_shader_drop_modules) finishes
     const char *enabled = getenv("DM_VK_PREWARM");
     int seed = dm_vk_prewarm_seed_len && VKA_ENV("DM_VK_PREWARM_SEED", 1);
     int sw = sw_on();   // PEANUTS: Smoother next start (learning on): a start without the profile's seed, and one on a driver that does not prewarm, waits too
@@ -383,6 +385,7 @@ void vka_pso_prepare_launch(void) {
         }
     }
     pp_prepare();   // PEANUTS: the shader parts of the profile's programs, before the game starts (below)
+    atomic_store(&g_pp_busy, 0);   // PEANUTS
     atomic_store(&g_pw_start_total, 0);
 }
 
@@ -1378,8 +1381,8 @@ static void sw_wait_hot(void) {
     uint64_t t0 = now_ns();
     while (atomic_load(&g_sw_hot_done) < g_sw_hot_n && atomic_load(&g_pw_running) > 0 && !atomic_load(&g_pp_skip)) usleep(5000);
     for (int i = 0; i < g_pw_threads; i++) pthread_detach(g_pw_workers[i]);
-    atomic_store(&g_pw_counting, 0); atomic_store(&g_sw_wait, 0);   // the start's progress is pp_prepare's from here (it counts in g_pw_processed); a pp_prepare with
-                                                                     // programs to prepare still waits for these threads before it drops the shader modules, as before
+    atomic_store(&g_pw_counting, 0); atomic_store(&g_sw_wait, 0);   // the start's progress is pp_prepare's from here (it counts in g_pw_processed); detached prewarm
+                                                                     // workers keep running in the background without blocking pp_prepare
     uint32_t done = atomic_load(&g_sw_hot_done);
     VLOG("Smoother next start: %u of the %u pipelines the runs before used made before the game starts, in %.2f s%s%s", done, g_sw_hot_n, (now_ns() - t0) / 1e9,
          atomic_load(&g_pp_skip) ? " (Play anyway)" : done < g_sw_hot_n ? " (the threads stopped: memory)" : "",
@@ -1717,7 +1720,7 @@ static int cw_cmp(const void *a, const void *b) { uint64_t x = ((const cw_item *
 static void *cw_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-cswarm"); vka_fp_host("vk-cswarm");
     setpriority(PRIO_PROCESS, 0, 10);
-    while (atomic_load(&g_pw_running) > 0) usleep(200000);   // the prewarm list first (its compute records are what the game met; the startup wait is theirs)
+    while (atomic_load(&g_pw_running) > 0 || atomic_load(&g_pp_busy)) usleep(200000);   // PEANUTS: the prewarm list and pp_prepare first (its compute records are what the game met; the startup wait is theirs)
     int cap = VKA_ENV("DM_VK_CS_WARM_MAX", 256); if (cap < 1) return NULL;
     uint64_t *keys = malloc((size_t)cap * sizeof *keys); cw_item *it = malloc((size_t)cap * sizeof *it);
     int n = keys && it ? vka_shader_lib_stage_keys(DMSH_VK_STAGE_CS, keys, cap) : -1;
@@ -2137,10 +2140,9 @@ static void pp_prepare(void) {
     if (atomic_load(&g_pg_skipped)) VLOG("preparing shaders: %u program(s) left out (a run ended inside them)", (unsigned)atomic_load(&g_pg_skipped));
     if (made_to < g_pp_total) VLOG("preparing shaders: stopped at %u of %u programs (Play anyway): the rest is prepared at the next start", made_to, g_pp_total);
     pthread_mutex_lock(&g_save_mu); pcl_save(1); pthread_mutex_unlock(&g_save_mu);
-    // The modules of every program were made for it: dropped, once the prewarm threads (which use modules too) are done and while no library is kept by module
-    while (atomic_load(&g_pw_running) > 0) usleep(20000);
+    // PEANUTS: do not wait on detached vk-prewarm workers here (blocking guest entry on 1-slot Turnip); drop modules only if no prewarm workers are running and no library is kept by module
     pthread_mutex_lock(&g_mu); int kept = g_lib[L_PRE].n || g_lib[L_FS].n || g_lib[L_PREFS].n; pthread_mutex_unlock(&g_mu);
-    size_t dropped = kept ? 0 : vka_shader_drop_modules();
+    size_t dropped = (kept || atomic_load(&g_pw_running) > 0) ? 0 : vka_shader_drop_modules();
     VLOG("preparing shaders: done, %u programs in %.1f s (%llu with their shader parts made, %llu without: a shader the library lacks or the driver refused; %.0f ms of compiles over %d threads); "
          "%zu shader modules made for it dropped", g_pp_total, (now_ns() - t0) / 1e9, (unsigned long long)atomic_load(&g_pp_made), (unsigned long long)atomic_load(&g_pp_none),
          atomic_load(&g_pp_ns) / 1e6, up, dropped);
