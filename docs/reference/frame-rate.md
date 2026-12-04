@@ -521,6 +521,17 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** a step down happens only from above 0 (`cur > 0`), on both paths. A step down that has to be taken back within 300 frames still backs off as before. `dm/tools/tests/test_vk_floor_latch.py` drives `floor_auto` through repeated calm and burst stretches.
 - **Found on:** the floor's own logic, from the review of GitHub pull request #1799 (by g0giberry) for #606; checked by the test, not yet on a phone.
 
+### The auto GPU clock floor latches at the highest clock when recording overlap stretches span p90 (Android)
+
+- **Symptom:** (Android) on a host-DCVS ("highest only") Adreno kernel with Turnip (`DM_VK_GPU_FLOOR_AUTO=1`), a 60 fps game with ample GPU headroom latches at the highest clock (`100 %`) even while holding target FPS, or oscillates rapidly between 0 % and 100 % and backs off into long holds.
+- **Cause:** `floor_auto` (`vka_dev.c`) judged both boost and drop solely on frame span p90 (recording start to GPU end). When CPU recording overlaps the previous frame's GPU work, span p90 can exceed `period + 0.5 ms` (and stay above `period - 5 ms`) even though GPU busy time is well below the period and frames present on time. Conversely, a 60-frame minimum hold at max clock let brief drops bounce back inside the failure window and ratchet backoff.
+- **Fix:** on host-DCVS kernels (`host_bin`), `floor_auto` (`vka_dev.c`, with present intervals recorded in `vka_present.c`) pairs span p90 with GPU busy p90 (`mtl_gpu_ms`) and an outlier-resistant 30-frame mean present interval:
+  - Default `DM_VK_GPU_FLOOR_OVER` scales with the period as `min(3% of period, 0.5)` ms (overridable via `VKA_ENVF` with `-1` sentinel).
+  - Raising to `top` requires `p90 > per + over` AND either (a) mean present interval `> per + over` with GPU busy p90 `>= 40%` of the period (avoids boosting on CPU-only stalls), or (b) GPU busy p90 within `min(6% of period, 1.0)` ms of the period for 60 consecutive frames (sustained GPU-tight boost even before present slips).
+  - Dropping to `0` fires on `p90 < per - lo` OR when GPU busy p90 `< per - gpu_lo` (where `gpu_lo = min(lo, 20% of period)` unless `DM_VK_GPU_FLOOR_LO` is explicitly set) while present interval stays `<= per + over`.
+  - After the first transition (`changed_f > 0`), host-DCVS holds at max clock for at least 180 frames (`min_hold`) before dropping, uses a 180-frame failure window (`fail_win`, matching the ~100–150 frame KGSL idle hysteresis + 30-frame window so 300+ frame calm gaps do not ratchet backoff), and keeps the 600-frame reset window. Non-host-DCVS stepped floors are unchanged.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) at 60 fps on the AYN Odin 3 (Adreno 830, Turnip) and `dm/tools/tests/test_vk_floor_auto.py` / `dm/tools/tests/test_vk_floor_latch.py`.
+
 ### The KGSL floor's beat read its switches at every submission (Android)
 
 - **Symptom:** (Android) in a game that submits many times a frame, the replay thread spends a few percent of its time in `getenv`: about 4 % of it in Rhythm Heaven Groove's RPG mode (about 24 submissions a frame), on a host-DCVS Adreno with Turnip where the floor's beat runs.
