@@ -94,9 +94,10 @@ final class Overlay {
     private final Context ctx;
     private final PowerManager power;
     private List<Cluster> clusters;   // read once: /sys/devices/system/cpu/cpufreq/policy*, main cluster first
-    private int ticks, thermal = -1, level = -1, noted = -2, batLevel = -1;
-    private float headroom = Float.NaN, batTemp = Float.NaN;
-    private boolean charging;
+    private final dev.peanuts.ui.DeviceStats deviceStats = new dev.peanuts.ui.DeviceStats(new File("/"));   // PEANUTS: GPU load % and clock
+    private int ticks, thermal = -1, level = -1, noted = -2, batLevel = -1, gpuBusy = -1, gpuMhz = -1;
+    private float headroom = Float.NaN, batTemp = Float.NaN, ampsAvg = Float.NaN, batWatts = Float.NaN;
+    private boolean charging, wasCharging;
     private long notedAt;
     private final float[] rate = new float[6];
 
@@ -163,10 +164,27 @@ final class Overlay {
         if (b == null) return;
         int l = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), s = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100), t = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
         int st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int mv = b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
         batLevel = l >= 0 && s > 0 ? l * 100 / s : -1;
         batTemp = t != Integer.MIN_VALUE ? t / 10f : Float.NaN;
         // plugged in counts: the PNM-N49 reports "discharging" on a 5 V charger that only holds the level
         charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+        if (charging != wasCharging) ampsAvg = Float.NaN;
+        wasCharging = charging;
+        if (charging) {
+            batWatts = Float.NaN;
+        } else {
+            BatteryManager bm = ctx.getSystemService(BatteryManager.class);
+            float amps = bm == null ? Float.NaN : dev.peanuts.ui.GameStats.amps(bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW));
+            if (!Float.isNaN(amps)) ampsAvg = Float.isNaN(ampsAvg) ? amps : ampsAvg + (amps - ampsAvg) * 0.3f;
+            batWatts = dev.peanuts.ui.GameStats.watts(ampsAvg, mv);
+        }
+    }
+
+    private void readGpu() {
+        if (ticks % 2 != 1 && (gpuBusy >= 0 || gpuMhz > 0)) return;   // every 1 s
+        gpuBusy = deviceStats.gpuBusy();
+        gpuMhz = deviceStats.gpuMhz();
     }
 
     private float mainCap() {
@@ -211,6 +229,7 @@ final class Overlay {
         if (dot || cpu) readCpu();
         if (dot) { readThermal(); level = level(); note(); }
         if (bat) readBattery();
+        if (gpu) readGpu();
         boolean fresh = (fps || gpu) && Native.fps(rate);
 
         // One short item a line, so that the block fits in the black bar right of the game's 16:9 picture on a wide phone and stays off the game's own HUD
@@ -229,11 +248,14 @@ final class Overlay {
         if (fps && fresh) line(s, String.format(Locale.ROOT, "%.1f ms", rate[2]));
         if (fps && (rate[3] == 1 || rate[3] == 2)) line(s, "LSFG");
         if (fps && rate[3] < 0) line(s, "no LSFG");
-        if (gpu && fresh && rate[5] >= 0) line(s, String.format(Locale.ROOT, "GPU %.1f ms", rate[5]));
+        if (gpu) {
+            String gpuVal = dev.peanuts.overlay.FrameStats.gpuText(rate[5], fresh, gpuBusy, gpuMhz);
+            if (!gpuVal.isEmpty()) line(s, "GPU " + gpuVal);
+        }
         if (cpu) caps(s);
         if (soc) dev.peanuts.overlay.SocTemp.append(s);   // PEANUTS: SoC temperature line (SocTemp)
         if (bat && batLevel >= 0)
-            line(s, (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f°C ", batTemp)) + batLevel + (charging ? "% ⚡\uFE0E" : "%"));
+            line(s, (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f°C ", batTemp)) + batLevel + (charging ? "% ⚡\uFE0E" : "%") + dev.peanuts.overlay.FrameStats.powerText(batWatts, charging));
         if (mem && memTotal > 0) {   // two short lines, as the others: the game process's resident set, then the phone's RAM in use / total, "low" in red when Android says so
             line(s, MemText.app(rss));
             line(s, MemText.system(memTotal, memAvail));
@@ -242,7 +264,7 @@ final class Overlay {
                 s.setSpan(new ForegroundColorSpan(DOT[2]), s.length() - 3, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
-        return dev.peanuts.overlay.Hud.table(ctx, s, rate, fresh, level, mainCap(), batTemp, batLevel, charging, rss, memTotal, memAvail, memLow);   // every line at the overlay's one size (GameActivity.OVERLAY_SP): at 8 sp a smaller second size would no longer read   // PEANUTS: the table style (Hud)
+        return dev.peanuts.overlay.Hud.table(ctx, s, rate, fresh, level, mainCap(), batTemp, batLevel, charging, batWatts, gpuBusy, gpuMhz, rss, memTotal, memAvail, memLow);   // every line at the overlay's one size (GameActivity.OVERLAY_SP): at 8 sp a smaller second size would no longer read   // PEANUTS: the table style (Hud)
     }
 
     /** The text with its colours (the dot's, "low"), so that a change of colour alone counts as a change of the text */

@@ -93,13 +93,13 @@ public final class Hud {
 
     /** The block: {@code classic} when the style is "classic", otherwise the table (null when no row) */
     public static CharSequence table(Context c, CharSequence classic, float[] rate, boolean fresh, int level, float cap, float batTemp, int batLevel, boolean charging,
-                                     long rss, long memTotal, long memAvail, boolean memLow) {
+                                     float watts, int gpuBusy, int gpuMhz, long rss, long memTotal, long memAvail, boolean memLow) {
         SharedPreferences p = prefs(c);
         sendCorner(p);
         int scale = p.getInt(SCALE, 100);
         String style = style(p);
         if ("classic".equals(style)) { graphOff(); return scaled(classic, scale); }
-        if ("pill".equals(style)) return fit(c, pill(c, p, rate, fresh, level, batTemp, batLevel, charging, memTotal, memAvail, memLow), Math.round(scale * PILL_BASE));
+        if ("pill".equals(style)) return fit(c, pill(c, p, rate, fresh, level, batTemp, batLevel, charging, watts, memTotal, memAvail, memLow), Math.round(scale * PILL_BASE));
         List<Row> rows = new ArrayList<>();
         boolean fps = item(c, "fps"), dot = item(c, "throttle");
         // the frame-time window: the histogram, 1%L and FT's colour all take their target from its median
@@ -120,7 +120,10 @@ public final class Hud {
             if (!Float.isNaN(target) && !Float.isNaN(rate[2])) r.color = warn(FrameStats.level(rate[2], target));
             rows.add(r);
         }
-        if (item(c, "gpu") && fresh && rate[5] >= 0) rows.add(new Row("GPU", String.format(Locale.ROOT, "%.1f ms", rate[5])));
+        if (item(c, "gpu")) {
+            String gpuVal = FrameStats.gpuText(rate[5], fresh, gpuBusy, gpuMhz);
+            if (!gpuVal.isEmpty()) rows.add(new Row("GPU", gpuVal));
+        }
         if (item(c, "cpu") && !Float.isNaN(cap)) {
             Row r = new Row("CPU", String.format(Locale.ROOT, "%.0f%%", cap * 100f));
             r.color = cap < 0.65f ? LEVEL[2] : cap < 0.85f ? LEVEL[1] : WHITE;
@@ -136,7 +139,7 @@ public final class Hud {
         }
         if (item(c, "battery") && batLevel >= 0) {
             // the temperature drives the colour of the whole value
-            Row r = new Row("BAT", (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%" + (charging ? "⚡︎" : ""));
+            Row r = new Row("BAT", (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%" + (charging ? "⚡︎" : "") + FrameStats.powerText(watts, charging));
             r.color = warn(FrameStats.batteryLevel(batTemp));
             rows.add(r);
         }
@@ -278,7 +281,7 @@ public final class Hud {
      * frame time's colour against the window's median, as FT does in the table. Null when nothing is left.
      */
     private static CharSequence pill(Context c, SharedPreferences p, float[] rate, boolean fresh, int level, float batTemp, int batLevel, boolean charging,
-                                     long memTotal, long memAvail, boolean memLow) {
+                                     float watts, long memTotal, long memAvail, boolean memLow) {
         java.util.Set<String> on = HudSettings.pillItems(preset(p));
         java.util.function.Predicate<String> has = k -> on != null ? on.contains(k) : item(c, k);
         boolean fps = has.test("fps"), graph = has.test("graph"), low1 = on != null ? on.contains("low") : graph;   // 1%L: Full's (a word few players know), Custom's with the graph
@@ -323,7 +326,7 @@ public final class Hud {
             int lv = FrameStats.batteryLevel(batTemp);
             if (has.test("battery") || lv > 0) {
                 icon(d, IconSpan.BATTERY, lv);
-                put(d, (lv > 0 && !Float.isNaN(batTemp) ? String.format(Locale.ROOT, "%.0f° ", batTemp) : "") + batLevel + "%", secondary(lv), SECONDARY_SIZE, false);
+                put(d, (lv > 0 && !Float.isNaN(batTemp) ? String.format(Locale.ROOT, "%.0f° ", batTemp) : "") + batLevel + "%" + FrameStats.powerText(watts, charging), secondary(lv), SECONDARY_SIZE, false);
             }
         }
         if (memTotal > 0) {

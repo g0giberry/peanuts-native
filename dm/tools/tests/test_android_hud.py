@@ -37,7 +37,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('{"graph", "Frame time graph and 1% low"},', o)
         self.assertIn('{"driver", "GPU driver"},', o)
         self.assertIn('&& !dev.peanuts.overlay.Hud.extra(ctx)) return null;', o)
-        self.assertIn('return dev.peanuts.overlay.Hud.table(ctx, s, rate, fresh, level, mainCap(), batTemp, batLevel, charging, rss, memTotal, memAvail, memLow);', o)
+        self.assertIn('return dev.peanuts.overlay.Hud.table(ctx, s, rate, fresh, level, mainCap(), batTemp, batLevel, charging, batWatts, gpuBusy, gpuMhz, rss, memTotal, memAvail, memLow);', o)
         for f, ctx in (('MainActivity.java', 'this'), ('SidePanel.java', 'act')):
             t = (NX / f).read_text()
             self.assertRegex(t, r'Overlay\.rows\(%s, box, null\);\n\s*dev\.peanuts\.overlay\.HudSettings\.rows\(%s, box\);   // PEANUTS' % (ctx, ctx), f)
@@ -98,7 +98,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('return p.getString(CORNER, "pill".equals(style(p)) ? "tc" : "tr");', h)
         self.assertIn('return p.getString(PRESET, "pill".equals(style(p)) ? "normal" : HudSettings.DEFAULT_PRESET);', h)
         self.assertIn('if ("pill".equals(style)) return fit(c, pill(', h)
-        self.assertIn('return fit(c, pill(c, p, rate, fresh, level, batTemp, batLevel, charging, memTotal, memAvail, memLow), Math.round(scale * PILL_BASE));', h)
+        self.assertIn('return fit(c, pill(c, p, rate, fresh, level, batTemp, batLevel, charging, watts, memTotal, memAvail, memLow), Math.round(scale * PILL_BASE));', h)
         self.assertIn('PILL_MAX_WIDTH = 0.75f;', h)
         self.assertIn('getCurrentWindowMetrics().getBounds().width()', h)
         self.assertIn('if (pill) fitTo(view, view.getMeasuredWidth());', h)
@@ -150,7 +150,7 @@ class Wiring(unittest.TestCase):
     def test_prefs_file_name(self):
         p = (NX / 'Prefs.java').read_text()
         m = re.search(r'static SharedPreferences of\(Context c\) \{ return open\(c, "(\w+)"\); \}', p)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertIn('PREFS = "%s";' % m.group(1), (OV / 'Hud.java').read_text())
         self.assertIn('return c.getSharedPreferences(name, Context.MODE_MULTI_PROCESS)', p)
         self.assertIn('"overlay_" + key', p)
