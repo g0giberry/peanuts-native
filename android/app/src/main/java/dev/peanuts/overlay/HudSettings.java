@@ -68,7 +68,7 @@ public final class HudSettings {
      */
     static final String[] PILL_MINIMAL = {"fps"};
     static final String[] PILL_NORMAL = {"fps", "soc"};
-    static final String[] PILL_FULL = {"fps", "graph", "low", "soc", "battery", "memory"};
+    static final String[] PILL_FULL = {"fps", "graph", "low", "soc", "battery", "power", "memory"};
 
     /** The pill's items for a preset (null: "custom", the item switches) */
     static Set<String> pillItems(String preset) {
@@ -122,14 +122,13 @@ public final class HudSettings {
         choice(c, box, "With bottom stats", new String[] {"Hide", "Show"}, new String[] {"hide", "show"}, () -> p.getBoolean(Hud.HIDE_FOR_STATS, true) ? "hide" : "show",
                 v -> p.edit().putBoolean(Hud.HIDE_FOR_STATS, v.equals("hide")).apply(), ID + 40);
         // the item switches stay in the box (their listeners write the preferences) but are shown only for Custom
-        // and the throttle dot only under classic, as the pill and the table have no dot (Hud.pill, Hud.table);
-        // power only under the table, the one style that draws its row (Hud.table)
+        // and the throttle dot only under classic, as the pill and the table have no dot (Hud.pill, Hud.table)
         sync[0] = () -> {
-            boolean custom = "custom".equals(Hud.preset(p)), noDot = !"classic".equals(Hud.style(p)), noPower = !"table".equals(Hud.style(p));
+            boolean custom = "custom".equals(Hud.preset(p)), noDot = !"classic".equals(Hud.style(p));
             int on = 0, shown = 0;
             for (View v : itemBoxes) {
                 String text = String.valueOf(((CheckBox) v).getText());
-                boolean dot = noDot && LABELS[1][1].equals(text) || noPower && LABELS[10][1].equals(text);
+                boolean dot = noDot && LABELS[1][1].equals(text);
                 v.setVisibility(custom && open[0] && !dot ? View.VISIBLE : View.GONE);
                 if (!dot) { shown++; if (((CheckBox) v).isChecked()) on++; }
             }
