@@ -10,26 +10,63 @@ base=$(git merge-base HEAD "${1:?usage: pr_checks.sh <base ref>}") || { echo "no
 out=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pr-checks.XXXXXX") || exit 2
 trap 'git worktree remove --force "$out/base" >/dev/null 2>&1; rm -rf "$out"' EXIT
 trap 'exit 130' INT TERM   # stop here (the EXIT trap cleans up) rather than run the rest against a removed worktree
-git worktree add -q --detach "$out/base" "$base" || exit 2
+base_ready=0
+ensure_base() {
+    [ "$base_ready" -eq 1 ] && return 0
+    git worktree add -q --detach "$out/base" "$base" || exit 2
+    base_ready=1
+}
 head=$(pwd)
 new=0
 echo "pull request checks: HEAD $(git rev-parse --short HEAD) against the merge-base $(git rev-parse --short "$base")"
 
-# 1. The tool tests (dm/tools/tests): the failing tests by name, HEAD's new ones held against it
-tests() { (cd "$1" && python3 -m unittest discover -s dm/tools/tests -p 'test_*.py' 2>&1) | grep -E '^(FAIL|ERROR):' | sort -u; }
-tests "$out/base" > "$out/tests.base"
+# 1. The tool tests (dm/tools/tests): run test_*.py files in parallel via unittest discover; run base only when HEAD has failures
+tests() {
+    (cd "$1" && python3 - <<'PYEOF'
+import concurrent.futures, glob, os, subprocess, sys
+files = sorted(glob.glob("dm/tools/tests/test_*.py"))
+jobs = int(os.environ.get("PR_CHECKS_JOBS") or min(4, os.cpu_count() or 2))
+t_env = os.environ.get("PR_CHECKS_TEST_TIMEOUT")
+timeout = int(t_env) if t_env else None
+def run_one(f):
+    fname = os.path.basename(f)
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "dm/tools/tests", "-p", fname],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return [l for l in (r.stdout + "\n" + r.stderr).splitlines() if l.startswith(("FAIL:", "ERROR:"))]
+    except subprocess.TimeoutExpired:
+        return [f"ERROR: {fname} (timeout after {timeout}s)"]
+seen = set()
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+    for lines in ex.map(run_one, files):
+        seen.update(lines)
+for l in sorted(seen):
+    print(l)
+PYEOF
+    )
+}
 tests "$head" > "$out/tests.head"
-added=$(comm -13 "$out/tests.base" "$out/tests.head")
-echo "tool tests: $(wc -l < "$out/tests.head" | tr -d ' ') failing at HEAD, $(wc -l < "$out/tests.base" | tr -d ' ') at the merge-base"
-if [ -n "$added" ]; then new=1; echo "NEW tool test failures:"; echo "$added" | sed 's/^/  /'; fi
+head_n=$(wc -l < "$out/tests.head" | tr -d ' ')
+if [ "$head_n" -eq 0 ]; then
+    echo "tool tests: 0 failing at HEAD"
+else
+    ensure_base
+    tests "$out/base" > "$out/tests.base"
+    added=$(comm -13 "$out/tests.base" "$out/tests.head")
+    echo "tool tests: $head_n failing at HEAD, $(wc -l < "$out/tests.base" | tr -d ' ') at the merge-base"
+    if [ -n "$added" ]; then new=1; echo "NEW tool test failures:"; echo "$added" | sed 's/^/  /'; fi
+fi
 
-# 2. The checks that pass or fail as a whole
-check() {   # check <name> <command...>: run at both; a failure only at HEAD is new
+# 2. The checks that pass or fail as a whole (run base only when HEAD fails)
+check() {   # check <name> <command...>: run at HEAD first; check base only if HEAD fails
     name=$1; shift
-    (cd "$out/base" && "$@" > "$out/c.base" 2>&1); b=$?
     (cd "$head" && "$@" > "$out/c.head" 2>&1); h=$?
-    if [ $h -eq 0 ]; then echo "ok    $name"
-    elif [ $b -ne 0 ]; then echo "base  $name (fails at the merge-base too, not held against this pull request)"
+    if [ $h -eq 0 ]; then echo "ok    $name"; return 0; fi
+    ensure_base
+    (cd "$out/base" && "$@" > "$out/c.base" 2>&1); b=$?
+    if [ $b -ne 0 ]; then echo "base  $name (fails at the merge-base too, not held against this pull request)"
     else new=1; echo "NEW   $name:"; tail -n 15 "$out/c.head" | sed 's/^/  /'
     fi
 }
