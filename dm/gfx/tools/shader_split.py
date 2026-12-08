@@ -56,6 +56,7 @@
 #   - YCD (Yacht Club Games, Mina the Hollower): {control length, code length, control section, code area} members of the .pak.yc member tables, paired by the shader.db member, see ycd.py and ycd_shaders   PEANUTS
 #   - TAFS (Crystal Dynamics, Tomb Raider: Definitive Edition): BAAD entries, each a code area and its control section, in the CDRM-compressed type 9 sections of the DRM records
 #       its .tiger sets index (TAFS version 3, DRM version 22), see ssr_tiger.py
+#   - id Tech 6 (DOOM): GLSLC outputs in *.sb entries (raw deflate) of .resources/.patch archives indexed by \x05SER .index/.pindex files, see ssr_idtech6.py
 # The readers of a whole file by its magic (archives and containers, most of the list above) are shader_readers.py's, one ssr_<name>.py each: a new one is a file of its own
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
@@ -96,6 +97,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 from profile_guess import glsl_sources
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak
 import shader_readers   # the archive and container readers scan_file_in tries by magic (ssr_<name>.py beside this file)
+IDTECH6_SER = shader_readers.ssr_idtech6.JOB
+def idtech6_jobs(files, parts=64): return shader_readers.ssr_idtech6.jobs(files, parts, open)
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
 # shader_groups is optional: without it every source is in the group "other" (group()). A profile of a game that draws through the Vulkan or OpenGL layer has none
 # (Hades, Balatro, Super Mario Galaxy 1 and 2): the split stopped with a KeyError before reading a file, so those games did not build (issue #1388)
@@ -5638,12 +5641,13 @@ def scan_jobs(files, want=None, mains=(), nros=(), ue_archived=False):   # PEANU
     t2_jobs, t2s = ttarch2_jobs(by_head)
     bl_jobs, bls = shader_readers.ssr_bl.jobs(files, mains)   # PEANUTS: Tactics Ogre: Reborn's scrambled BL Shader.dat archive
     tg_jobs, tgs = shader_readers.ssr_tiger.jobs(_SS, by_head)   # Tomb Raider: Definitive Edition's TAFS .tiger sets
+    id6_jobs, id6s = idtech6_jobs(files)
     # PEANUTS: Schedule package ranges alongside other split jobs.
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs + t2_jobs + bl_jobs + vc_jobs + tg_jobs   # PEANUTS: + mv_jobs, + tt_jobs
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + d3_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + mv_jobs + tt_jobs + t2_jobs + bl_jobs + vc_jobs + tg_jobs + id6_jobs   # PEANUTS: + mv_jobs, + tt_jobs
     ue_skip = ue_archived_files(files, uep) if ue_archived else set()   # PEANUTS
     if ue_skip and want is None:
         print(f'split: {len(ue_skip):,} Unreal paks and containers ({sum(os.path.getsize(p) for p in ue_skip) / 2**30:.1f} GB) are not read: their shaders are in the decoded shader code archives', flush=True)
-    files = [(p, r) for p, r in files if p not in ue_skip and not linkdata_jobs(p, r) and p not in vc2ks and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts and p not in t2s and p not in bls and p not in tgs]   # PEANUTS: and mvgls, and tts
+    files = [(p, r) for p, r in files if p not in ue_skip and not linkdata_jobs(p, r) and p not in vc2ks and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in d3s and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in mvgls and p not in tts and p not in t2s and p not in bls and p not in tgs and p not in id6s]   # PEANUTS: and mvgls, and tts
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
     return big, files
 
