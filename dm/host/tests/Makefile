@@ -95,6 +95,8 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_android_psogate
 # PEANUTS: the preparing step guard (vka_psoguard.h)
 	$(B)/t_android_psoguard
+# PEANUTS: detached prewarm pause barrier during pp_prepare (vka_pwquiesce.h)
+	$(B)/t_android_pwquiesce
 # PEANUTS: the pixel-input cover pairs (vka_ppcover.h)
 	$(B)/t_android_ppcover
 	$(B)/t_android_auto
@@ -549,6 +551,10 @@ $(B)/t_android_mapbudget: t_android_mapbudget.c $(VKA)/vka_mapbudget.h | $(B)
 # The preparing step's guard: programs a killed run ended in are left out, the MemAvailable floor (vka_psoguard.h; vka_pso.c pp_prepare)
 $(B)/t_android_psoguard: t_android_psoguard.c $(VKA)/vka_psoguard.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_psoguard.c
+# PEANUTS: detached prewarm pause barrier during pp_prepare (vka_pwquiesce.h; vka_pso.c pw_main, pp_prepare)
+$(B)/t_android_pwquiesce: t_android_pwquiesce.c $(VKA)/vka_pwquiesce.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pwquiesce.c -lpthread
+run: $(B)/t_android_pwquiesce
 # PEANUTS: the pixel-input cover pairs (vka_ppcover.h)
 # The preparing step's pairs without the pixel-input cover pairs (vka_ppcover.h; vka_pso.c pcl_open)
 $(B)/t_android_ppcover: t_android_ppcover.c $(VKA)/vka_ppcover.h | $(B)
