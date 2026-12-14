@@ -121,6 +121,7 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_vprange
 # coalesced inline uniform buffer updates
 	$(B)/t_android_ubdefer
+	$(B)/t_android_ubext
 	$(B)/t_android_place
 	$(B)/t_android_ovl
 	$(B)/t_android_pace
@@ -918,6 +919,10 @@ $(B)/t_android_spvpatch: t_android_spvpatch.c $(VKA)/vka_spvpatch.c $(VKA)/vka_s
 run: $(B)/t_android_ubdefer
 $(B)/t_android_ubdefer: t_android_ubdefer.c $(VKA)/vka_ub_defer.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubdefer.c
+# Static set-0 UBO byte extents (engine/gfx/vk_android/vka_ubext.h)
+run: $(B)/t_android_ubext
+$(B)/t_android_ubext: t_android_ubext.c $(VKA)/vka_ubext.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubext.c
 
 # Optional local-wireless host checks. COOP_DIR is the separately pinned module;
 # the default test run does not require it or open any network connection.
