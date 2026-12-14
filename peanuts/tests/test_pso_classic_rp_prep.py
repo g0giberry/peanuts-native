@@ -12,6 +12,7 @@ HARNESS = r'''
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -256,7 +257,7 @@ class ClassicRpPrepTests(unittest.TestCase):
             src, exe = path / 'test.c', path / 'test'
             src.write_text(c_src)
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                            '-Wno-bitwise-conditional-parentheses',
+                            '-Wno-parentheses',
                             '-pthread', '-fsanitize=address,undefined', str(src), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], cwd=td, check=True)
 
