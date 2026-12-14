@@ -146,6 +146,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_android_bindprog
 # PEANUTS: coalesced inline uniform buffer updates
 	$(B)/t_android_ubdefer
+	$(B)/t_android_ubext
 	$(B)/t_android_place
 	$(B)/t_android_ovl
 	$(B)/t_android_pace
@@ -883,6 +884,10 @@ run: $(B)/t_android_ubdefer
 $(B)/t_android_ubdefer: t_android_ubdefer.c $(VKA)/vka_ub_defer.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubdefer.c
 # PEANUTS end
+# Static set-0 UBO byte extents (dm/gfx/vk_android/vka_ubext.h)
+run: $(B)/t_android_ubext
+$(B)/t_android_ubext: t_android_ubext.c $(VKA)/vka_ubext.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubext.c
 
 # Optional local-wireless host checks. COOP_DIR is the separately pinned module;
 # the default test run does not require it or open any network connection.
