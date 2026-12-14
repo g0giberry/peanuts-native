@@ -22,10 +22,11 @@ SPARSE_HARNESS_HEAD = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nvn_vprun.h"
 
 enum { VPT_LEAF = 512 };
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
-struct vpool { const void *pool; uint8_t *base; uint64_t len, size, top; vpte **pt; };
+struct vpool { const void *pool; uint8_t *base; uint64_t len, size, top; vpte **pt; nvn_vpruns prun; };
 static struct vpool **g_vp;
 static int g_nvp;
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -40,10 +41,6 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {
         if (a >= base && a < base + cap) return v;
     }
     return NULL;
-}
-static const vpte *vpt_get(const struct vpool *v, uint64_t off) {
-    uint64_t l = off >> 21, p = (off >> 12) & (VPT_LEAF - 1);
-    return v->pt && v->pt[l] ? &v->pt[l][p] : NULL;
 }
 '''
 
@@ -65,10 +62,12 @@ static void map_pages(struct vpool *v, uint64_t voff, uint64_t phys, uint64_t np
         if (!v->pt[l]) { v->pt[l] = calloc(VPT_LEAF, sizeof(vpte)); assert(v->pt[l]); }
         v->pt[l][p].phys = (const uint8_t *)(uintptr_t)(phys + (i << 12));
     }
+    assert(nvn_vpruns_set(&v->prun, voff, npages << 12, phys));
 }
 static void free_pool(struct vpool *v) {
     uint64_t nleaf = (v->size + (2u << 20) - 1) >> 21;
     for (uint64_t l = 0; l < nleaf; l++) free(v->pt[l]);
+    nvn_vpruns_free(&v->prun);
     free(v->pt);
 }
 
@@ -195,6 +194,7 @@ READABLE_HARNESS = r'''
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "nvn_vprun.h"
 typedef struct pool pool_t;
 %(enum)s
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
@@ -242,7 +242,7 @@ class VirtualPoolBuffers(unittest.TestCase):
             c = Path(d, 't_sparse.c')
             c.write_text(SPARSE_HARNESS_HEAD + m[0] + '\n' + SPARSE_HARNESS_MAIN)
             exe = Path(d, 't_sparse')
-            r = subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-o', str(exe), str(c)], capture_output=True, text=True)
+            r = subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-I', str(HLE_NVN.parent), '-o', str(exe), str(c)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
             r2 = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, f'run failed:\n{r2.stderr}\n{r2.stdout}')
@@ -256,7 +256,7 @@ class VirtualPoolBuffers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c, exe = Path(d, 't_readable.c'), Path(d, 't_readable')
             c.write_text(READABLE_HARNESS % {'enum': enum[0], 'struct': struct[0], 'fn': fn[0]})
-            r = subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-o', str(exe), str(c)], capture_output=True, text=True)
+            r = subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-I', str(HLE_NVN.parent), '-o', str(exe), str(c)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
             r2 = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, f'nvn_host_readable disagrees with the kernel:\n{r2.stderr}')

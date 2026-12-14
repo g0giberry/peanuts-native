@@ -1062,6 +1062,38 @@ uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *
 // GPU bindings resolve NVN virtual pools, queue targeted cross-pool segment joins, and support CPU reads through virtual-pool mappings
 static void rjoin_queue(uintptr_t a, uintptr_t e, const char *why);
 uint64_t nvn_sparse_run(uint64_t addr, uint64_t len, uint64_t *physical);
+int nvn_sparse_run_bounds(uint64_t addr, uint64_t *vlo, uint64_t *vhi, uint64_t *plo);
+
+enum { NVRC = 16 };
+typedef struct { uint64_t vlo, vhi, r_vhi, plo; VkBuffer buf; VkDeviceSize boff; } vrc_ent;
+static struct { vka_gmem_gen_t gen; int n, next; vrc_ent e[NVRC]; } g_vrc;
+
+static const vrc_ent *vrc_lookup(uint64_t addr, vka_gmem_gen_t gen) {
+    if (!vka_gmem_gen_eq(g_vrc.gen, gen)) return NULL;
+    for (int i = 0; i < g_vrc.n; i++) {
+        const vrc_ent *e = &g_vrc.e[i];
+        if (addr >= e->vlo && addr < e->vhi) return e;
+    }
+    return NULL;
+}
+
+static void vrc_insert(vka_gmem_gen_t gen, vrc_ent ne) {
+    if (!vka_gmem_gen_eq(g_vrc.gen, gen)) {
+        g_vrc.n = 0;
+        g_vrc.next = 0;
+        g_vrc.gen = gen;
+    }
+    for (int i = 0; i < g_vrc.n; i++) {
+        if (g_vrc.e[i].vlo == ne.vlo && g_vrc.e[i].vhi == ne.vhi) {
+            g_vrc.e[i] = ne;
+            return;
+        }
+    }
+    int slot = g_vrc.n < NVRC ? g_vrc.n++ : g_vrc.next;
+    if (g_vrc.n == NVRC && slot == g_vrc.next) g_vrc.next = (g_vrc.next + 1) % NVRC;
+    g_vrc.e[slot] = ne;
+}
+
 // The replay thread's translations, remembered (DM_VK_GAR_MEMO, live, default 1): it translates the same few buffer ranges thousands of times a frame (DOOM Eternal binds
 // ~67,000 buffer ranges a frame, 82 % of them the range the draw before bound). A translation depends only on the segment map and the virtual pools' maps, so a slot keyed
 // by address, length and both generations answers a repeat without the segment and chunk lookups. The generations are read before translating: a change during it leaves
@@ -1079,11 +1111,27 @@ uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSi
     return run;
 }
 static uint64_t gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
+    if (!len) return 0;
+    int on_rec = __builtin_thread_pointer() == atomic_load_explicit(&g_rlc_tp, memory_order_relaxed);
+    if (on_rec && nvn_sparse_has()) {
+        const vrc_ent *ve = vrc_lookup(addr, vka_gmem_gen());
+        if (ve) {
+            uint64_t avail = ve->vhi - addr;
+            if (avail >= len || ve->vhi == ve->r_vhi) {
+                *buf = ve->buf;
+                *off = ve->boff + (addr - ve->vlo);
+                return avail < len ? avail : len;
+            }
+        }
+    }
     uint64_t run = vka_addr_run(addr, len, buf, off);
-    if (run || !len) return run;
-    uint64_t physical = 0;
-    uint64_t mapped = nvn_sparse_run(addr, len, &physical);
-    if (!mapped) return 0;
+    if (run) return run;
+    uint64_t sgen = nvn_sparse_gen();
+    uint64_t rvlo = 0, rvhi = 0, rplo = 0;
+    if (!nvn_sparse_run_bounds(addr, &rvlo, &rvhi, &rplo)) return 0;
+    uint64_t physical = rplo + (addr - rvlo);
+    uint64_t avail_v = rvhi - addr;
+    uint64_t mapped = avail_v < len ? avail_v : len;
     // placement only when a piece is not placed yet: a range over several placed buffers otherwise
     // takes pool_need's locked scan on every lookup (DOOM Eternal's job threads, ~36k a second)
     run = vka_addr_run(physical, mapped, buf, off);
@@ -1106,6 +1154,20 @@ static uint64_t gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDevic
     static _Atomic int logged;
     if (!atomic_exchange(&logged, 1)) VLOG("virtual pool buffer %#llx resolves to %#llx (%llu of %llu bytes placed)",
                                            (unsigned long long)addr, (unsigned long long)physical, (unsigned long long)run, (unsigned long long)mapped);
+    if (run > 0 && on_rec) {
+        uint64_t mgen = vka_mem_gen();
+        seg_t tmp;
+        const seg_t *g = lookup((uintptr_t)physical, &tmp);
+        if (g && nvn_sparse_gen() == sgen && vka_mem_gen() == mgen) {
+            uint64_t dlo = physical > g->lo ? physical - g->lo : 0;
+            uint64_t cvlo = (addr - rvlo) > dlo ? addr - dlo : rvlo;
+            uint64_t cplo = rplo + (cvlo - rvlo);
+            uint64_t srem = g->hi - cplo;
+            uint64_t cvhi = (rvhi - cvlo) < srem ? rvhi : cvlo + srem;
+            VkDeviceSize cboff = (cplo - g->lo) + g->boff;
+            vrc_insert((vka_gmem_gen_t){mgen, sgen}, (vrc_ent){cvlo, cvhi, rvhi, cplo, g->buf, cboff});
+        }
+    }
     return run;
 }
 // Windows over a virtual pool: a range the game gives the GPU in one piece (a storage buffer) whose bytes lie in several runs of physical memory, which vka_gpu_addr_run cannot make
@@ -1204,6 +1266,13 @@ int plat_mem_read(uint64_t addr, void *buf, size_t len);
 uint64_t dm_guest_unmapped(uintptr_t addr, uint64_t len);
 int vka_cpu_read_gpu(uint64_t addr, uint64_t n, void *out) {
     if (!n) return 1;
+    if (nvn_sparse_has() && __builtin_thread_pointer() == atomic_load_explicit(&g_rlc_tp, memory_order_relaxed)) {
+        const vrc_ent *ve = vrc_lookup(addr, vka_gmem_gen());
+        if (ve && n <= ve->vhi - addr) {
+            if (out) memcpy(out, (const void *)(uintptr_t)(ve->plo + (addr - ve->vlo)), (size_t)n);
+            return 1;
+        }
+    }
     if (vka_addr(addr, n, NULL, NULL, NULL)) { if (out) memcpy(out, (const void *)(uintptr_t)addr, (size_t)n); return 1; }
     uint64_t done = 0;
     while (done < n) {
