@@ -43,6 +43,75 @@ pub struct SplitConfig {
 }
 
 impl SplitConfig {
+    /// Parses `shader_groups`, `shader_note`, and `shader_key_skip` from `game.tsv` text.
+    pub fn from_game_tsv_str(text: &str) -> Result<Self, SplitError> {
+        let mut cfg = Self::default();
+        let mut seen_groups = false;
+        let mut seen_note = false;
+        let mut seen_skip = false;
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let Some(key) = cols.next().map(str::trim) else {
+                continue;
+            };
+            let val = cols
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\t");
+            match key {
+                "shader_groups" if !seen_groups => {
+                    seen_groups = true;
+                    for word in val.split_whitespace() {
+                        if let Some((pat, grp)) = word.split_once('=') {
+                            cfg.groups.push((pat.to_string(), grp.to_string()));
+                        }
+                    }
+                }
+                "shader_note" if !seen_note => {
+                    seen_note = true;
+                    cfg.note = val.trim().to_string();
+                }
+                "shader_key_skip" if !seen_skip => {
+                    seen_skip = true;
+                    let trimmed_val = val.trim();
+                    let Some((a, b)) = trimmed_val.split_once('+') else {
+                        return Err(SplitError::InvalidMap {
+                            line: idx + 1,
+                            reason: format!("invalid shader_key_skip {trimmed_val:?}"),
+                        });
+                    };
+                    let parse_int_auto = |s: &str| -> Result<usize, SplitError> {
+                        let s = s.trim();
+                        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                            usize::from_str_radix(hex, 16)
+                        } else {
+                            s.parse::<usize>()
+                        }
+                        .map_err(|_| SplitError::InvalidMap {
+                            line: idx + 1,
+                            reason: format!("invalid shader_key_skip integer {s:?}"),
+                        })
+                    };
+                    cfg.key_skip = (parse_int_auto(a)?, parse_int_auto(b)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Loads `SplitConfig` from a `game.tsv` file on disk.
+    pub fn from_game_tsv_path(path: &std::path::Path) -> Result<Self, SplitError> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_game_tsv_str(&text)
+    }
+
     /// Resolves source group (`group()` in `shader_split.py`).
     pub fn group(&self, source_label: &str) -> String {
         if source_label.starts_with("main") {
@@ -137,6 +206,11 @@ impl ShaderCollector {
             }
             // Prefer non-DLC copy over `/aoc/` copy (`split_tables` in `shader_split.py`).
             if old.source.starts_with("/aoc/") && !item.source.starts_with("/aoc/") {
+                let kept = old.kept;
+                let entry = Self::make_entry(item, sig, kept);
+                self.uniq.insert(key.clone(), entry);
+            } else if old.source.starts_with("main#") && item.source.starts_with("main#") {
+                // Match `packer/shader_split.py`'s `last_entries` for `main` (last occurrence per key within `main`).
                 let kept = old.kept;
                 let entry = Self::make_entry(item, sig, kept);
                 self.uniq.insert(key.clone(), entry);

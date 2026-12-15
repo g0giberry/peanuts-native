@@ -24,6 +24,9 @@ public final class RustPackBridge {
     /** Transport interface over the Rust build-engine JNI contracts. */
     public interface Backend {
         String splitShaders(String inputPath, String outDir, String mode);
+        default String splitShaders(String inputPath, String outDir, String mode, String gameTsvPath) {
+            return splitShaders(inputPath, outDir, mode);
+        }
         String extractArchive(String archivePath, String outDir, String filter);
         String rewriteNso(String nsoPath, String outDir, String moduleName, String target);
         default String rewritePack(
@@ -41,6 +44,10 @@ public final class RustPackBridge {
     public static final Backend NATIVE_BACKEND = new Backend() {
         @Override public String splitShaders(String inputPath, String outDir, String mode) {
             return PnkNative.splitShaders(inputPath, outDir, mode);
+        }
+
+        @Override public String splitShaders(String inputPath, String outDir, String mode, String gameTsvPath) {
+            return PnkNative.splitShaders(inputPath, outDir, mode, gameTsvPath);
         }
 
         @Override public String extractArchive(String archivePath, String outDir, String filter) {
@@ -209,9 +216,19 @@ public final class RustPackBridge {
     }
 
     public SplitResult splitShaders(File inputPath, File outDir, String mode) throws PackBridgeException {
+        return splitShaders(inputPath, outDir, mode, null);
+    }
+
+    public SplitResult splitShaders(File inputPath, File outDir, String mode, File gameTsv)
+            throws PackBridgeException {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outDir, "outDir");
-        return splitShaders(inputPath.getPath(), outDir.getPath(), mode);
+        String gameTsvPath = gameTsv != null ? gameTsv.getPath() : null;
+        return parseSplitJson(backend.splitShaders(
+                inputPath.getPath(),
+                outDir.getPath(),
+                mode == null ? "auto" : mode,
+                gameTsvPath));
     }
 
     public SplitResult splitShaders(String inputPath, String outDir, String mode) throws PackBridgeException {

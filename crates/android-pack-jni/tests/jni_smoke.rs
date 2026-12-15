@@ -20,7 +20,7 @@ use peanuts_pack::{
     compile_profile_file, diff_kit_impact_files, extract_archive_to_dir, inspect_container_json,
     inspect_container_json_safe, inspect_uepak_json, inspect_unityfs_json, install_kit_file,
     pack_version, parse_spv_pass_spec, probe_kit_bytes, probe_kit_file, rewrite_nso_file,
-    rewrite_pack_modules, split_shaders_to_dir, spv_passes_run, spvn_abi, spvn_call, spvn_free,
+    rewrite_pack_modules, split_shaders_to_dir, split_shaders_to_dir_with_game_tsv, spv_passes_run, spvn_abi, spvn_call, spvn_free,
     spvn_new,
 };
 use pnk_format::{build_pnk_zip, canonical_module_digest, TrustPolicy};
@@ -253,6 +253,21 @@ fn jni_crate_split_shaders_across_dir_romfs_pfs0_and_nup() {
     assert_eq!(nup_romfs_val["ok"], true);
     assert_eq!(nup_romfs_val["mode"], "nup:romfs");
     assert_eq!(nup_romfs_val["unique_count"], 3);
+
+    let game_tsv = tmp.join("game.tsv");
+    std::fs::write(&game_tsv, "shader_groups\t/Shader/=shaderdata\nshader_note\tJNI Smoke\n").unwrap();
+    let nup_cfg_out = tmp.join("split_nup_cfg_out");
+    let nup_cfg_json = split_shaders_to_dir_with_game_tsv(
+        &nup_path,
+        &nup_cfg_out,
+        "nup",
+        Some(&game_tsv),
+    )
+    .expect("split nup with game.tsv");
+    let nup_cfg_val: serde_json::Value = serde_json::from_str(&nup_cfg_json).unwrap();
+    assert_eq!(nup_cfg_val["ok"], true);
+    let map_text = std::fs::read_to_string(nup_cfg_out.join("shader_map.tsv")).unwrap();
+    assert!(map_text.contains("vs_shaderdata.bin\t"));
 
     // 5. Negative mode / missing input
     let bad_mode = split_shaders_to_dir(&romfs_path, &tmp.join("bad"), "bogus").unwrap_err();

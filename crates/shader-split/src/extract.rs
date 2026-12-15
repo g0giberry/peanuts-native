@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use archives::lz4_block::decompress_lz4_block;
+use archives::lz4_block::{decompress_lz4_block, decompress_lz4_block_into};
 use archives::nup::{NupCodec, NupNode, NupPackage, NupReader, NupSubtree};
 use archives::pfs0::Pfs0Reader;
 use archives::romfs::RomFsReader;
@@ -1526,6 +1526,11 @@ fn scan_blob_inner(
         ]);
     }
 
+    if data.len() >= 0x100 && data.starts_with(b"NSO0") {
+        let decoded = decode_nso0_image(data, label, DEFAULT_MAX_BLOB_BYTES)?;
+        return scan_blob_inner(&decoded, label, out, depth + 1, left);
+    }
+
     if data.starts_with(b"SARC") {
         let mut sarc = SarcReader::open(Cursor::new(data))?;
         let entries = sarc.entries().to_vec();
@@ -1715,8 +1720,116 @@ fn scan_reader<R: Read + Seek>(
         drop(buf);
         return scan_blob(&decoded, label, out);
     }
+    if buf.len() >= 0x100 && &buf[0..4] == b"NSO0" {
+        let decoded = decode_nso0_image(&buf, label, max_blob_bytes)?;
+        drop(buf);
+        return scan_blob(&decoded, label, out);
+    }
 
     scan_blob(&buf, label, out)
+}
+
+/// Decompresses an NSO0 executable into its virtual `mem_off` image, verifying segment bounds and SHA-256 hashes.
+fn decode_nso0_image(d: &[u8], label: &str, max_blob_bytes: usize) -> Result<Vec<u8>, SplitError> {
+    const NSO_ZSTD: u32 = 0x40;
+    const PAGE: usize = 0x1000;
+    const SEG_NAMES: [&str; 3] = ["text", "ro", "data"];
+
+    if d.len() < 0x100 || &d[0..4] != b"NSO0" {
+        return Err(bad(label, "invalid NSO0 header"));
+    }
+    let flags = u32_le(d, 0x0c).unwrap_or(0);
+    let mut segs = [(0usize, 0usize, 0usize, 0usize); 3];
+    for i in 0..3 {
+        let fo = u32_le(d, 0x10 + i * 0x10).unwrap_or(0) as usize;
+        let mo = u32_le(d, 0x14 + i * 0x10).unwrap_or(0) as usize;
+        let sz = u32_le(d, 0x18 + i * 0x10).unwrap_or(0) as usize;
+        let comp = u32_le(d, 0x60 + i * 4).unwrap_or(0) as usize;
+        let csz = if (flags >> i) & 1 != 0 { comp } else { sz };
+        if mo % PAGE != 0 {
+            return Err(bad(
+                label,
+                format!("NSO0 {} segment at {mo:#x}, not page-aligned", SEG_NAMES[i]),
+            ));
+        }
+        if fo.checked_add(csz).is_none_or(|end| end > d.len()) {
+            return Err(bad(
+                label,
+                format!("NSO0 {} segment extends past EOF", SEG_NAMES[i]),
+            ));
+        }
+        if (flags >> i) & 1 != 0 {
+            if csz > sz {
+                return Err(bad(
+                    label,
+                    format!("NSO0 {} compressed size exceeds unpacked size", SEG_NAMES[i]),
+                ));
+            }
+            if (flags & NSO_ZSTD) != 0 {
+                return Err(bad(
+                    label,
+                    format!("NSO0 {} uses ZBIC/zstd compression (requires CPython fallback)", SEG_NAMES[i]),
+                ));
+            }
+        }
+        segs[i] = (fo, mo, sz, csz);
+    }
+    for i in 1..3 {
+        let prev_end = segs[i - 1]
+            .1
+            .checked_add(segs[i - 1].2)
+            .ok_or_else(|| bad(label, "NSO0 segment end overflow"))?;
+        if segs[i].1 < prev_end {
+            return Err(bad(
+                label,
+                format!("NSO0 {} segment overlaps previous segment", SEG_NAMES[i]),
+            ));
+        }
+    }
+    let end = segs
+        .iter()
+        .filter_map(|&(_, mo, sz, _)| mo.checked_add(sz))
+        .max()
+        .unwrap_or(0);
+    if end > max_blob_bytes {
+        return Err(bad(
+            label,
+            format!("NSO0 image span {end:#x} exceeds bounded scan limit {max_blob_bytes}"),
+        ));
+    }
+
+    let mut img = vec![0u8; end];
+    let mut seg_buf = Vec::new();
+    for (i, &(fo, mo, sz, csz)) in segs.iter().enumerate() {
+        if sz == 0 {
+            continue;
+        }
+        let raw = &d[fo..fo + csz];
+        let seg_bytes: &[u8] = if (flags >> i) & 1 != 0 {
+            decompress_lz4_block_into(raw, &mut seg_buf, sz, max_blob_bytes)?;
+            &seg_buf
+        } else {
+            raw
+        };
+        if seg_bytes.len() != sz {
+            return Err(bad(
+                label,
+                format!("NSO0 {} segment size mismatch", SEG_NAMES[i]),
+            ));
+        }
+        if (flags >> (3 + i)) & 1 != 0 {
+            let got = Sha256::digest(seg_bytes);
+            let exp = &d[0xa0 + 0x20 * i..0xc0 + 0x20 * i];
+            if got.as_slice() != exp {
+                return Err(bad(
+                    label,
+                    format!("NSO0 {} segment SHA-256 mismatch", SEG_NAMES[i]),
+                ));
+            }
+        }
+        img[mo..mo + sz].copy_from_slice(seg_bytes);
+    }
+    Ok(img)
 }
 
 /// Scans a single file on disk using streaming decompression/readers and bounded member reads.
@@ -1869,6 +1982,11 @@ pub fn scan_nup_subtree_prefixed<R: Read + Seek>(
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (rel, f) in files {
+        if subtree == NupSubtree::Exefs
+            && (rel == "main.npdm" || rel == "rtld" || rel == "sdk" || rel.starts_with("subsdk"))
+        {
+            continue;
+        }
         if f.codec != NupCodec::Raw {
             return Err(SplitError::MalformedContainer {
                 where_label: rel.clone(),
@@ -1888,7 +2006,13 @@ pub fn scan_nup_subtree_prefixed<R: Read + Seek>(
                 }
             }
             None => match subtree {
-                NupSubtree::Exefs => format!("main/{rel}"),
+                NupSubtree::Exefs => {
+                    if rel == "main" {
+                        "main".to_string()
+                    } else {
+                        format!("main/{rel}")
+                    }
+                }
                 _ => format!("/{rel}"),
             },
         };

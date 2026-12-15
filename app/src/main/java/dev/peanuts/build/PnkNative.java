@@ -60,6 +60,13 @@ public final class PnkNative {
     /** Splits and deduplicates shaders from a directory, RomFS, PFS0/NSP, or NUP container (JSON). */
     public static native String nativeSplitShaders(String inputPath, String outDir, String mode);
 
+    /** Splits and deduplicates shaders with an optional {@code game.tsv} profile path (JSON). */
+    public static native String nativeSplitShadersWithConfig(
+            String inputPath,
+            String outDir,
+            String mode,
+            String gameTsvPath);
+
     /** Extracts a Switch archive (Yaz0, PFS0, RomFS, NUP, SARC) streamingly with path-traversal guards (JSON). */
     public static native String nativeExtractArchive(String archivePath, String outDir, String filter);
 
@@ -155,6 +162,23 @@ public final class PnkNative {
         if (!load()) return unavailableJson();
         try {
             return nativeSplitShaders(inputPath, outDir, mode == null ? "auto" : mode);
+        } catch (UnsatisfiedLinkError e) {
+            return unavailableJson();
+        }
+    }
+
+    public static String splitShaders(String inputPath, String outDir, String mode, String gameTsvPath) {
+        if (!load()) return unavailableJson();
+        String resolvedMode = mode == null ? "auto" : mode;
+        if (gameTsvPath != null && !gameTsvPath.isEmpty()) {
+            try {
+                return nativeSplitShadersWithConfig(inputPath, outDir, resolvedMode, gameTsvPath);
+            } catch (UnsatisfiedLinkError ignored) {
+                // Fall through to 3-arg entrypoint on older native libraries.
+            }
+        }
+        try {
+            return nativeSplitShaders(inputPath, outDir, resolvedMode);
         } catch (UnsatisfiedLinkError e) {
             return unavailableJson();
         }

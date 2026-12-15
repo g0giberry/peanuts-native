@@ -389,9 +389,13 @@ public final class RustPackCutover {
         emit(sink, "[rust-pack] shader-split start: input=" + input.getPath()
                 + " mode=" + decision.mode + " out=" + outDir.getPath());
 
+        File gameTsv = (profileShaderMap != null && profileShaderMap.getParentFile() != null)
+                ? new File(profileShaderMap.getParentFile(), "game.tsv")
+                : null;
+        File activeGameTsv = (gameTsv != null && gameTsv.isFile()) ? gameTsv : null;
         final RustPackBridge.SplitResult result;
         try {
-            result = bridge.splitShaders(input, outDir, decision.mode);
+            result = bridge.splitShaders(input, outDir, decision.mode, activeGameTsv);
         } catch (RustPackBridge.PackBridgeException e) {
             cleanSplitOutputs(outDir);
             String msg = e.getMessage() == null ? e.code : e.getMessage();

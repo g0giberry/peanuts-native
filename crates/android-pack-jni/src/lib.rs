@@ -1104,10 +1104,25 @@ pub fn split_shaders_to_dir(
     out_dir: &Path,
     mode_str: &str,
 ) -> Result<String, PnkError> {
+    split_shaders_to_dir_with_game_tsv(input_path, out_dir, mode_str, None)
+}
+
+/// Splits and deduplicates shaders using optional `game.tsv` (`shader_groups`, `shader_note`, `shader_key_skip`).
+pub fn split_shaders_to_dir_with_game_tsv(
+    input_path: &Path,
+    out_dir: &Path,
+    mode_str: &str,
+    game_tsv: Option<&Path>,
+) -> Result<String, PnkError> {
     let t0 = Instant::now();
     let meta = fs::metadata(input_path)
         .map_err(|e| PnkError::new("io", format!("split_shaders ({}): {e}", input_path.display())))?;
-    let mut collector = ShaderCollector::new(SplitConfig::default());
+    let split_cfg = match game_tsv {
+        Some(p) => SplitConfig::from_game_tsv_path(p)
+            .map_err(|e| PnkError::new("split_arg", format!("game.tsv ({}): {e}", p.display())))?,
+        None => SplitConfig::default(),
+    };
+    let mut collector = ShaderCollector::new(split_cfg);
     let mode_trimmed = mode_str.trim();
 
     let resolved_mode: String = if mode_trimmed.is_empty() || mode_trimmed == "auto" {
@@ -1801,6 +1816,30 @@ pub extern "system" fn Java_dev_peanuts_build_PnkNative_nativeSplitShaders(
         let out = jstring_to_rust(&mut env, &out_dir)?;
         let mode = jstring_to_rust(&mut env, &mode_str)?;
         split_shaders_to_dir(Path::new(&input), Path::new(&out), &mode)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_peanuts_build_PnkNative_nativeSplitShadersWithConfig(
+    mut env: JNIEnv,
+    _cls: JClass,
+    input_path: JString,
+    out_dir: JString,
+    mode_str: JString,
+    game_tsv_path: JString,
+) -> jstring {
+    let panic_env = unsafe { env.unsafe_clone() };
+    run_json_op(panic_env, || {
+        let input = jstring_to_rust(&mut env, &input_path)?;
+        let out = jstring_to_rust(&mut env, &out_dir)?;
+        let mode = jstring_to_rust(&mut env, &mode_str)?;
+        let game_tsv = jstring_to_rust(&mut env, &game_tsv_path)?;
+        let game_tsv_opt = if game_tsv.trim().is_empty() {
+            None
+        } else {
+            Some(Path::new(game_tsv.trim()))
+        };
+        split_shaders_to_dir_with_game_tsv(Path::new(&input), Path::new(&out), &mode, game_tsv_opt)
     })
 }
 

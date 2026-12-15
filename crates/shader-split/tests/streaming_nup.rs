@@ -410,3 +410,117 @@ fn nup_zstd_entry_fails_closed_for_cpython_fallback() {
         .unwrap_err();
     assert!(matches!(err, SplitError::MalformedContainer { ref reason, .. } if reason.contains("codec")));
 }
+
+fn build_synthetic_lz4_nso0(rodata: &[u8]) -> Vec<u8> {
+    let text = [0xD6u8, 0x5F, 0x03, 0xC0].repeat(16); // 64 bytes so LZ4 compresses smaller
+    let data = vec![0x01u8; 64];
+    let c_text = archives::lz4_block::compress_lz4_block(&text);
+    let c_ro = archives::lz4_block::compress_lz4_block(rodata);
+    let c_data = archives::lz4_block::compress_lz4_block(&data);
+
+    let off_text = 0x100usize;
+    let off_ro = off_text + c_text.len();
+    let off_data = off_ro + c_ro.len();
+    let mut out = vec![0u8; off_data + c_data.len()];
+    out[0..4].copy_from_slice(b"NSO0");
+    out[0x0c..0x10].copy_from_slice(&0x3fu32.to_le_bytes()); // all 3 LZ4 + SHA-256
+
+    type NsoSeg<'a> = (usize, usize, usize, &'a [u8], &'a [u8]);
+    let segs: [NsoSeg<'_>; 3] = [
+        (off_text, 0x0usize, text.len(), &c_text, &text),
+        (off_ro, 0x1000usize, rodata.len(), &c_ro, rodata),
+        (off_data, 0x1000 + ((rodata.len() + 0xfff) & !0xfff), data.len(), &c_data, &data),
+    ];
+    for (i, &(fo, mo, sz, comp, raw)) in segs.iter().enumerate() {
+        out[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&(fo as u32).to_le_bytes());
+        out[0x14 + i * 0x10..0x18 + i * 0x10].copy_from_slice(&(mo as u32).to_le_bytes());
+        out[0x18 + i * 0x10..0x1c + i * 0x10].copy_from_slice(&(sz as u32).to_le_bytes());
+        out[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&(comp.len() as u32).to_le_bytes());
+        let sha: [u8; 32] = Sha256::digest(raw).into();
+        out[0xa0 + i * 0x20..0xc0 + i * 0x20].copy_from_slice(&sha);
+        out[fo..fo + comp.len()].copy_from_slice(comp);
+    }
+    out
+}
+
+#[test]
+fn nup_lz4_nso0_main_and_game_tsv_groups_match_profile_semantics() {
+    let vs_main_code = build_nvn_gfx_code(ShaderStage::Vs, 0, &[0x1111_1111]);
+    let vs_main_ctl = build_nvn_ctl(vs_main_code.len() as u32, None, 0, 701);
+    let ps_main_code = build_nvn_gfx_code(ShaderStage::Ps, 0x0000_0001, &[0x2222_2222]);
+    let ps_main_ctl = build_nvn_ctl(ps_main_code.len() as u32, None, 0, 702);
+    let ps_main2_code = build_nvn_gfx_code(ShaderStage::Ps, 0x0000_0001, &[0x2222_2223]);
+    let ps_main2_ctl = build_nvn_ctl(ps_main2_code.len() as u32, None, 0, 707);
+    let main_bnsh = build_bnsh(&[
+        &[
+            (ShaderStage::Vs, vs_main_ctl.as_slice(), vs_main_code.as_slice()),
+            (ShaderStage::Ps, ps_main_ctl.as_slice(), ps_main_code.as_slice()),
+        ],
+        &[
+            (ShaderStage::Vs, vs_main_ctl.as_slice(), vs_main_code.as_slice()),
+            (ShaderStage::Ps, ps_main2_ctl.as_slice(), ps_main2_code.as_slice()),
+        ],
+    ]);
+
+    let mut ro_main = vec![0u8; 0x200 + main_bnsh.len()];
+    ro_main[0x200..].copy_from_slice(&main_bnsh);
+    let main_nso = build_synthetic_lz4_nso0(&ro_main);
+
+    // subsdk0 has a distinct BNSH that must be skipped (Exefs scans `main` only).
+    let vs_sub_code = build_nvn_gfx_code(ShaderStage::Vs, 0, &[0x3333_3333]);
+    let vs_sub_ctl = build_nvn_ctl(vs_sub_code.len() as u32, None, 0, 703);
+    let ps_sub_code = build_nvn_gfx_code(ShaderStage::Ps, 0x0000_0001, &[0x4444_4444]);
+    let ps_sub_ctl = build_nvn_ctl(ps_sub_code.len() as u32, None, 0, 704);
+    let sub_bnsh = build_bnsh(&[&[
+        (ShaderStage::Vs, vs_sub_ctl.as_slice(), vs_sub_code.as_slice()),
+        (ShaderStage::Ps, ps_sub_ctl.as_slice(), ps_sub_code.as_slice()),
+    ]]);
+    let sub_nso = build_synthetic_lz4_nso0(&sub_bnsh);
+
+    // RomFS EffectData BNSH to verify shader_groups routing.
+    let vs_eff_code = build_nvn_gfx_code(ShaderStage::Vs, 0, &[0x5555_5555]);
+    let vs_eff_ctl = build_nvn_ctl(vs_eff_code.len() as u32, None, 0, 705);
+    let ps_eff_code = build_nvn_gfx_code(ShaderStage::Ps, 0x0000_0001, &[0x6666_6666]);
+    let ps_eff_ctl = build_nvn_ctl(ps_eff_code.len() as u32, None, 0, 706);
+    let eff_bnsh = build_bnsh(&[&[
+        (ShaderStage::Vs, vs_eff_ctl.as_slice(), vs_eff_code.as_slice()),
+        (ShaderStage::Ps, ps_eff_ctl.as_slice(), ps_eff_code.as_slice()),
+    ]]);
+
+    let nup_img = build_nup(&[NupBuildPackage {
+        title_id: 0x0100_0000_0005_0000,
+        version: 0,
+        kind: NupPackageKind::Base,
+        flags: 0,
+        exefs: &[("main", &main_nso), ("subsdk0", &sub_nso)],
+        romfs: &[("EffectData/Test.bnsh", &eff_bnsh)],
+    }]);
+
+    let cfg = SplitConfig::from_game_tsv_str(
+        "# comment\n\
+         shader_groups\t/EffectData/=effectdata /SystemData/=systemdata\n\
+         shader_note\tSynthetic NSO0 + groups\n\
+         shader_key_skip\t0x10+0x20\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.note, "Synthetic NSO0 + groups");
+    assert_eq!(cfg.key_skip, (0x10, 0x20));
+
+    let mut nup = NupReader::open(Cursor::new(&nup_img)).unwrap();
+    let pkg = nup.select_package("base").unwrap().clone();
+    let mut collector = ShaderCollector::new(cfg);
+    scan_nup_subtree(&mut nup, &pkg, NupSubtree::Exefs, &mut collector, SMALL_MAX_BLOB).unwrap();
+    scan_nup_subtree(&mut nup, &pkg, NupSubtree::Romfs, &mut collector, SMALL_MAX_BLOB).unwrap();
+
+    let out = collector.finalize().unwrap();
+    assert_eq!(out.rows.len(), 5);
+    assert!(out.rows.iter().any(|r| r.package == "vs_main.bin" && r.source == "main#BNSH@0x1200#var1"));
+    assert!(out.rows.iter().any(|r| r.package == "ps_main.bin" && r.source == "main#BNSH@0x1200#var0"));
+    assert!(out.rows.iter().any(|r| r.package == "ps_main.bin" && r.source == "main#BNSH@0x1200#var1"));
+    assert!(out.rows.iter().any(|r| r.package == "vs_effectdata.bin" && r.source == "/EffectData/Test.bnsh#BNSH@0x0#var0"));
+    assert!(out.rows.iter().any(|r| r.package == "ps_effectdata.bin" && r.source == "/EffectData/Test.bnsh#BNSH@0x0#var0"));
+    assert_eq!(out.pairs.len(), 3);
+
+    let bad_skip = SplitConfig::from_game_tsv_str("shader_key_skip\tbad\n").unwrap_err();
+    assert!(matches!(bad_skip, SplitError::InvalidMap { .. }));
+}
