@@ -196,7 +196,7 @@ public final class Companion {
 
     private static void placeCompanion(Activity game) {
         DisplayManager dm = listenerDm;
-        if (dm == null || stopped || away || game.isFinishing() || game.isDestroyed()) return;
+        if (dm == null || stopped || away || castEmbedActive || game.isFinishing() || game.isDestroyed()) return;
         int g = displayOf(game);
         if (home != Display.INVALID_DISPLAY) { Display h = dm.getDisplay(home); if (h == null || !h.isValid()) home = Display.INVALID_DISPLAY; }
         boolean tried = false;
@@ -459,6 +459,8 @@ public final class Companion {
         // A pack from before main.orig.bin gets the file now, on a thread of its own, before the host starts: the runtime waits for it (dev.peanuts.pack.PackUpgrade)
         try { dev.peanuts.pack.PackUpgrade.atGameStart(game); } catch (RuntimeException e) { Log.w(TAG, "pack upgrade: " + e); }
         stopped = false;
+        casting = false;
+        castEmbedActive = false;
         startedAt = android.os.SystemClock.elapsedRealtime();
         preparedSeen = false;
         allowed = false;
@@ -631,13 +633,16 @@ public final class Companion {
 
     /** The companion's page over the game (CompanionDialog), from the in-game menu's Companion row; null while it is closed */
     private static CompanionDialog here;
+    /** Active TV cast session: handheld displays the companion/cast overlay instead of CompanionBeside. */
+    private static boolean casting;
+    private static boolean castEmbedActive;
 
     /** Whether the in-game menu has a Companion row for this game (InGamePanel): one is installed and loads (its Second screen is not Off), and the device has
      *  no second screen of its own to show it on */
     /** Whether the companion may show beside the game (CompanionBeside): it has loaded, the game is in front on a device without a second screen of its own and
      *  not on a TV, and no other screen shows the companion (a TV with Companion on a TV, the device's screen while the game is on a TV) */
     static boolean besideFree(Activity game) {
-        return game == decidingGame && allowed && !stopped && !away && shown == null && !(screenUp && screenPage) && !Screens.onTv(game) && !hasSecondDisplay(game);
+        return game == decidingGame && allowed && !stopped && !away && !casting && shown == null && !(screenUp && screenPage) && !Screens.onTv(game) && !hasSecondDisplay(game);
     }
 
     public static boolean inMenu(Activity game) {
@@ -648,6 +653,7 @@ public final class Companion {
     /** Why the in-game menu's Companion row cannot open the page now, for the row to show; null: it can ({@link #openHere}) */
     public static String notHere(Activity game) {
         if (game != decidingGame || stopped || away || game.isFinishing()) return "Not now";
+        if (casting) return "Casting to TV";
         if (shown != null) return "On the TV";   // Companion on a TV
         if (CompanionBeside.on()) return "Beside the game";
         if (screenUp && screenPage) return "On the device's screen";   // the game is on the TV
@@ -684,5 +690,56 @@ public final class Companion {
         if (!CompanionSection.secondScreen(c, titleId).equals(CompanionSection.OFF)) return;
         for (String s : env) if (s.startsWith("PN_COMPANION=")) return;
         env.add("PN_COMPANION=off");
+    }
+
+    /** Whether a companion package is currently loaded (or developer readout is enabled) for this game. */
+    public static boolean hasCompanion(Activity game) {
+        if (game == null) return false;
+        String id = titleId(game);
+        if (CompanionSection.secondScreen(game, id).equals(CompanionSection.OFF)) return false;
+        return dev.peanuts.Bridge.rtStateSafe() == dev.peanuts.Bridge.RT_LOADED
+                || PeanutsPrefs.developerReadout(game);
+    }
+
+    /** Notifies the companion state that TV casting started or stopped so CompanionBeside steps aside. */
+    public static void setCasting(Activity game, boolean on) {
+        if (game != decidingGame || casting == on) return;
+        casting = on;
+        if (on) {
+            closeHere();
+        } else if (castEmbedActive) {
+            setCastEmbedActive(game, false);
+        }
+        CompanionBeside.update();
+    }
+
+    /** True when the companion is already shown on a second display. */
+    public static boolean showingOnOtherDisplay(Activity game) {
+        return game == decidingGame && !stopped && !away && !hidden && (shown != null || (screenUp && screenPage));
+    }
+
+    /** Pauses the secondary-display companion while the main screen embeds it during TV casting, restoring on exit. */
+    public static void setCastEmbedActive(Activity game, boolean on) {
+        if (game != decidingGame || castEmbedActive == on) return;
+        castEmbedActive = on;
+        if (on) {
+            if (shown != null) {
+                try { shown.dismiss(); } catch (RuntimeException ignored) {}
+                shown = null;
+                try { Bridge.present(false); } catch (UnsatisfiedLinkError ignored) {}
+            }
+            if (screenUp && screenPage) {
+                screenUp = false;
+                screenPage = false;
+                CompanionScreen.close();
+            }
+        } else if (!stopped && !away && !hidden && allowed) {
+            place(game);
+        }
+    }
+
+    /** Creates an embedded full-screen {@link CompanionPage} view for the handheld display while casting. */
+    public static CompanionEmbed createEmbeddedPage(Activity game, String gameName) {
+        return new CompanionEmbed(game, gameName);
     }
 }

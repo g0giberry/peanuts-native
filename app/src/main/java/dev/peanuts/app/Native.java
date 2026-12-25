@@ -42,6 +42,12 @@ final class Native {
     /** The game screen's surface for the host (nxhost_set_window), null when it goes. */
     static native void setSurface(Surface surface);
 
+    /** Enables or disables UDP PCM16 audio casting to host:port (port 0 disables). */
+    static native void setCastAudio(String host, int port);
+
+    /** Sets external TV Cast display refresh period in ns (0 clears override back to handheld panel). */
+    static native void setCastRefreshNs(long periodNs);
+
     /** Whether this host takes input events (nxhost_input_*). */
     static native boolean hasInput();
 

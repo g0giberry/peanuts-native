@@ -36,3 +36,4 @@ Building, testing and changing the app, its games and its kits. How a change get
 | [android/NUP.md](android/NUP.md) | Playing and building straight from one `.nup` file |
 | [android/PORTING.md](android/PORTING.md) | The host's Android port: what is Apple-bound and what replaces it |
 | [android/FRONTENDS.md](android/FRONTENDS.md) | Starting a game from an emulator frontend |
+| [tv-cast.md](tv-cast.md) | Experimental low-latency Android TV cast pipeline, wire protocol, benchmarks, roadmap and work log |

@@ -34,6 +34,10 @@ int nxhost_main(int argc, char **argv);
 void nxhost_env_changed(void);
 #pragma weak nxhost_input_env_changed
 #pragma weak nxhost_set_window
+#pragma weak nxhost_cast_audio_set
+extern void nxhost_cast_audio_set(const char *host, uint16_t port);
+#pragma weak nxhost_cast_refresh_ns_set
+extern void nxhost_cast_refresh_ns_set(uint64_t refresh_ns);
 #pragma weak nxhost_vk_selftest
 #pragma weak nxhost_prewarm_progress   // optional startup shader progress
 #pragma weak nxhost_prewarm_skip       // Play anyway on the Preparing shaders screen
@@ -451,6 +455,21 @@ JNIEXPORT void JNICALL Java_dev_peanuts_app_Native_setSurface(JNIEnv *env, jclas
     if (g_window) ANativeWindow_release(g_window);   // the host takes its own reference when it keeps the window
     g_window = w;
     pthread_mutex_unlock(&g_win_mu);
+}
+
+JNIEXPORT void JNICALL Java_dev_peanuts_app_Native_setCastAudio(JNIEnv *env, jclass cls, jstring host, jint port) {
+    (void)cls;
+    if (!nxhost_cast_audio_set) return;
+    if (!host || port <= 0) { nxhost_cast_audio_set(NULL, 0); return; }
+    const char *s = (*env)->GetStringUTFChars(env, host, NULL);
+    nxhost_cast_audio_set(s, (uint16_t)port);
+    (*env)->ReleaseStringUTFChars(env, host, s);
+}
+
+JNIEXPORT void JNICALL Java_dev_peanuts_app_Native_setCastRefreshNs(JNIEnv *env, jclass cls, jlong period_ns) {
+    (void)env; (void)cls;
+    if (!nxhost_cast_refresh_ns_set) return;
+    nxhost_cast_refresh_ns_set(period_ns > 0 ? (uint64_t)period_ns : 0);
 }
 JNIEXPORT jboolean JNICALL Java_dev_peanuts_app_Native_hasInput(JNIEnv *env, jclass cls) { (void)env; (void)cls; return nxhost_input_key != NULL; }
 JNIEXPORT jint JNICALL Java_dev_peanuts_app_Native_deviceAdded(JNIEnv *env, jclass cls, jint device, jstring name, jboolean labelled) {

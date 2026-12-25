@@ -42,3 +42,7 @@ HANDOFF*.md
 ONDEVICE*.md
 STUTTER-TEST*.md
 *.internal.md
+# tv-app local Gradle outputs
+/tv-app/.gradle/
+/tv-app/build/
+/tv-app/app/build/

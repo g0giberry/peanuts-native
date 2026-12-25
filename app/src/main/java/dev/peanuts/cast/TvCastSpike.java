@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package dev.peanuts.cast;
+
+import android.content.Context;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.Surface;
+
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+
+/**
+ * Low-latency sender: feeds Vulkan frames from {@link MediaCodec#createInputSurface()}
+ * directly into a hardware H.264/HEVC encoder and sends fragmented UDP datagrams
+ * to a Peanuts TV receiver with versioned handshake, BT.709/SPS patching, and Wi-Fi QoS.
+ */
+public final class TvCastSpike {
+    public static final String TAG = "TvCastSpike";
+    public static final int DEFAULT_PORT = TvCastTxt.DEFAULT_VIDEO_PORT;
+    public static final int CONTROL_PORT = 5005;
+
+    static final int MAGIC_DATA = CastProtocol.MAGIC_DATA;
+    static final int MAGIC_IDR = CastProtocol.MAGIC_IDR;
+    static final int MAGIC_DISCONNECT = CastProtocol.MAGIC_DISCONNECT;
+    static final int MAGIC_REFRESH = CastProtocol.MAGIC_REFRESH;
+    private static final long NOMINAL_60HZ_NS = 16_666_667L;
+    private static final long MIN_REFRESH_NS = 5_000_000L;
+    private static final long MAX_REFRESH_NS = 25_000_000L;
+    static final int DISCONNECT_BURST_COUNT = CastProtocol.DISCONNECT_BURST_COUNT;
+    static final long DISCONNECT_BURST_SPACING_MS = CastProtocol.DISCONNECT_BURST_SPACING_MS;
+    static final int HEADER_BYTES = CastProtocol.DATA_HEADER_BYTES;
+    static final int MAX_PAYLOAD = 1300;
+
+    static final byte FLAG_CONFIG = 1;
+    static final byte FLAG_KEYFRAME = 2;
+
+    static final byte CODEC_H264 = 0;
+    static final byte CODEC_HEVC = 1;
+
+    public static final class HandshakeResult {
+        public enum Status { OK, BUSY, VERSION_MISMATCH, UNREACHABLE }
+        public final Status status;
+        public final int tvVersion;
+        public final long refreshPeriodNs;
+        public final String detail;
+
+        private HandshakeResult(Status status, int tvVersion, long refreshPeriodNs, String detail) {
+            this.status = status;
+            this.tvVersion = tvVersion;
+            this.refreshPeriodNs = refreshPeriodNs;
+            this.detail = detail;
+        }
+
+        static HandshakeResult ok(int tvVersion, long refreshPeriodNs) {
+            return new HandshakeResult(Status.OK, tvVersion, refreshPeriodNs, "");
+        }
+
+        static HandshakeResult busy(int tvVersion) {
+            return new HandshakeResult(Status.BUSY, tvVersion, 0L, "busy");
+        }
+
+        static HandshakeResult mismatch(int tvVersion) {
+            return new HandshakeResult(Status.VERSION_MISMATCH, tvVersion, 0L, "protocol v" + tvVersion);
+        }
+
+        static HandshakeResult unreachable(String detail) {
+            return new HandshakeResult(Status.UNREACHABLE, 0, 0L, detail == null ? "timeout" : detail);
+        }
+    }
+
+    public static final class EncoderInfo {
+        public final String name;
+        public final boolean hardwareAccelerated;
+        public final int profile;
+        public final int bitrateMode;
+        public final boolean latency0;
+        public final boolean qtiLowLatency;
+        public final int bitrateMbps;
+        public final double fps;
+        public final double encMs;
+        public final int idrCount;
+        public final String lastError;
+
+        public EncoderInfo(String name, boolean hardwareAccelerated, int profile, int bitrateMode,
+                           boolean latency0, boolean qtiLowLatency, int bitrateMbps,
+                           double fps, double encMs, int idrCount, String lastError) {
+            this.name = name == null ? "" : name;
+            this.hardwareAccelerated = hardwareAccelerated;
+            this.profile = profile;
+            this.bitrateMode = bitrateMode;
+            this.latency0 = latency0;
+            this.qtiLowLatency = qtiLowLatency;
+            this.bitrateMbps = bitrateMbps;
+            this.fps = fps;
+            this.encMs = encMs;
+            this.idrCount = Math.max(0, idrCount);
+            this.lastError = lastError == null ? "" : lastError;
+        }
+    }
+
+    public static final class ConnectionTestResult {
+        public final boolean reachable;
+        public final HandshakeResult.Status status;
+        public final int tvVersion;
+        public final long refreshPeriodNs;
+        public final int sent;
+        public final int recv;
+        public final double rttAvgMs;
+        public final double rttP95Ms;
+        public final double lossPct;
+        public final String tvStatsJson;
+        public final String detail;
+        public final long completedAtMs;
+
+        ConnectionTestResult(boolean reachable, HandshakeResult.Status status, int tvVersion,
+                             long refreshPeriodNs, int sent, int recv,
+                             double rttAvgMs, double rttP95Ms, double lossPct,
+                             String tvStatsJson, String detail) {
+            this.reachable = reachable;
+            this.status = status;
+            this.tvVersion = tvVersion;
+            this.refreshPeriodNs = refreshPeriodNs;
+            this.sent = sent;
+            this.recv = recv;
+            this.rttAvgMs = rttAvgMs;
+            this.rttP95Ms = rttP95Ms;
+            this.lossPct = lossPct;
+            this.tvStatsJson = tvStatsJson == null ? "" : tvStatsJson;
+            this.detail = detail == null ? "" : detail;
+            this.completedAtMs = SystemClock.elapsedRealtime();
+        }
+    }
+
+    public interface Listener {
+        void onStats(String summary);
+        default void onFirstFrameSent() {}
+        default void onError(String detail, boolean recoverable) {}
+        default void onRemoteDisconnect() {}
+        default void onRemoteRefreshPeriod(long periodNs) {}
+    }
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Context appContext;
+    private final Listener listener;
+    private final String host;
+    private final int port;
+    private final int controlPort;
+    private final long sessionId;
+    private final boolean hevc;
+    private final int width;
+    private final int height;
+    private volatile int bitrateBps;
+
+    private volatile boolean stopped;
+    private HandlerThread encThread;
+    private Handler encHandler;
+    private Thread ctlThread;
+    private MediaCodec codec;
+    private Surface inputSurface;
+    private DatagramSocket dataSocket;
+    private DatagramSocket ctlSocket;
+    private InetAddress targetAddr;
+    private WifiManager.WifiLock wifiLock;
+
+    private byte[] codecConfig;
+    private int frameSeq = 1;
+    private boolean firstFrameNotified;
+
+    // Encoder thread telemetry
+    private long statWindowStartNs;
+    private long lastOutputNs;
+    private int winFrames;
+    private long winBytes;
+    private long winMinDeltaNs = Long.MAX_VALUE;
+    private long winMaxDeltaNs;
+    private int totalFrames;
+    private int idrCount;
+    private long lastRemoteRefreshNs;
+    // Bonus: vkQueuePresentKHR -> MediaCodec encoded output latency tracking
+    private int encClockMode; // 0 = unknown, 1 = System.nanoTime, 2 = elapsedRealtimeNanos, -1 = unmatched
+    private long winEncSumUs;
+    private long winEncMinUs = Long.MAX_VALUE;
+    private long winEncMaxUs;
+    private int winEncCount;
+    private volatile String encoderName = "";
+    private volatile boolean encoderHw;
+    private volatile int negotiatedProfile = -1;
+    private volatile int negotiatedBrMode = -1;
+    private volatile boolean negotiatedLatency0;
+    private volatile boolean negotiatedQtiLowLat;
+    private volatile double lastFps;
+    private volatile double lastEncMs;
+    private volatile String lastError = "";
+
+    public TvCastSpike(Context context, String host, int port, int controlPort, long sessionId,
+                       boolean hevc, int width, int height, int bitrateMbps, Listener listener) {
+        this.appContext = context != null ? context.getApplicationContext() : null;
+        this.host = host;
+        this.port = port > 0 ? port : TvCastTxt.DEFAULT_VIDEO_PORT;
+        this.controlPort = controlPort > 0 ? controlPort : CONTROL_PORT;
+        this.sessionId = sessionId;
+        this.hevc = hevc;
+        this.width = width;
+        this.height = height;
+        this.bitrateBps = Math.max(2, bitrateMbps) * 1_000_000;
+        this.listener = listener;
+    }
+
+    /** Performs a blocking {@code PNHE}/{@code PNOK} reachability and version handshake. Call off main thread. */
+    public static HandshakeResult handshake(String host, int controlPort, boolean hevc,
+                                            long sessionId, long timeoutMs) {
+        int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
+        long deadline = SystemClock.elapsedRealtime() + Math.max(500L, timeoutMs);
+        byte[] hello = CastProtocol.encodeHello(CastProtocol.PROTOCOL_VERSION, hevc ? 1 : 0, sessionId);
+        byte[] rxBuf = new byte[64];
+        try (DatagramSocket sock = new DatagramSocket()) {
+            try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+            sock.setSoTimeout((int) CastProtocol.HANDSHAKE_RETRY_MS);
+            InetAddress addr = InetAddress.getByName(host);
+            DatagramPacket out = new DatagramPacket(hello, hello.length, addr, cp);
+            DatagramPacket in = new DatagramPacket(rxBuf, rxBuf.length);
+            while (SystemClock.elapsedRealtime() < deadline) {
+                sock.send(out);
+                try {
+                    sock.receive(in);
+                    CastProtocol.HelloOkPacket ok = CastProtocol.decodeHelloOk(rxBuf, in.getLength());
+                    if (ok != null && ok.sessionId == sessionId) {
+                        if (ok.status == CastProtocol.HELLO_STATUS_OK) {
+                            return HandshakeResult.ok(ok.tvVersion, ok.refreshPeriodNs);
+                        }
+                        if (ok.status == CastProtocol.HELLO_STATUS_BUSY) {
+                            return HandshakeResult.busy(ok.tvVersion);
+                        }
+                        if (ok.status == CastProtocol.HELLO_STATUS_VERSION_MISMATCH) {
+                            return HandshakeResult.mismatch(ok.tvVersion);
+                        }
+                    }
+                } catch (SocketTimeoutException ignored) {
+                    // Retry until deadline.
+                }
+            }
+            return HandshakeResult.unreachable("No response from " + host + ":" + cp);
+        } catch (IOException e) {
+            return HandshakeResult.unreachable(e.getMessage());
+        }
+    }
+
+    public Surface inputSurface() {
+        return inputSurface;
+    }
+
+    public EncoderInfo encoderInfo() {
+        return new EncoderInfo(encoderName, encoderHw, negotiatedProfile, negotiatedBrMode,
+                negotiatedLatency0, negotiatedQtiLowLat, bitrateBps / 1_000_000,
+                lastFps, lastEncMs, idrCount, lastError);
+    }
+
+    /** Lists the default H.264/HEVC encoder via {@link MediaCodecList} without allocating a codec. */
+    public static EncoderInfo probeDefaultEncoder(boolean hevc) {
+        String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        String found = "";
+        boolean hw = false;
+        try {
+            MediaCodecInfo[] infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            for (MediaCodecInfo info : infos) {
+                if (!info.isEncoder()) continue;
+                for (String t : info.getSupportedTypes()) {
+                    if (mime.equalsIgnoreCase(t)) {
+                        boolean isHw = info.isHardwareAccelerated();
+                        if (found.isEmpty() || (isHw && !hw)) {
+                            found = info.getName();
+                            hw = isHw;
+                        }
+                        if (hw) break;
+                    }
+                }
+                if (hw) break;
+            }
+        } catch (RuntimeException ignored) {}
+        return new EncoderInfo(found, hw, -1, -1, false, false, 0, 0.0, 0.0, 0, "");
+    }
+
+    /**
+     * Runs a ~2-second probe-only reachability, RTT/loss, and {@code PNST} TV stats test.
+     * Uses {@link CastProtocol#HELLO_FLAG_PROBE} so the TV never locks a session or sets {@code busy=1}.
+     */
+    public static ConnectionTestResult runConnectionTest(String host, int controlPort, boolean hevc) {
+        int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
+        int probeCount = 9;
+        long spacingMs = 180L;
+        int sent = 0;
+        int recv = 0;
+        double[] rtts = new double[probeCount];
+        HandshakeResult.Status status = HandshakeResult.Status.UNREACHABLE;
+        int tvVersion = 0;
+        long refreshNs = 0L;
+        String detail = "";
+        String tvStatsJson = "";
+        int baseFlags = (hevc ? CastProtocol.HELLO_FLAG_HEVC : 0) | CastProtocol.HELLO_FLAG_PROBE;
+        long baseSid = SystemClock.elapsedRealtimeNanos() ^ 0x504E544553540001L;
+        byte[] rxBuf = new byte[CastProtocol.STATS_HEADER_BYTES + CastProtocol.STATS_MAX_PAYLOAD_BYTES + 32];
+
+        try (DatagramSocket sock = new DatagramSocket()) {
+            try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+            sock.setSoTimeout(160);
+            InetAddress addr = InetAddress.getByName(host);
+            DatagramPacket in = new DatagramPacket(rxBuf, rxBuf.length);
+            for (int i = 0; i < probeCount; i++) {
+                long sid = baseSid + i;
+                byte[] hello = CastProtocol.encodeHello(CastProtocol.PROTOCOL_VERSION, baseFlags, sid);
+                long t0 = SystemClock.elapsedRealtimeNanos();
+                sent++;
+                sock.send(new DatagramPacket(hello, hello.length, addr, cp));
+                try {
+                    sock.receive(in);
+                    CastProtocol.HelloOkPacket ok = CastProtocol.decodeHelloOk(rxBuf, in.getLength());
+                    if (ok != null && ok.sessionId == sid) {
+                        double ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1e6;
+                        rtts[recv++] = ms;
+                        tvVersion = ok.tvVersion;
+                        refreshNs = ok.refreshPeriodNs;
+                        if (ok.status == CastProtocol.HELLO_STATUS_OK) {
+                            status = HandshakeResult.Status.OK;
+                        } else if (ok.status == CastProtocol.HELLO_STATUS_BUSY) {
+                            status = HandshakeResult.Status.BUSY;
+                        } else if (ok.status == CastProtocol.HELLO_STATUS_VERSION_MISMATCH) {
+                            status = HandshakeResult.Status.VERSION_MISMATCH;
+                        }
+                    }
+                } catch (SocketTimeoutException ignored) {}
+                if (i + 1 < probeCount) {
+                    long elapsedMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L;
+                    long sleepMs = spacingMs - elapsedMs;
+                    if (sleepMs > 0) {
+                        try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) { break; }
+                    }
+                }
+            }
+            tvStatsJson = requestTvStatsOverSocket(sock, addr, cp, 2, 220);
+        } catch (IOException e) {
+            detail = e.getMessage() == null ? "network error" : e.getMessage();
+        }
+
+        double avg = -1.0;
+        double p95 = -1.0;
+        if (recv > 0) {
+            double sum = 0.0;
+            double[] copy = java.util.Arrays.copyOf(rtts, recv);
+            java.util.Arrays.sort(copy);
+            for (double v : copy) sum += v;
+            avg = sum / recv;
+            int idx = Math.min(recv - 1, Math.max(0, (int) Math.ceil(recv * 0.95) - 1));
+            p95 = copy[idx];
+        }
+        double loss = sent > 0 ? ((sent - recv) * 100.0) / sent : 100.0;
+        boolean reachable = recv > 0;
+        if (!reachable && detail.isEmpty()) detail = "no response";
+        return new ConnectionTestResult(reachable, status, tvVersion, refreshNs,
+                sent, recv, avg, p95, loss, tvStatsJson, detail);
+    }
+
+    /** Sends a quick {@code PNST} diagnostics request to the TV receiver off the main thread. */
+    public static String fetchTvStats(String host, int controlPort, long timeoutMs) {
+        if (host == null || host.isEmpty()) return "";
+        int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
+        int perTryMs = (int) Math.max(120L, Math.min(350L, timeoutMs / 2));
+        try (DatagramSocket sock = new DatagramSocket()) {
+            try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+            InetAddress addr = InetAddress.getByName(host);
+            return requestTvStatsOverSocket(sock, addr, cp, 2, perTryMs);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static String requestTvStatsOverSocket(DatagramSocket sock, InetAddress addr, int cp,
+                                                   int attempts, int timeoutMs) {
+        byte[] rxBuf = new byte[CastProtocol.STATS_HEADER_BYTES + CastProtocol.STATS_MAX_PAYLOAD_BYTES + 32];
+        DatagramPacket in = new DatagramPacket(rxBuf, rxBuf.length);
+        try {
+            sock.setSoTimeout(timeoutMs);
+        } catch (SocketException ignored) {}
+        for (int i = 0; i < attempts; i++) {
+            long nonce = SystemClock.elapsedRealtimeNanos() ^ (0x504E5354L + i);
+            byte[] req = CastProtocol.encodeStatsRequest(nonce);
+            try {
+                sock.send(new DatagramPacket(req, req.length, addr, cp));
+                sock.receive(in);
+                CastProtocol.StatsPacket resp = CastProtocol.decodeStatsResponse(rxBuf, in.getLength());
+                if (resp != null && resp.nonce == nonce) {
+                    return resp.jsonPayload;
+                }
+            } catch (IOException ignored) {}
+        }
+        return "";
+    }
+
+    public String targetLabel() {
+        return host + ":" + port + " (" + (hevc ? "HEVC" : "H264") + " " + width + "x" + height + " " + (bitrateBps / 1_000_000) + " Mbps)";
+    }
+
+    public void start() throws IOException {
+        targetAddr = InetAddress.getByName(host);
+        dataSocket = new DatagramSocket();
+        dataSocket.setSendBufferSize(2 * 1024 * 1024);
+        try { dataSocket.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+        wifiLock = acquireWifiLock(appContext);
+
+        encThread = new HandlerThread("pn-cast-enc");
+        encThread.start();
+        encHandler = new Handler(encThread.getLooper());
+
+        String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        codec = createAndConfigure(mime);
+
+        codec.setCallback(new MediaCodec.Callback() {
+            @Override public void onInputBufferAvailable(MediaCodec mc, int index) {
+                // Unused in Surface input mode.
+            }
+
+            @Override public void onOutputBufferAvailable(MediaCodec mc, int index, MediaCodec.BufferInfo info) {
+                if (stopped) return;
+                try {
+                    ByteBuffer buf = mc.getOutputBuffer(index);
+                    if (buf != null && info.size > 0) {
+                        handleEncodedBuffer(buf, info);
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "output handling error", e);
+                } finally {
+                    try { mc.releaseOutputBuffer(index, false); } catch (RuntimeException ignored) {}
+                }
+            }
+
+            @Override public void onError(MediaCodec mc, MediaCodec.CodecException e) {
+                String info = e.getDiagnosticInfo();
+                boolean recoverable = e.isRecoverable() || e.isTransient();
+                lastError = e.getMessage() == null ? "encoder error" : e.getMessage();
+                Log.e(TAG, "[RED] encoder error (recoverable=" + recoverable + "): " + info, e);
+                postStats("Encoder error: " + e.getMessage());
+                if (listener != null) {
+                    mainHandler.post(() -> { if (!stopped) listener.onError(info, recoverable); });
+                }
+            }
+
+            @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {
+                Log.i(TAG, "encoder output format: " + format);
+                ByteBuffer csd0 = format.getByteBuffer("csd-0");
+                ByteBuffer csd1 = format.getByteBuffer("csd-1");
+                if (csd0 != null) {
+                    int s0 = csd0.remaining();
+                    int s1 = csd1 != null ? csd1.remaining() : 0;
+                    byte[] cfg = new byte[s0 + s1];
+                    csd0.duplicate().get(cfg, 0, s0);
+                    if (csd1 != null) csd1.duplicate().get(cfg, s0, s1);
+                    if (!hevc) {
+                        cfg = patchSpsAndLog(cfg, "format");
+                    }
+                    codecConfig = cfg;
+                    Log.i(TAG, "cached csd config from format change: " + cfg.length + " bytes hex=" + hexHead(cfg, 16));
+                    sendFrame(0, cfg, FLAG_CONFIG, nowUs());
+                }
+            }
+        }, encHandler);
+
+        inputSurface = codec.createInputSurface();
+        statWindowStartNs = SystemClock.elapsedRealtimeNanos();
+        codec.start();
+
+        startControlListener();
+        Log.i(TAG, "started casting to " + targetLabel() + " surface=" + inputSurface);
+        postStats("Started -> " + targetLabel() + "\nWaiting for first encoded frame...");
+    }
+
+    private MediaCodec createAndConfigure(String mime) throws IOException {
+        int[] profiles = hevc
+                ? new int[] {-1}
+                : new int[] {
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline,
+                        -1
+                };
+        int[] bitrateModes = {
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                -1
+        };
+        boolean[] tryLatency = {true, false};
+        RuntimeException last = null;
+        for (int profile : profiles) {
+            for (int brMode : bitrateModes) {
+                for (boolean lat : tryLatency) {
+                    MediaCodec mc = MediaCodec.createEncoderByType(mime);
+                    MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
+                    fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+                    fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3600);
+                    fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                    if (profile >= 0) {
+                        fmt.setInteger(MediaFormat.KEY_PROFILE, profile);
+                        fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42);
+                    }
+                    if (brMode >= 0) {
+                        fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, brMode);
+                    }
+                    if (lat && Build.VERSION.SDK_INT >= 29) {
+                        fmt.setInteger(MediaFormat.KEY_LATENCY, 0);
+                    }
+                    boolean setQtiLowLat = false;
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        try {
+                            java.util.List<String> vp = mc.getSupportedVendorParameters();
+                            StringBuilder sb = new StringBuilder();
+                            for (String p : vp) {
+                                String pl = p.toLowerCase(java.util.Locale.ROOT);
+                                if (pl.contains("low") || pl.contains("lat") || pl.contains("delay") || pl.contains("intra") || pl.contains("slice")) {
+                                    if (sb.length() > 0) sb.append(", ");
+                                    sb.append(p);
+                                }
+                                if (p.equals("vendor.qti-ext-enc-low-latency.enable")) {
+                                    fmt.setInteger(p, 1);
+                                    setQtiLowLat = true;
+                                }
+                            }
+                            if (sb.length() > 0) {
+                                Log.i(TAG, mc.getName() + " vendor low-lat params: [" + sb + "] setQtiLowLat=" + setQtiLowLat);
+                            }
+                        } catch (RuntimeException ignored) {}
+                    }
+                    try {
+                        mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                        encoderName = mc.getName();
+                        encoderHw = mc.getCodecInfo().isHardwareAccelerated();
+                        negotiatedProfile = profile;
+                        negotiatedBrMode = brMode;
+                        negotiatedLatency0 = lat;
+                        negotiatedQtiLowLat = setQtiLowLat;
+                        lastError = "";
+                        Log.i(TAG, "configured " + mc.getName() + " mime=" + mime + " " + width + "x" + height
+                                + " hw=" + encoderHw + " profile=" + profile + " gop=3600 brMode=" + brMode + " latency0=" + lat);
+                        return mc;
+                    } catch (RuntimeException e) {
+                        last = e;
+                        Log.w(TAG, "configure failed (profile=" + profile + ", brMode=" + brMode + ", latency0=" + lat + "): " + e.getMessage());
+                        try { mc.release(); } catch (RuntimeException ignored) {}
+                    }
+                }
+            }
+        }
+        throw new IOException("failed to configure encoder for " + mime, last);
+    }
+
+    private void startControlListener() {
+        ctlThread = new Thread(() -> {
+            try {
+                try {
+                    ctlSocket = new DatagramSocket(controlPort);
+                } catch (SocketException bindErr) {
+                    Log.w(TAG, "control port " + controlPort + " busy, falling back to ephemeral: " + bindErr.getMessage());
+                    ctlSocket = new DatagramSocket();
+                }
+                try { ctlSocket.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+                byte[] buf = new byte[64];
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                while (!stopped) {
+                    ctlSocket.receive(pkt);
+                    if (pkt.getLength() >= 4) {
+                        int magic = ((buf[0] & 0xFF) << 24) | ((buf[1] & 0xFF) << 16)
+                                | ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+                        if (magic == MAGIC_IDR) {
+                            requestSyncFrame("tv-request");
+                        } else if (magic == MAGIC_DISCONNECT) {
+                            InetAddress expected = targetAddr;
+                            if (expected == null || pkt.getAddress().equals(expected)) {
+                                Log.i(TAG, "received PNDC disconnect from TV " + pkt.getAddress().getHostAddress());
+                                if (listener != null) {
+                                    mainHandler.post(() -> { if (!stopped) listener.onRemoteDisconnect(); });
+                                }
+                            }
+                        } else if (magic == MAGIC_REFRESH && pkt.getLength() >= 12) {
+                            InetAddress expected = targetAddr;
+                            if (expected == null || pkt.getAddress().equals(expected)) {
+                                long rawNs = 0L;
+                                for (int i = 0; i < 8; i++) {
+                                    rawNs = (rawNs << 8) | (buf[4 + i] & 0xFFL);
+                                }
+                                long effNs = (rawNs >= MIN_REFRESH_NS && rawNs <= MAX_REFRESH_NS)
+                                        ? rawNs
+                                        : NOMINAL_60HZ_NS;
+                                if (effNs != lastRemoteRefreshNs) {
+                                    lastRemoteRefreshNs = effNs;
+                                    Log.i(TAG, String.format(java.util.Locale.ROOT,
+                                            "received PNRF refresh %.3f ms (%.2f Hz) from TV %s (raw=%.3f ms)",
+                                            effNs / 1e6, 1e9 / effNs, pkt.getAddress().getHostAddress(), rawNs / 1e6));
+                                    if (listener != null) {
+                                        final long sendNs = effNs;
+                                        mainHandler.post(() -> { if (!stopped) listener.onRemoteRefreshPeriod(sendNs); });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                if (!stopped) Log.w(TAG, "control listener ended: " + e.getMessage());
+            }
+        }, "pn-cast-ctl");
+        ctlThread.setDaemon(true);
+        ctlThread.start();
+    }
+
+    /** Updates the live hardware encoder bitrate without restarting the stream. */
+    public void setBitrateMbps(int mbps) {
+        int br = CastPolicy.sanitizeBitrate(mbps);
+        int nextBps = br * 1_000_000;
+        boolean steppingUp = nextBps > bitrateBps;
+        bitrateBps = nextBps;
+        MediaCodec mc = codec;
+        if (stopped || mc == null) return;
+        try {
+            Bundle b = new Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBps);
+            mc.setParameters(b);
+            Log.i(TAG, "updated encoder bitrate live to " + br + " Mbps");
+            if (steppingUp) requestSyncFrame("bitrate-up");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "setBitrateMbps failed: " + e.getMessage());
+        }
+    }
+
+    public void requestSyncFrame(String reason) {
+        MediaCodec mc = codec;
+        if (stopped || mc == null) return;
+        try {
+            Bundle b = new Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            mc.setParameters(b);
+            Log.i(TAG, "requested IDR sync frame (" + reason + ")");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "requestSyncFrame failed: " + e.getMessage());
+        }
+    }
+
+    private void handleEncodedBuffer(ByteBuffer buf, MediaCodec.BufferInfo info) {
+        buf.position(info.offset);
+        buf.limit(info.offset + info.size);
+        byte[] payload = new byte[info.size];
+        buf.get(payload);
+
+        long ptsUs = nowUs();
+        boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+        boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+
+        if (isConfig) {
+            if (!hevc) {
+                payload = patchSpsAndLog(payload, "frame");
+            }
+            codecConfig = payload;
+            Log.i(TAG, "received CODEC_CONFIG frame: " + payload.length + " bytes hex=" + hexHead(payload, 16));
+            sendFrame(0, payload, FLAG_CONFIG, ptsUs);
+            return;
+        }
+
+        byte[] sendBuf = payload;
+        byte flags = 0;
+        if (isKey) {
+            flags = FLAG_KEYFRAME;
+            idrCount++;
+            byte[] cfg = codecConfig;
+            if (cfg != null && cfg.length > 0) {
+                sendBuf = new byte[cfg.length + payload.length];
+                System.arraycopy(cfg, 0, sendBuf, 0, cfg.length);
+                System.arraycopy(payload, 0, sendBuf, cfg.length, payload.length);
+            }
+        }
+
+        int id = frameSeq++;
+        sendFrame(id, sendBuf, flags, ptsUs);
+
+        long nowNs = SystemClock.elapsedRealtimeNanos();
+        long monoUs = System.nanoTime() / 1000L;
+        long bootUs = nowNs / 1000L;
+        if (encClockMode == 0) {
+            long dMono = monoUs - info.presentationTimeUs;
+            long dBoot = bootUs - info.presentationTimeUs;
+            if (Math.abs(dMono) < 5_000_000L) {
+                encClockMode = 1;
+                Log.i(TAG, String.format(java.util.Locale.ROOT,
+                        "encoder timestamp clock=mono infoPtsUs=%d encLatencyMs=%.2f",
+                        info.presentationTimeUs, dMono / 1000.0));
+            } else if (Math.abs(dBoot) < 5_000_000L) {
+                encClockMode = 2;
+                Log.i(TAG, String.format(java.util.Locale.ROOT,
+                        "encoder timestamp clock=boot infoPtsUs=%d encLatencyMs=%.2f",
+                        info.presentationTimeUs, dBoot / 1000.0));
+            } else {
+                encClockMode = -1;
+                Log.i(TAG, "encoder timestamp clock=unmatched infoPtsUs=" + info.presentationTimeUs
+                        + " monoUs=" + monoUs + " bootUs=" + bootUs);
+            }
+        }
+        if (encClockMode == 1 || encClockMode == 2) {
+            long encUs = (encClockMode == 1 ? monoUs : bootUs) - info.presentationTimeUs;
+            if (encUs >= 0 && encUs < 500_000L) {
+                winEncSumUs += encUs;
+                if (encUs < winEncMinUs) winEncMinUs = encUs;
+                if (encUs > winEncMaxUs) winEncMaxUs = encUs;
+                winEncCount++;
+            }
+        }
+
+        totalFrames++;
+        if (!firstFrameNotified) {
+            firstFrameNotified = true;
+            if (listener != null) {
+                mainHandler.post(() -> { if (!stopped) listener.onFirstFrameSent(); });
+            }
+        }
+        winFrames++;
+        winBytes += sendBuf.length;
+        if (lastOutputNs != 0) {
+            long d = nowNs - lastOutputNs;
+            if (d < winMinDeltaNs) winMinDeltaNs = d;
+            if (d > winMaxDeltaNs) winMaxDeltaNs = d;
+        }
+        lastOutputNs = nowNs;
+
+        long elapsedNs = nowNs - statWindowStartNs;
+        if (elapsedNs >= 1_000_000_000L) {
+            double secs = elapsedNs / 1e9;
+            double fps = winFrames / secs;
+            double kbps = (winBytes * 8.0) / 1000.0 / secs;
+            double minMs = winMinDeltaNs == Long.MAX_VALUE ? 0.0 : winMinDeltaNs / 1e6;
+            double maxMs = winMaxDeltaNs / 1e6;
+            int avgBytes = winFrames > 0 ? (int) (winBytes / winFrames) : 0;
+            double avgEncMs = winEncCount > 0 ? (winEncSumUs / (double) winEncCount) / 1000.0 : 0.0;
+            lastFps = fps;
+            lastEncMs = avgEncMs;
+            String encPart = winEncCount > 0
+                    ? String.format(java.util.Locale.ROOT, "  enc=%.2fms (%.2f-%.2f)",
+                            avgEncMs, winEncMinUs / 1000.0, winEncMaxUs / 1000.0)
+                    : "";
+            String summary = String.format(java.util.Locale.ROOT,
+                    "fps=%.1f  kbps=%.0f  avg=%dB  delta=%.1f/%.1fms%s  total=%d  idr=%d",
+                    fps, kbps, avgBytes, minMs, maxMs, encPart, totalFrames, idrCount);
+            Log.i(TAG, "stats " + summary);
+            postStats(summary);
+
+            statWindowStartNs = nowNs;
+            winFrames = 0;
+            winBytes = 0;
+            winMinDeltaNs = Long.MAX_VALUE;
+            winMaxDeltaNs = 0;
+            winEncSumUs = 0;
+            winEncMinUs = Long.MAX_VALUE;
+            winEncMaxUs = 0;
+            winEncCount = 0;
+        }
+    }
+
+    private void sendFrame(int frameId, byte[] data, byte flags, long ptsUs) {
+        DatagramSocket sock = dataSocket;
+        InetAddress addr = targetAddr;
+        if (stopped || sock == null || addr == null || data.length == 0) return;
+
+        int fragCnt = (data.length + MAX_PAYLOAD - 1) / MAX_PAYLOAD;
+        if (fragCnt > 65535) {
+            Log.w(TAG, "frame too large to fragment: " + data.length + " bytes");
+            return;
+        }
+        byte codecId = hevc ? CODEC_HEVC : CODEC_H264;
+        byte[] pktBuf = new byte[HEADER_BYTES + Math.min(data.length, MAX_PAYLOAD)];
+
+        for (int i = 0; i < fragCnt; i++) {
+            int off = i * MAX_PAYLOAD;
+            int len = Math.min(MAX_PAYLOAD, data.length - off);
+            putInt(pktBuf, 0, MAGIC_DATA);
+            putInt(pktBuf, 4, frameId);
+            putShort(pktBuf, 8, (short) i);
+            putShort(pktBuf, 10, (short) fragCnt);
+            pktBuf[12] = flags;
+            pktBuf[13] = codecId;
+            pktBuf[14] = 0;
+            pktBuf[15] = 0;
+            putLong(pktBuf, 16, ptsUs);
+            System.arraycopy(data, off, pktBuf, HEADER_BYTES, len);
+            try {
+                sock.send(new DatagramPacket(pktBuf, HEADER_BYTES + len, addr, port));
+            } catch (IOException e) {
+                if (!stopped) Log.w(TAG, "udp send failed: " + e.getMessage());
+                return;
+            }
+        }
+    }
+
+    private void postStats(String summary) {
+        if (listener == null) return;
+        mainHandler.post(() -> { if (!stopped) listener.onStats(summary); });
+    }
+
+    private static long nowUs() {
+        return SystemClock.elapsedRealtimeNanos() / 1000L;
+    }
+
+    private static String hexHead(byte[] b, int max) {
+        int n = Math.min(b.length, max);
+        StringBuilder sb = new StringBuilder(n * 3);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b[i] & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static void putShort(byte[] b, int o, short v) {
+        b[o] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 1] = (byte) (v & 0xFF);
+    }
+
+    private static void putInt(byte[] b, int o, int v) {
+        b[o] = (byte) ((v >>> 24) & 0xFF);
+        b[o + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[o + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 3] = (byte) (v & 0xFF);
+    }
+
+    private static void putLong(byte[] b, int o, long v) {
+        for (int i = 0; i < 8; i++) b[o + i] = (byte) ((v >>> (56 - 8 * i)) & 0xFF);
+    }
+
+    /** Sends a {@code PNPR} cold shader-prewarm heartbeat off the main thread. */
+    public void sendPrewarmHeartbeat(int done, int total, String gameTitle) {
+        Handler h = encHandler;
+        InetAddress addr = targetAddr;
+        if (stopped || h == null || addr == null) return;
+        byte[] pkt = CastProtocol.encodePrewarm(done, total, gameTitle);
+        h.post(() -> {
+            DatagramSocket sock = dataSocket;
+            if (stopped || sock == null || sock.isClosed()) return;
+            try {
+                sock.send(new DatagramPacket(pkt, pkt.length, addr, controlPort));
+            } catch (IOException ignored) {}
+        });
+    }
+
+    private static byte[] patchSpsAndLog(byte[] cfg, String source) {
+        byte[] patched = H264SpsPatcher.patchAnnexB(cfg);
+        if (patched != cfg) {
+            H264SpsPatcher.SpsInfo info = H264SpsPatcher.inspectSps(patched);
+            Log.i(TAG, "patched SPS VUI (" + source + "): " + cfg.length + "->" + patched.length
+                    + "B bt709=" + (info.colorPrimaries == 1 && info.matrixCoefficients == 1)
+                    + " fullRange=" + info.fullRange
+                    + " reorder=" + info.maxNumReorderFrames
+                    + " decBuf=" + info.maxDecFrameBuffering);
+        }
+        return patched;
+    }
+
+    private static WifiManager.WifiLock acquireWifiLock(Context app) {
+        if (app == null) return null;
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null) return null;
+            WifiManager.WifiLock lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, TAG);
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            return lock;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "no wifi low-latency lock: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Call ONLY after {@code Native.setSurface(...)} has detached Vulkan from {@link #inputSurface()}.
+     */
+    public void stop() {
+        stop(true);
+    }
+
+    /**
+     * Stops the encoder and sockets. When {@code sendDisconnect} is true, sends a 3-packet
+     * {@code PNDC} burst asynchronously so the TV receiver immediately returns to its idle screen
+     * without triggering {@code NetworkOnMainThreadException}.
+     */
+    public void stop(boolean sendDisconnect) {
+        if (stopped) return;
+        stopped = true;
+        InetAddress dcAddr = sendDisconnect ? targetAddr : null;
+        int dcPort = controlPort;
+        Log.i(TAG, "stopping cast (totalFrames=" + totalFrames + ", idrCount=" + idrCount + ", sendDc=" + (dcAddr != null) + ")");
+        if (dcAddr != null) {
+            sendDisconnectBurst(dcAddr, dcPort);
+        }
+        if (wifiLock != null) {
+            try { wifiLock.release(); } catch (RuntimeException ignored) {}
+            wifiLock = null;
+        }
+        if (ctlSocket != null) { ctlSocket.close(); ctlSocket = null; }
+        if (dataSocket != null) { dataSocket.close(); dataSocket = null; }
+        if (codec != null) {
+            try { codec.stop(); } catch (RuntimeException ignored) {}
+            try { codec.release(); } catch (RuntimeException ignored) {}
+            codec = null;
+        }
+        if (inputSurface != null) {
+            try { inputSurface.release(); } catch (RuntimeException ignored) {}
+            inputSurface = null;
+        }
+        if (encThread != null) {
+            encThread.quitSafely();
+            encThread = null;
+        }
+    }
+
+    private static void sendDisconnectBurst(InetAddress addr, int controlPort) {
+        Thread t = new Thread(() -> {
+            byte[] payload = CastProtocol.encodeControlPacket(MAGIC_DISCONNECT);
+            try (DatagramSocket sock = new DatagramSocket()) {
+                try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+                for (int i = 0; i < DISCONNECT_BURST_COUNT; i++) {
+                    sock.send(new DatagramPacket(payload, payload.length, addr, controlPort));
+                    if (i + 1 < DISCONNECT_BURST_COUNT) {
+                        try { Thread.sleep(DISCONNECT_BURST_SPACING_MS); } catch (InterruptedException ignored) { break; }
+                    }
+                }
+                Log.i(TAG, "sent PNDC disconnect burst to " + addr.getHostAddress() + ":" + controlPort);
+            } catch (IOException e) {
+                Log.w(TAG, "PNDC disconnect burst failed: " + e.getMessage());
+            }
+        }, "pn-cast-dc");
+        t.setDaemon(true);
+        t.start();
+    }
+}

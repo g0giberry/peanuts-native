@@ -88,6 +88,9 @@ static void *event_notify(void *p) {
     return NULL;
 }
 
+extern void nxhost_cast_audio_tap(int stream_id, int16_t *pcm, uint32_t frames, uint32_t rate, uint32_t ch);
+extern int nxhost_cast_audio_active(void);
+
 // Take n bytes from the pending queue and hand them to the output side; once a whole block has played, move it to released and notify the ordinary thread.
 static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // pad 0 (the feeder thread, aa_feeder) takes what is queued, counts and pads nothing, and returns the bytes it took; pad 1 is the callback's
     int released = 0;
@@ -125,6 +128,7 @@ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // pad 0 
         if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
         if (a->rel_sem) plat_sem_signal(a->rel_sem);
     }
+    nxhost_cast_audio_tap(a->id, s16, (uint32_t)(a->ch > 0 ? ns / (uint64_t)a->ch : 0), RATE, (uint32_t)a->ch);
     return pad ? n0 : n0 - n;
 }
 
@@ -356,7 +360,7 @@ static void backend_stop(aout *a) {
 static int real_audio(void) { const char *e = getenv("DM_AUDIO"); return e ? atoi(e) != 0 : 1; }   // as iOS: the product has sound, DM_AUDIO=0 for the silent sink
 // Start the AudioUnit of an output whose backend is BK_NONE (callers hold g_aos_lock). When the device refuses (the session is held by a call, or is being reset), the silent sink stands in and the watchdog retries
 static void au_go(aout *a, uint64_t now) {
-    au_status_t st = a->au ? au_start(a->au) : -1;
+    au_status_t st = a->au && !nxhost_cast_audio_active() ? au_start(a->au) : -1;
     a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_relaxed); a->wd_t = now;
     if (!st) { a->backend = BK_AU; a->stalled = 0; return; }
     null_start(a);
@@ -423,7 +427,7 @@ static void *au_watchdog(void *p) {
                 a->retry_ms = 0;
                 a->wd_n = n; a->wd_t = t;
             }
-            if (a->stalled && a->backend == BK_NULL && !g_suspended && t >= a->retry_at) {
+            if (a->stalled && a->backend == BK_NULL && !g_suspended && !nxhost_cast_audio_active() && t >= a->retry_at) {
                 null_stop(a); au_go(a, t);
                 if (a->backend == BK_AU) LOG("audio #%d: AudioUnit restarted", a->id);
             }
@@ -819,6 +823,8 @@ void dm_audio_reset(void) {
         aout *a = g_aos[i]; if (!a || !a->au) continue;
         int playing = a->backend == BK_AU;
         if (playing) { au_stop(a->au); a->backend = BK_NONE; }
+        playing |= a->backend == BK_NULL && (a->stalled || !nxhost_cast_audio_active());
+        if (a->backend == BK_NULL && playing) null_stop(a);
         au_teardown(a->au);
         au_status_t st = au_create(a);
         if (st) LOG("[RED] audio #%d: no AudioUnit after the media services reset (status %d): this output stays silent", a->id, (int)st);

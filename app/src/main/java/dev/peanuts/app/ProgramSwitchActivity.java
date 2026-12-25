@@ -86,7 +86,11 @@ public final class ProgramSwitchActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         Handoff start = new Handoff(java.util.UUID.randomUUID().toString(), target, paramFile != null ? paramFile : "none",
                 req.getStringExtra(dev.peanuts.users.WhoPlays.EXTRA), req.getIntExtra("display_id", Display.INVALID_DISPLAY),
-                req.getBooleanExtra("no_pause", false), req.getBooleanExtra("show_when_locked", false), req.getIntExtra("from_program", -1));
+                req.getBooleanExtra("no_pause", false), req.getBooleanExtra("show_when_locked", false), req.getIntExtra("from_program", -1),
+                req.getStringExtra("cast_target"), req.getStringExtra("cast_name"),
+                req.getIntExtra("cast_control_port", dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT),
+                req.getIntExtra("cast_audio_port", dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT),
+                req.getIntExtra("cast_bitrate", 20), req.getStringExtra("cast_service"));
         handed.set(start);
         startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION).putExtra(TOKEN, start.token));
         finish();
@@ -96,14 +100,20 @@ public final class ProgramSwitchActivity extends Activity {
     /** A start the relay checked, for Home (take): the program, its launch parameter file ("none": no parameter), the user, the display of the program before */
     static final class Handoff {
         final String token, paramFile, who;
+        final String castTarget, castName, castService;
+        final int castControlPort, castAudioPort, castBitrate;
         final Game game;
         final int display;
         final boolean noPause, showWhenLocked;
         final int fromProgram;   // the program that asked (oe::GetPreviousProgramIndex, DM_PREV_PROGRAM), -1 unknown
 
-        Handoff(String token, Game game, String paramFile, String who, int display, boolean noPause, boolean showWhenLocked, int fromProgram) {
+        Handoff(String token, Game game, String paramFile, String who, int display, boolean noPause, boolean showWhenLocked, int fromProgram,
+                String castTarget, String castName, int castControlPort, int castAudioPort, int castBitrate, String castService) {
             this.token = token; this.game = game; this.paramFile = paramFile; this.who = who; this.display = display; this.noPause = noPause; this.showWhenLocked = showWhenLocked;
             this.fromProgram = fromProgram;
+            this.castTarget = castTarget; this.castName = castName;
+            this.castControlPort = castControlPort; this.castAudioPort = castAudioPort;
+            this.castBitrate = castBitrate; this.castService = castService;
         }
     }
 

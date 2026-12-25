@@ -43,6 +43,11 @@ static int g_thread_up;
 // Display.getPresentationDeadlineNanos(), updated by the game window on the UI thread.
 static _Atomic uint64_t g_presentation_deadline;
 void nxhost_presentation_deadline_set(uint64_t ns) { atomic_store_explicit(&g_presentation_deadline, ns, memory_order_relaxed); }
+static _Atomic uint64_t g_cast_refresh_ns;
+__attribute__((visibility("default")))
+void nxhost_cast_refresh_ns_set(uint64_t ns) {
+    atomic_store_explicit(&g_cast_refresh_ns, (ns >= VKPN_MIN_NS && ns <= VKPN_MAX_NS) ? ns : 0, memory_order_relaxed);
+}
 static void *selftest_main(void *arg);
 void nxhost_set_window(ANativeWindow *w) {
     static int first = 1;
@@ -94,7 +99,7 @@ void vka_guest_end_wsi(void) {
 }
 
 // ---------- Swapchain ----------
-enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
+enum { NFRAME = 3, MAXIMG = 32, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
 static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int submitted; } g_fr[NFRAME];
@@ -1114,7 +1119,8 @@ static int present_one(const pq_item *it) {
         // as in vka_fg_frame: a game on the host's 120 Hz tick held to 60 fps declares 8.3 ms, went out untimed and landed 1 and 3 refreshes apart. The lines below
         // remain for frame generation, for periods that are no whole number of refreshes, and until the grid is measured
         uint64_t grid = 0;
-        if (!g_fg_on && it->ticket && g_panel.period && VKA_ENV("DM_VK_PRESENT_GRID", 1)) {
+        uint64_t cast_ns = atomic_load_explicit(&g_cast_refresh_ns, memory_order_relaxed);
+        if (!cast_ns && !g_fg_on && it->ticket && g_panel.period && VKA_ENV("DM_VK_PRESENT_GRID", 1)) {
             int nxhost_fps_limit_get(void) __attribute__((weak));
             int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0, late = 0; uint64_t per = period;
             if (lim > 0 && per < 1000000000ull / (uint64_t)lim) per = 1000000000ull / (uint64_t)lim;
@@ -1126,7 +1132,7 @@ static int present_one(const pq_item *it) {
         if (it->ticket) atomic_fetch_add_explicit(&g_grid_presents, 1, memory_order_relaxed);
         if (grid) { }   // timed above
         else
-        if (g_refresh_ns && (period > g_refresh_ns * 3 / 2 || g_fg_on)) {   // hold each image for its present period: the panel refreshes faster than the game presents
+        if (!cast_ns && g_refresh_ns && (period > g_refresh_ns * 3 / 2 || g_fg_on)) {   // hold each image for its present period: the panel refreshes faster than the game presents
             uint64_t now = now_ns(); want = g_last_desired ? g_last_desired + period : now;
             if (want < now) want = now;
             g_last_desired = want; want -= g_refresh_ns / 2;
@@ -1272,7 +1278,8 @@ uint64_t gpb_drawable_ns_take(void) { uint64_t v = g_drawable_ns; g_drawable_ns 
 struct coop_node *dm_coop_node_made(void) __attribute__((weak));   // engine/host/hle_coop.c: absent in a build without the co-op module
 static int local_play(void) { return &dm_coop_node_made && dm_coop_node_made(); }
 uint64_t vka_panel_tick(uint64_t period_ns) {
-    return vkpanel_tick(period_ns, atomic_load_explicit(&g_panel_ns, memory_order_relaxed), VKA_ENV("DM_VK_PACE_PANEL", 1), local_play());
+    uint64_t cast_ns = atomic_load_explicit(&g_cast_refresh_ns, memory_order_relaxed);
+    return vkpanel_tick(period_ns, cast_ns ? cast_ns : atomic_load_explicit(&g_panel_ns, memory_order_relaxed), VKA_ENV("DM_VK_PACE_PANEL", 1), local_play());
 }
 // One line per statistics window of the game's thread (nvn_present.c tsummary, after its on-screen line): the panel's period, what the acquire pacer ticks on, and how
 // many refreshes each game frame stayed on screen. iv_ms: the window's on-screen intervals (-1 discarded, 0 no reading); nominal_ns / tick_ns: the pacer's period on

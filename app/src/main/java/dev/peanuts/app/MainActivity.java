@@ -1741,6 +1741,14 @@ public final class MainActivity extends Activity {
             intent.putExtra("oe_launch_param", switched.paramFile);
             if (switched.fromProgram >= 0) intent.putExtra("oe_prev_program", switched.fromProgram);   // oe::GetPreviousProgramIndex
             if (switched.who != null) intent.putExtra(dev.peanuts.users.WhoPlays.EXTRA, switched.who);
+            if (switched.castTarget != null && !switched.castTarget.isEmpty()) {
+                intent.putExtra("cast_target", switched.castTarget);
+                intent.putExtra("cast_name", switched.castName);
+                intent.putExtra("cast_control_port", switched.castControlPort);
+                intent.putExtra("cast_audio_port", switched.castAudioPort);
+                intent.putExtra("cast_bitrate", switched.castBitrate);
+                intent.putExtra("cast_service", switched.castService);
+            }
         }
         // the title ID the list holds for this game. A card whose edition switch is on starts program 1 as a game of its own (Edition.forPlay: another
         // title ID, the same game folder), which the list does not hold: a shortcut, the way back to the game and a control command's Play name the list's entry

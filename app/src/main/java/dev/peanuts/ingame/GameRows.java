@@ -31,6 +31,7 @@ public final class GameRows extends LinearLayout {
     private final int rowPx;
     private GameMenu.Item stop;
     private View stopRow;
+    private boolean asking;
     private long startedAt;
 
     public GameRows(Context c, int rowPx) {
@@ -95,7 +96,7 @@ public final class GameRows extends LinearLayout {
     public void game(String gameName, String ver, long started) { name.setText(gameName == null ? "" : gameName); version(ver); startedAt = started; time.setText(played()); }
     public void version(String ver) { version.setText(ver == null ? "" : ver); version.setVisibility(ver == null || ver.isEmpty() ? GONE : VISIBLE); }
     public void cover(Bitmap b) { if (b != null) cover.setImageBitmap(b); }
-    public void refresh() { time.setText(played()); if (stopRow != null && stopRow.getParent() == null) { bottom.removeAllViews(); bottom.addView(stopRow); } }
+    public void refresh() { asking = false; time.setText(played()); if (stopRow != null && stopRow.getParent() == null) { bottom.removeAllViews(); bottom.addView(stopRow); } }
 
     /** The rows, top to bottom, and Stop */
     public void items(List<GameMenu.Item> rows, GameMenu.Item stopItem) {
@@ -147,14 +148,28 @@ public final class GameRows extends LinearLayout {
         }
         r.setFocusable(true);
         r.setClickable(true);
+        r.setDefaultFocusHighlightEnabled(false);
         r.setContentDescription(it.title());
         r.setOnClickListener(v -> press.run());
         return r;
     }
 
+    /** Cancels an open inline "Stop the game?" prompt; returns true when consumed. */
+    public boolean cancelStop() {
+        if (!asking) return false;
+        asking = false;
+        if (stopRow != null) {
+            bottom.removeAllViews();
+            bottom.addView(stopRow);
+            if (!isInTouchMode()) stopRow.requestFocus();
+        }
+        return true;
+    }
+
     /** Stop asks once, inline: Keep playing (the focus) or Stop */
     private void askStop() {
         Context c = getContext();
+        asking = true;
         LinearLayout ask = new LinearLayout(c);
         ask.setOrientation(VERTICAL);
         ask.setPadding(Look.dp(c, 8), Look.dp(c, 2), Look.dp(c, 8), 0);
@@ -167,7 +182,7 @@ public final class GameRows extends LinearLayout {
         ask.addView(w);
         LinearLayout b = new LinearLayout(c);
         b.setOrientation(HORIZONTAL);
-        TextView keep = button(c, "Keep playing", v -> { bottom.removeAllViews(); bottom.addView(stopRow); stopRow.requestFocus(); });
+        TextView keep = button(c, "Keep playing", v -> cancelStop());
         TextView now = button(c, "Stop", v -> stop.run());
         now.setTextColor(Look.BAD);
         LayoutParams sl = new LayoutParams(0, rowPx, 1);
@@ -188,6 +203,7 @@ public final class GameRows extends LinearLayout {
         t.setBackground(Look.round(Look.ROW, Look.dp(c, 10)));
         t.setFocusable(true);
         t.setClickable(true);
+        t.setDefaultFocusHighlightEnabled(false);
         t.setOnClickListener(l);
         return t;
     }
