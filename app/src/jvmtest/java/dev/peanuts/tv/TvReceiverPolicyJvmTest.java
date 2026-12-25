@@ -236,11 +236,41 @@ public final class TvReceiverPolicyJvmTest {
         eq(p30.drainSlips(), 0, "steady 30 fps slips after lock");
         eq(p30.drainDrops(), 0, "steady 30 fps drops after lock");
 
-        // 30 -> 60 fps transition drops back down to step=1 cleanly
-        for (int i = 0; i < 20; i++) {
+        // 200 ms Wi-Fi stall followed by 6 back-to-back burst frames must not false-drop step=2 to step=1
+        now30 += 200_000_000L;
+        p30.schedule(now30, phase, period5994);
+        eq(p30.stepVsyncs(), 2, "stall frame stays step=2");
+        for (int i = 0; i < 6; i++) {
+            now30 += 2_000_000L;
+            p30.schedule(now30, phase, period5994);
+            eq(p30.stepVsyncs(), 2, "burst arrival " + i + " stays step=2");
+        }
+        for (int i = 0; i < 16; i++) {
+            now30 += 2 * period5994;
+            p30.schedule(now30, phase, period5994);
+            eq(p30.stepVsyncs(), 2, "post-burst steady 30 fps frame " + i + " stays step=2");
+        }
+
+        // 350 ms Wi-Fi / IDR recovery gap (> REANCHOR_GAP_NS) preserves step=2 across re-anchor
+        now30 += 350_000_000L;
+        p30.schedule(now30, phase, period5994);
+        eq(p30.stepVsyncs(), 2, "re-anchor stall stays step=2");
+        for (int i = 0; i < 4; i++) {
+            now30 += 2_000_000L;
+            p30.schedule(now30, phase, period5994);
+            eq(p30.stepVsyncs(), 2, "re-anchor burst arrival " + i + " stays step=2");
+        }
+        for (int i = 0; i < 16; i++) {
+            now30 += 2 * period5994;
+            p30.schedule(now30, phase, period5994);
+            eq(p30.stepVsyncs(), 2, "post-re-anchor steady 30 fps frame " + i + " stays step=2");
+        }
+
+        // 30 -> 60 fps transition drops back down to step=1 cleanly within 6 frames
+        for (int i = 0; i < 6; i++) {
             now30 += period5994;
             p30.schedule(now30, phase, period5994);
         }
-        eq(p30.stepVsyncs(), 1, "30->60 transition returns to step=1");
+        eq(p30.stepVsyncs(), 1, "30->60 transition returns to step=1 within 6 frames");
     }
 }

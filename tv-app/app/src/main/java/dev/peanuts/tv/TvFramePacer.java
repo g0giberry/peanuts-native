@@ -17,7 +17,8 @@ public final class TvFramePacer {
     private static final int EMA_COOLDOWN_FRAMES = 30;
     private static final int MAX_STEP_VSYNCS = 4;
     private static final int CADENCE_WINDOW_FRAMES = 12;
-    private static final int STEP_DOWN_FAST_FRAMES = 3;
+    private static final int STEP_DOWN_FAST_FRAMES = 6;
+    private static final int FAST_DOWN_STALL_COOLDOWN_FRAMES = 8;
 
     private long cushionNs;
     private boolean anchored;
@@ -27,6 +28,7 @@ public final class TvFramePacer {
     private int cadenceWinFrames;
     private int stepVsyncs = 1;
     private int fastDownCount;
+    private int fastDownSuppress;
     private long emaMarginNs;
     private int emaCooldown;
     private long lastLeadNs;
@@ -60,6 +62,7 @@ public final class TvFramePacer {
         cadenceWinFrames = 0;
         stepVsyncs = 1;
         fastDownCount = 0;
+        fastDownSuppress = 0;
         emaMarginNs = 0L;
         emaCooldown = 0;
         lastLeadNs = 0L;
@@ -82,13 +85,19 @@ public final class TvFramePacer {
             while (target - nowNs < minAnchorMarginNs) {
                 target += periodNs;
             }
+            boolean freshAnchor = !anchored;
             anchored = true;
             lastScheduledVsyncNs = target;
             lastNowNs = nowNs;
             cadenceWinStartNs = nowNs;
             cadenceWinFrames = 0;
-            stepVsyncs = 1;
             fastDownCount = 0;
+            if (freshAnchor) {
+                stepVsyncs = 1;
+                fastDownSuppress = 0;
+            } else {
+                fastDownSuppress = stepVsyncs > 1 ? FAST_DOWN_STALL_COOLDOWN_FRAMES : 0;
+            }
             emaMarginNs = target - nowNs;
             emaCooldown = 0;
             lastLeadNs = target - nowNs;
@@ -161,6 +170,22 @@ public final class TvFramePacer {
     }
 
     private void updateSourceCadence(long nowNs, long dtNs, long periodNs) {
+        if (stepVsyncs > 1) {
+            if (dtNs > stepVsyncs * periodNs * 2L) {
+                fastDownSuppress = FAST_DOWN_STALL_COOLDOWN_FRAMES;
+                fastDownCount = 0;
+                cadenceWinStartNs = nowNs;
+                cadenceWinFrames = 0;
+                return;
+            }
+            if (fastDownSuppress > 0) {
+                fastDownSuppress--;
+                fastDownCount = 0;
+                cadenceWinStartNs = nowNs;
+                cadenceWinFrames = 0;
+                return;
+            }
+        }
         // Fast drop-down on sudden 30 -> 60 fps transitions so frames are not dropped.
         if (stepVsyncs > 1 && dtNs > 0L && dtNs < (periodNs * 135L) / 100L) {
             fastDownCount++;
