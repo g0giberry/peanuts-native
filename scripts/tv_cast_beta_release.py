@@ -174,7 +174,7 @@ def render_release_notes(tag: str, version: str, branch: str, commit: str, proto
         f'| Android TV | `{TV_ID}` (`{TV_LABEL}`) | `{tv_name}` | `{tv_sha}` |\n\n'
         f'## Install and upgrade\n\n'
         f'Always install or update both APKs together so `protocol_v` matches.\n\n'
-        f'- Handheld (Obtainium): track pre-releases matching tag `tv-cast-beta-*` and APK regex `peanuts-tv-cast-handheld-.*-arm64-v8a\\.apk$`.\n'
+        f'- Handheld (Obtainium): track pre-releases matching tag `tv-cast-beta-*` and APK regex `peanuts-handheld-.*\\.apk$`.\n'
         f'- Android TV (Downloader / sideload): download `{tv_name}` and install over the existing `{TV_ID}` app. `tv-app` performs zero outbound GitHub HTTP polling.\n'
         f'- Downloader code: `{dl_code}`\n\n'
         f'## Diagnostics and feedback\n\n'
@@ -272,8 +272,8 @@ def main(argv: list[str] | None = None) -> int:
     verify_apk(tv_src, TV_ID, TV_LABEL, version, require_arm64=False)
     signed_cert_sha = None if args.unsigned_debug else verify_matching_signatures(hh_src, tv_src)
 
-    hh_name = f'peanuts-tv-cast-handheld-{tag}-arm64-v8a.apk'
-    tv_name = f'peanuts-tv-cast-tv-{tag}.apk'
+    hh_name = f'peanuts-handheld-{version}.apk'
+    tv_name = f'peanuts-tv-{version}.apk'
     hh_dst = out_dir / hh_name
     tv_dst = out_dir / tv_name
     shutil.copy2(hh_src, hh_dst)
