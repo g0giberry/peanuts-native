@@ -1,0 +1,80 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def gitOut = { List<String> a ->
+    try {
+        providers.exec { commandLine(['git'] + a); ignoreExitValue = true }.standardOutput.asText.get().trim()
+    } catch (Exception e) {
+        ''
+    }
+}
+def tvVersionFile = file('../../VERSION')
+def tvVersion = providers.gradleProperty('tvVersion').getOrElse(tvVersionFile.isFile() ? tvVersionFile.text.trim() : '0.2.2')
+def tvVersionCode = providers.gradleProperty('tvVersionCode').orNull?.toInteger()
+if (tvVersionCode == null) {
+    def m = tvVersion =~ /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-.*)?$/
+    tvVersionCode = 1
+    if (m.matches()) {
+        def (x, y, z, w) = (1..4).collect { (m.group(it) ?: '0') as long }
+        if (x > 200 || y > 99 || z > 999 || w > 99) {
+            throw new GradleException("tvVersion $tvVersion does not fit the version code formula: give -PtvVersionCode")
+        }
+        tvVersionCode = (x * 10000000 + y * 100000 + z * 100 + w) as int
+    }
+}
+def tvCommit = gitOut(['rev-parse', '--short=12', 'HEAD']) ?: 'unknown'
+def tvBranch = gitOut(['rev-parse', '--abbrev-ref', 'HEAD']) ?: 'unknown'
+def tvDirty = gitOut(['status', '--porcelain', '--untracked-files=no']) ? '+dirty' : ''
+def tvCastBetaSign = providers.gradleProperty('tvCastBetaSign').getOrElse('false') == 'true'
+def betaSignStore = System.getenv('PN_TV_CAST_SIGN_STORE') ?: System.getenv('NX_SIGN_STORE')
+def betaSignAlias = System.getenv('PN_TV_CAST_SIGN_ALIAS') ?: System.getenv('NX_SIGN_ALIAS')
+def betaSignPass = System.getenv('PN_TV_CAST_SIGN_PASS') ?: System.getenv('NX_SIGN_PASS')
+def betaSignKeyPass = System.getenv('PN_TV_CAST_SIGN_KEY_PASS') ?: betaSignPass
+if (tvCastBetaSign && !(betaSignStore && betaSignAlias && betaSignPass && new File(betaSignStore).isFile())) {
+    throw new GradleException('tvCastBetaSign needs PN_TV_CAST_SIGN_STORE (existing keystore), PN_TV_CAST_SIGN_ALIAS and PN_TV_CAST_SIGN_PASS')
+}
+
+android {
+    namespace 'dev.peanuts.tv'
+    compileSdk 35
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    defaultConfig {
+        applicationId 'dev.peanuts.tv'
+        minSdk 29
+        targetSdk 35
+        versionCode tvVersionCode
+        versionName tvVersion
+        buildConfigField 'String', 'TV_COMMIT', "\"${tvCommit}${tvDirty}\""
+        buildConfigField 'String', 'TV_BRANCH', "\"${tvBranch}\""
+        buildConfigField 'int', 'PROTOCOL_VERSION', '1'
+    }
+
+    signingConfigs {
+        if (tvCastBetaSign) {
+            beta {
+                storeFile file(betaSignStore)
+                storePassword betaSignPass
+                keyAlias betaSignAlias
+                keyPassword betaSignKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            debuggable false
+            signingConfig tvCastBetaSign ? signingConfigs.beta : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

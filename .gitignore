@@ -44,5 +44,9 @@ STUTTER-TEST*.md
 *.internal.md
 # scripts/testlab/device.py builds the host for a device here
 /build/testlab/
+# tv-app local Gradle outputs
+/tv-app/.gradle/
+/tv-app/build/
+/tv-app/app/build/
 # testlab.py corpus: replays of games, with pictures
 /corpus-out/

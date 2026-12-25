@@ -49,6 +49,7 @@ final class SidePanel extends FrameLayout {
     static String[] TAB_NAMES = {"Performance", "Display", "Controls", "General"};   // not final, ModsPanel.opening puts Mods between Controls and General
     static int TAB_PERF = 0, TAB_DISPLAY = 1, TAB_CONTROLS = 2, TAB_GENERAL = 3;   // not final: ModsPanel puts Peanuts first, Cheats and Mods before Controls, General last
     private int tab = TAB_PERF;
+    private String pendingTab;
     private static final int FOCUS = 0xFFFFD54F;   // the tab bar's selected tab and the focus frame: a banana yellow, dark text on it
 
     // A controller: its confirm and back keys (padButtons), the held direction and its repeat
@@ -58,6 +59,8 @@ final class SidePanel extends FrameLayout {
     private View lit;   // the view with the focus frame
     /** GameActivity: the game's held buttons released when the panel opens (releaseGameInput) */
     Runnable onOpen;
+    /** Optional hook invoked when the panel begins closing (used to re-dim OLED cast overlay). */
+    Runnable onClose;
 
     /** What the panel sets beside its own settings: GameActivity's on-screen controls and the picture's position */
     interface Rows { TouchControls touch(); }
@@ -114,6 +117,19 @@ final class SidePanel extends FrameLayout {
     /** Opened or closed by a controller (GameActivity: Home, or − and + held): opened, the focus on its first row, out of touch mode */
     void padToggle() { if (open) close(); else { open(); post(this::ensureFocus); } }
 
+    /** Opens directly on a named tab (e.g. "Display" from the game menu's Cast to TV row). */
+    void openOn(String tabName, boolean pad) {
+        pendingTab = tabName;
+        if (open) {
+            for (int i = 0; i < TAB_NAMES.length; i++) {
+                if (TAB_NAMES[i].equals(tabName)) { pendingTab = null; showTab(i); return; }
+            }
+            pendingTab = null;
+            return;
+        }
+        if (pad) padToggle(); else open();
+    }
+
     void open() {
         if (open) return;
         if (InGamePanel.instead(this)) return;   // with one menu at the right, the swipe and the controls' button open that menu instead
@@ -121,6 +137,10 @@ final class SidePanel extends FrameLayout {
         if (onOpen != null) onOpen.run();
         box.removeAllViews();
         tab = ModsPanel.opening(this, act, game(), tab);   // the tabs with Mods (dev.peanuts.mods.ModsTab) when it shows, and the tab shown last
+        if (pendingTab != null) {
+            for (int i = 0; i < TAB_NAMES.length; i++) if (TAB_NAMES[i].equals(pendingTab)) { tab = i; break; }
+            pendingTab = null;
+        }
         build();
         look();
         setVisibility(VISIBLE);
@@ -135,6 +155,7 @@ final class SidePanel extends FrameLayout {
         open = false;
         heldDir = stickHeld = PadPanel.NONE;
         removeCallbacks(repeat);
+        if (onClose != null) onClose.run();
         InGamePanel.slideOut(this, sheet, () -> { if (!open) setVisibility(GONE); });   // out to the right, accelerating, the scrim fading
     }
 
@@ -153,7 +174,7 @@ final class SidePanel extends FrameLayout {
         int confirm = cb[0], back = cb[1];   // this controller's own
         if (ModsPanel.padKey(k, findFocus(), confirm)) return true;   // Y (details) and X (All off) on the Mods tab
         boolean lost = findFocus() == null || isInTouchMode();
-        if (k == back) InGamePanel.panelBack(this);   // back to the game menu when that opened the quick menu, else to the game
+        if (k == back) { if (!InGamePanel.consumePanelBack(this)) InGamePanel.panelBack(this); }   // back to the game menu when that opened the quick menu, else to the game
         else if (k == KeyEvent.KEYCODE_BUTTON_L1 || k == KeyEvent.KEYCODE_BUTTON_R1) { if (lost) ensureFocus(); showTab(PadPanel.tab(tab, k == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1, TAB_NAMES.length)); }
         else if (k == confirm || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER) { if (lost) ensureFocus(); else activate(); }   // the first press only shows where the focus is
         return true;
@@ -730,6 +751,7 @@ final class SidePanel extends FrameLayout {
 
     private void display() {
         String g = game();
+        CastPanelBridge.attach(this, act, box);
         dev.peanuts.ingame.Cards k = cards();
         k.section("Overlay");
         String[] help = {"No numbers over the game.", "The frame rate and its graph.", "Adds heat, power and battery.", "Everything, with GPU, CPU and memory.", "Pick each line yourself."};

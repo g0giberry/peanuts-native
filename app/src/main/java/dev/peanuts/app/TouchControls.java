@@ -290,7 +290,20 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
         apply();
     }
 
-    private boolean active() { return visible() && (shown || !button); }
+    private int castOverride;   // 0 normal, 1 force on (TV cast Touch mode), -1 force off (TV cast Companion/OLED mode)
+    void setCastOverride(int ov) {
+        if (castOverride == ov) return;
+        castOverride = ov;
+        rule.wake(android.os.SystemClock.uptimeMillis());
+        tell();
+        apply();
+    }
+
+    private boolean active() {
+        if (castOverride < 0) return false;
+        if (castOverride > 0) return available;
+        return visible() && (shown || !button);
+    }
     /** Whether the controls would show now but for Hide after no touch: only then does it hide them, and only then is the touch that wakes them dropped */
     private boolean wouldShow() { return available && (mode == MODE_ON || mode == MODE_AUTO && !rule.padUsed()) && (shown || !button); }
 
@@ -343,10 +356,17 @@ final class TouchControls extends View implements dev.peanuts.companion.ArrangeS
     private final long[] waitT = {-1, -1};
     private final float[] waitX = new float[2], waitY = new float[2];
     /** Whether anything is drawn, the show / hide button included; onSwitch gets each change (GameActivity: the panel's handle) */
-    private boolean visible() { return available && rule.shown(mode); }
+    private boolean visible() {
+        if (castOverride < 0) return false;
+        if (castOverride > 0) return available;
+        return available && rule.shown(mode);
+    }
     java.util.function.Consumer<Boolean> onSwitch;
     private boolean told = true;
-    private void tell() { boolean v = mode == MODE_ON || mode == MODE_AUTO && !rule.padUsed(); if (v != told) { told = v; if (onSwitch != null) onSwitch.accept(v); } }
+    private void tell() {
+        boolean v = castOverride > 0 || (castOverride == 0 && (mode == MODE_ON || mode == MODE_AUTO && !rule.padUsed()));
+        if (v != told) { told = v; if (onSwitch != null) onSwitch.accept(v); }
+    }
 
     void setMode(int m) {
         mode = m;

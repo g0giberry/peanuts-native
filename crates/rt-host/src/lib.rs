@@ -21,6 +21,7 @@ pub use rt_scheduler;
 pub use rt_texture;
 pub use rt_vk_backend;
 
+mod cast_audio;
 mod nx_aes;
 #[cfg(test)] // the importer's alone (importer.rs)
 mod nx_flat;

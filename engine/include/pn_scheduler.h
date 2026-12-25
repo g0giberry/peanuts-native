@@ -1877,6 +1877,11 @@ int32_t pn_sched_panel_sample(struct PnPanel *p, uint64_t t);
  */
 uint64_t pn_sched_panel_fit(uint64_t period_ns, uint64_t panel_ns);
 
+void nxhost_cast_refresh_ns_set(uint64_t refresh_ns);
+uint64_t pn_sched_cast_refresh_ns(void);
+void nxhost_cast_audio_tap(int id, int16_t *pcm, uint32_t frames, uint32_t rate, uint32_t ch);
+int nxhost_cast_audio_active(void);
+
 /**
  * Return the pacing clock period in ns: whole panel refreshes via [`pn_sched_panel_fit`]
  * when `panel_ns != 0`, `on != 0`, and `local_play == 0`; otherwise `period_ns`.

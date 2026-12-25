@@ -94,12 +94,56 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private dev.peanuts.ui.GameControls.Host controlsHost;   // this screen's controls (GameControls.clear)
     private android.content.BroadcastReceiver peanutsCtl;   // the adb control's live game commands (dev.peanuts.ctl.GameLink)
     private final dev.peanuts.display.RotationWatch rotationWatch = new dev.peanuts.display.RotationWatch(this, ui, Native::motionRotation);   // the display rotation the host maps the phone's motion sensors with, every turn (#811)
+    private android.view.Surface holderSurface;
+    private dev.peanuts.cast.TvCastSpike tvCast;
+    private dev.peanuts.cast.CastHandheldOverlay castOverlay;
+    private dev.peanuts.cast.CastLaunchBanner castLaunchBanner;
+    private dev.peanuts.cast.TvCastBrowser castProbeBrowser;
+    private Runnable castProbeTimeout;
+    private AlertDialog castWakeDialog;
+    private String castTargetName = "";
+    String castTargetHost = "";
+    String castTargetService = "";
+    int castTargetVideoPort = dev.peanuts.cast.TvCastTxt.DEFAULT_VIDEO_PORT;
+    int castTargetControlPort = dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
+    int castTargetAudioPort = dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT;
+    int castBitrateMbps = 20;
+    private boolean castHevc;
+    private boolean castForcedDocked;
+    private boolean castAudioOnTv;
+    private String castLastError = "";
+    private dev.peanuts.cast.TvCastSpike.ConnectionTestResult lastCastTest;
+    private String lastCastTestHost;
+    private boolean castConnecting;
+    private String castConnectingName = "";
+    private int castConnectSeq;
+    private long castSessionId;
+    private boolean castFirstFrameSent;
+    private boolean castPreparing;
+    private boolean castSimPreparing;
+    private int castSimDone;
+    private int castSimTotal;
+    private String castSimTitle = "";
+    private long lastPrewarmSendMs;
+    private long prewarmDoneAtMs;
+    private long castStoppedAt;
+    private boolean castWasScreenOff;
+    private long codecRetryWindowStartMs;
+    private int codecRetriesInWindow;
+    private final Runnable resumeIdrFollowup = () -> {
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        if (c != null) c.requestSyncFrame("resume-followup");
+    };
+    private String castStatsSummary = "";
+    private Runnable castPanelListener;
+    private android.content.BroadcastReceiver castSpikeReceiver;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         activeInstance = this;
         dev.peanuts.ui.GameControls.host(controlsHost = peanutsControls());   // the stats page's console mode and frame rate cap pop-ups
         peanutsCtl = dev.peanuts.ctl.GameLink.register(this);   // the same controls for the adb control's game command, from the launcher's process
+        registerCastSpikeReceiver();
         fitOrientation();
         // the game stays behind the lock screen (GitHub issue #198: after the lid closed it was drawn over the lock screen, which then had no way to the PIN
         // prompt). Only a control command asks for it (--ez show_when_locked true, as Ondevice's), for test runs on a phone that locks
@@ -219,6 +263,33 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             String why = ExitWatch.restoredCause(this);   // what Android said about the end, told here once (the launcher does not tell it again)
             fail("The game was stopped while it was in the background (Android ended its process)." + (why != null ? " " + why : "") + " Unsaved progress is lost; start it again from the launcher.");
         }
+        castLaunchBanner = new dev.peanuts.cast.CastLaunchBanner(this, root, panel, new dev.peanuts.cast.CastLaunchBanner.Host() {
+            @Override public boolean isCasting() { return GameActivity.this.isCasting(); }
+            @Override public void onStartSingle(dev.peanuts.cast.TvCastBrowser.Found tv) {
+                startTvCast(tv.host, tv.txt.videoPort, tv.txt.controlPort, tv.txt.audioPort, tv.txt.name, tv.service, false, dev.peanuts.cast.CastPrefs.bitrateMbps(GameActivity.this));
+            }
+            @Override public void onOpenCastPanel() { InGamePanel.openCast(GameActivity.this, false); }
+        });
+        String castTarget = getIntent().getStringExtra("cast_target");
+        if (castTarget != null && !castTarget.isEmpty()) {
+            boolean hevc = "hevc".equalsIgnoreCase(getIntent().getStringExtra("cast_codec"));
+            int bitrate = getIntent().getIntExtra("cast_bitrate", dev.peanuts.cast.CastPrefs.bitrateMbps(this));
+            String castName = getIntent().getStringExtra("cast_name");
+            int castControlPort = getIntent().getIntExtra("cast_control_port", dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT);
+            int castAudioPort = getIntent().getIntExtra("cast_audio_port", dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT);
+            String castService = getIntent().getStringExtra("cast_service");
+            ui.post(() -> {
+                dev.peanuts.cast.TvCastTxt.Target t = dev.peanuts.cast.TvCastTxt.parseManualTarget(castTarget);
+                if (t != null) startTvCast(t.host, t.port, castControlPort, castAudioPort, castName != null && !castName.isEmpty() ? castName : t.host, castService == null ? "" : castService, hevc, bitrate);
+            });
+        } else if (!dev.peanuts.build.ShaderCapture.active(this) && saved == null) {
+            dev.peanuts.cast.CastPrefs.SavedTarget last = dev.peanuts.cast.CastPrefs.lastTarget(this);
+            if (dev.peanuts.cast.CastPrefs.rememberAcrossGames(this) && dev.peanuts.cast.CastPrefs.sessionActive(this) && last != null) {
+                ui.post(() -> autoReconnectRemembered(last));
+            } else if (dev.peanuts.cast.CastPrefs.launchPrompt(this)) {
+                ui.post(() -> { if (!isCasting() && !isFinishing() && castLaunchBanner != null) castLaunchBanner.startScan(); });
+            }
+        }
     }
 
     /** The overlay's text (build tag, stats, log lines): all one small size, 8 sp (at 11-12 sp they covered the touch buttons games put in the corners), white with a
@@ -252,6 +323,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 bl = in.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT);
         android.view.DisplayCutout cut = in.getDisplayCutout();
         int cl = cut == null ? 0 : cut.getSafeInsetLeft(), ct = cut == null ? 0 : cut.getSafeInsetTop(), cr = cut == null ? 0 : cut.getSafeInsetRight();
+        if (castLaunchBanner != null) castLaunchBanner.setTopInset(ct);
         int[] a = OverlayInset.topLeft(tl == null ? 0 : tl.getRadius(), cl, ct), b = OverlayInset.topRight(tr == null ? 0 : tr.getRadius(), cr, ct);
         tagBlock.inset(a[0], a[1], 0);
         fpsBlock.inset(0, b[1], b[0]);
@@ -276,12 +348,52 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         ui.removeCallbacks(prewarmPoll);
         long progress = Native.prewarmProgress();
         dev.peanuts.companion.Companion.preparing(progress != 0);   // the second screen's start page stays up meanwhile
+        long nowMs = android.os.SystemClock.elapsedRealtime();
+        String gameTitle = getIntent().getStringExtra("name");
+        if (gameTitle == null || gameTitle.isEmpty()) gameTitle = titleId();
+
+        if (castSimPreparing && tvCast != null) {
+            castPreparing = true;
+            if (castOverlay != null) castOverlay.setPreparing(true);
+            if (nowMs - lastPrewarmSendMs >= dev.peanuts.cast.CastProtocol.PREWARM_HEARTBEAT_MS) {
+                lastPrewarmSendMs = nowMs;
+                tvCast.sendPrewarmHeartbeat(castSimDone, castSimTotal, castSimTitle.isEmpty() ? gameTitle : castSimTitle);
+            }
+            ui.postDelayed(prewarmPoll, 150);
+            return;
+        }
+
         if (progress == 0) {
             if (prewarmCover != null) {
                 rootView.removeView(prewarmCover);
                 prewarmCover = null;
             }
+            if (tvCast != null && castPreparing) {
+                if (prewarmDoneAtMs == 0L) prewarmDoneAtMs = nowMs;
+                if (castFirstFrameSent || (nowMs - prewarmDoneAtMs) >= 5_000L) {
+                    castPreparing = false;
+                    prewarmDoneAtMs = 0L;
+                    if (castOverlay != null) castOverlay.setPreparing(false);
+                    return;
+                }
+                if (nowMs - lastPrewarmSendMs >= dev.peanuts.cast.CastProtocol.PREWARM_HEARTBEAT_MS) {
+                    lastPrewarmSendMs = nowMs;
+                    tvCast.sendPrewarmHeartbeat(0, 0, gameTitle);
+                }
+                ui.postDelayed(prewarmPoll, 150);
+            }
             return;
+        }
+        prewarmDoneAtMs = 0L;
+        if (tvCast != null) {
+            castPreparing = true;
+            if (castOverlay != null) castOverlay.setPreparing(true);
+            if (nowMs - lastPrewarmSendMs >= dev.peanuts.cast.CastProtocol.PREWARM_HEARTBEAT_MS) {
+                lastPrewarmSendMs = nowMs;
+                int sendTotal = progress > 0 ? (int) (progress >>> 32) : 0;
+                int sendDone = progress > 0 ? (int) progress : 0;
+                tvCast.sendPrewarmHeartbeat(sendDone, sendTotal, gameTitle);
+            }
         }
         if (progress > 0) {
             int total = (int) (progress >>> 32), done = (int) progress;
@@ -1378,6 +1490,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         dev.peanuts.ui.GameControls.clear(controlsHost);   // no game, no controls on the stats page (unless a newer screen of the game set its own)
         dev.peanuts.ctl.GameLink.unregister(this, peanutsCtl);
         peanutsCtl = null;
+        if (castSpikeReceiver != null) {
+            try { unregisterReceiver(castSpikeReceiver); } catch (RuntimeException ignored) {}
+            castSpikeReceiver = null;
+        }
+        if (castLaunchBanner != null) {
+            castLaunchBanner.dismiss();
+            castLaunchBanner = null;
+        }
+        stopTvCast(true);
         runningDisplayMode.clear(this);   // PEANUTS: release this game window's display request
         rotationWatch.pause();   // PEANUTS: #811 (onPause did it already; a destroy without one keeps no listener)
         dev.peanuts.companion.Companion.stop(this);   // PEANUTS
@@ -1615,8 +1736,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
         // The callback first reports the devices already there: only later changes reopen the streams
         route = new AudioDeviceCallback() {
-            @Override public void onAudioDevicesAdded(AudioDeviceInfo[] d) { if (routeReady) routeChanged(); }
-            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] d) { if (routeReady) routeChanged(); }
+            @Override public void onAudioDevicesAdded(AudioDeviceInfo[] d) { handleAudioDevicesChanged(); }
+            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] d) { handleAudioDevicesChanged(); }
         };
         // Off the UI thread: the call lists the audio ports in system_server and can take seconds (issue 251: ANR in AudioSystem.listAudioPatches)
         final AudioDeviceCallback cb = route;
@@ -1901,6 +2022,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         resumedNow = true;   // also before the start: start() can come after the first onResume (the readiness check), and hostSetup() then starts the sensors
         if (!started) return;
+        if (usbPads != null) usbPads.focus(hasWindowFocus() || dev.peanuts.ingame.Pop.showing());
         if (mLastTrimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) trimMemorySafe(0);
         if (usbPads != null) usbPads.focus(hasWindowFocus() || dev.peanuts.ingame.Pop.showing());
         Native.lifecycle(3);
@@ -1908,6 +2030,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         for (int id : pads) padSetup(id);   // the Controllers page may have changed a controller's setup while this screen was away
         if (rumble != null) rumble.reroute(pads);
         if (!paused) { Native.motionStart(); if (padMotion != null) padMotion.resume(); }   // paused: the sensors stay off (they would wake the host at their rate for a frozen game); unpause starts them
+        if (castOverlay != null) castOverlay.onResume();
+        if (tvCast != null) handleCastResume();
     }
     private boolean resumedNow;
     /** The game menu opened the Controllers page (InGamePanel): the return from it is no trip to the background that pause-on-return is for, once */
@@ -1929,6 +2053,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Native.deviceSetup(id, s.map, s.dzLeft, s.dzRight, s.rangeLeft, s.rangeRight, s.invert());
     }
     @Override protected void onPause() {
+        if (castLaunchBanner != null) castLaunchBanner.dismiss();
+        if (castOverlay != null) castOverlay.onPause();
         runningDisplayMode.clear(this);   // a background activity keeps no display request
         resumedNow = false;
         if (usbPads != null) usbPads.focus(false);   // another app is in front, also when a dialog had the focus
@@ -1939,6 +2065,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onPause();
     }
     @Override protected void onStop() {
+        if (tvCast != null && !isChangingConfigurations()) {
+            castStoppedAt = android.os.SystemClock.elapsedRealtime();
+            android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+            castWasScreenOff = pm != null && !pm.isInteractive();
+            if (castWasScreenOff && dev.peanuts.cast.CastPrefs.stopOnSleep(this)) {
+                stopTvCast(false);
+            }
+        }
         if (started) { stopped = true; if (!isChangingConfigurations()) hostInBackground = true; if (!restarting) Native.lifecycle(1); }   // restarting: suspended, the game could not end the save it writes
         if (!isChangingConfigurations()) dev.peanuts.companion.Companion.away(this);   // PEANUTS: Home or another app is in front: the companion's window leaves the second display (a Presentation outlives its activity's stop)
         super.onStop();
@@ -1967,10 +2101,811 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         trimMemorySafe(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
     }
 
-    @Override public void surfaceCreated(SurfaceHolder h) { Native.setSurface(h.getSurface()); }
+    @Override public void surfaceCreated(SurfaceHolder h) { holderSurface = h.getSurface(); applyGameSurface(); }
     // The replay letterboxes the game's 16:9 picture into the window (vka_present.c); TouchControls gives the host that rectangle (nxhost_touch_layout) with its own size
-    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int ht) { Native.setSurface(h.getSurface()); }
-    @Override public void surfaceDestroyed(SurfaceHolder h) { Native.setSurface(null); }
+    @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int ht) { holderSurface = h.getSurface(); applyGameSurface(); }
+    @Override public void surfaceDestroyed(SurfaceHolder h) { holderSurface = null; applyGameSurface(); }
+
+    private void applyGameSurface() {
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        android.view.Surface target = (c != null && c.inputSurface() != null) ? c.inputSurface() : holderSurface;
+        Native.setSurface(target);
+    }
+
+    private void registerCastSpikeReceiver() {
+        castSpikeReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context ctx, android.content.Intent i) {
+                if (i.getBooleanExtra("stop", false)) {
+                    stopTvCast(false);
+                    return;
+                }
+                if (i.getBooleanExtra("idr", false)) {
+                    dev.peanuts.cast.TvCastSpike c = tvCast;
+                    if (c != null) c.requestSyncFrame("adb-broadcast");
+                    return;
+                }
+                if (i.hasExtra("sim_prewarm_done") || i.hasExtra("sim_prewarm_total")) {
+                    int done = i.getIntExtra("sim_prewarm_done", 0);
+                    int total = i.getIntExtra("sim_prewarm_total", 0);
+                    String simTitle = i.getStringExtra("sim_prewarm_title");
+                    if (done < 0) {
+                        castSimPreparing = false;
+                        castSimDone = 0;
+                        castSimTotal = 0;
+                        castSimTitle = "";
+                        prewarmDoneAtMs = 0L;
+                        castPreparing = false;
+                        if (castOverlay != null) castOverlay.setPreparing(false);
+                    } else if (tvCast != null) {
+                        castSimPreparing = true;
+                        castSimDone = done;
+                        castSimTotal = total;
+                        castSimTitle = simTitle == null ? "" : simTitle;
+                        lastPrewarmSendMs = 0L;
+                        prewarmTick();
+                    }
+                }
+                String modeArg = i.getStringExtra("mode");
+                if (modeArg != null && !modeArg.isEmpty() && castOverlay != null) {
+                    if ("companion".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.COMPANION);
+                    else if ("touch".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.TOUCH);
+                    else if ("oled".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.OLED);
+                }
+                String audioRouteArg = i.getStringExtra("audio_route");
+                if (audioRouteArg != null && !audioRouteArg.isEmpty()) {
+                    onCastAudioRouteChanged(dev.peanuts.cast.CastPolicy.AudioRoute.fromKey(audioRouteArg));
+                }
+                String target = i.getStringExtra("target");
+                if (target != null && !target.isEmpty()) {
+                    boolean hevc = "hevc".equalsIgnoreCase(i.getStringExtra("codec"));
+                    int bitrate = i.getIntExtra("bitrate", 20);
+                    startTvCast(target, hevc, bitrate);
+                }
+            }
+        };
+        android.content.IntentFilter f = new android.content.IntentFilter("dev.peanuts.CAST_SPIKE");
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(castSpikeReceiver, f, android.content.Context.RECEIVER_EXPORTED);
+        else registerReceiver(castSpikeReceiver, f);
+    }
+
+    boolean isCasting() { return tvCast != null; }
+    boolean isCastConnecting() { return castConnecting; }
+    String castConnectingTarget() { return castConnectingName; }
+    String castTargetName() { return castTargetName; }
+    String castStatsSummary() { return castStatsSummary; }
+    dev.peanuts.cast.CastHandheldOverlay.Mode castHandheldMode() {
+        return castOverlay != null ? castOverlay.mode() : dev.peanuts.cast.CastHandheldOverlay.Mode.OLED;
+    }
+    void setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode mode) {
+        if (castOverlay != null) castOverlay.setMode(mode);
+    }
+    void requestCastIdr() {
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        if (c != null) c.requestSyncFrame("panel");
+    }
+    void setCastBitrateMbps(int mbps) {
+        int br = dev.peanuts.cast.CastPolicy.sanitizeBitrate(mbps);
+        castBitrateMbps = br;
+        dev.peanuts.cast.CastPrefs.setBitrateMbps(this, br);
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        if (c != null) {
+            c.setBitrateMbps(br);
+            dev.peanuts.cast.CastPrefs.saveLastTarget(this, castTargetHost, castTargetVideoPort, castTargetControlPort, castTargetAudioPort, castTargetName, castTargetService, br);
+        }
+    }
+    void setCastPanelListener(Runnable listener) { castPanelListener = listener; }
+
+    private void notifyCastPanel() {
+        Runnable l = castPanelListener;
+        if (l != null) ui.post(l);
+    }
+
+    boolean canAutoDocked() { return ScreenMode.fixed(titleId()) == null; }
+    boolean isHandheldModeNow() { return !castForcedDocked && ScreenMode.mode(this, titleId()) == 1; }
+    void onCastAutoDockedChanged(boolean enabled) {
+        if (tvCast != null) applyCastAutoDocked(enabled);
+    }
+
+    boolean isPrivateAudioConnected() {
+        AudioManager am = audio != null ? audio : getSystemService(AudioManager.class);
+        if (am == null) return false;
+        AudioDeviceInfo[] devs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        if (devs == null || devs.length == 0) return false;
+        int[] types = new int[devs.length];
+        for (int i = 0; i < devs.length; i++) {
+            types[i] = devs[i].getType();
+        }
+        return dev.peanuts.cast.CastPolicy.hasPrivateAudioOutput(types);
+    }
+
+    private void handleAudioDevicesChanged() {
+        if (!routeReady) return;
+        if (tvCast != null) {
+            syncCastAudioRoute(true, true);
+        } else {
+            routeChanged();
+        }
+    }
+
+    void onCastAudioRouteChanged(dev.peanuts.cast.CastPolicy.AudioRoute routePref) {
+        dev.peanuts.cast.CastPrefs.setAudioRoute(this, routePref);
+        if (tvCast != null) {
+            syncCastAudioRoute(false, false);
+        }
+    }
+
+    private void syncCastAudioRoute(boolean notifyUser, boolean forceAudioRouteChanged) {
+        if (tvCast == null) {
+            castAudioOnTv = false;
+            if (forceAudioRouteChanged) routeChanged();
+            return;
+        }
+        dev.peanuts.cast.CastPolicy.AudioRoute pref = dev.peanuts.cast.CastPrefs.audioRoute(this);
+        boolean priv = isPrivateAudioConnected();
+        boolean wantTv = dev.peanuts.cast.CastPolicy.shouldRouteAudioToTv(pref, priv);
+        boolean changed = (wantTv != castAudioOnTv);
+        if (changed) {
+            castAudioOnTv = wantTv;
+            Native.setCastAudio(wantTv ? castTargetHost : null, wantTv ? castTargetAudioPort : 0);
+            routeChanged();
+            if (notifyUser && pref == dev.peanuts.cast.CastPolicy.AudioRoute.AUTO) {
+                showCastNotice(wantTv
+                        ? "Headphones disconnected: audio moved to TV"
+                        : "Headphones connected: audio moved to handheld");
+            }
+            notifyCastPanel();
+        } else if (forceAudioRouteChanged) {
+            routeChanged();
+        }
+    }
+
+    void runCastConnectionTest(String host, int controlPort, String targetName,
+                               java.util.function.Consumer<String> onDone) {
+        int cp = controlPort > 0 ? controlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
+        Thread t = new Thread(() -> {
+            dev.peanuts.cast.TvCastSpike.ConnectionTestResult res =
+                    dev.peanuts.cast.TvCastSpike.runConnectionTest(host, cp, castHevc);
+            String json = buildCastDiagnosticsJson(res, res.tvStatsJson, host, targetName);
+            String summary;
+            if (!res.reachable) {
+                summary = "Unreachable (" + res.detail + "). " + res.sent + " probes sent, 100% loss.";
+            } else {
+                java.util.Map<String, String> tv = dev.peanuts.cast.CastDiagnostics.parseFlatJson(res.tvStatsJson);
+                String tvBuild = tv.getOrDefault("tv_build", "no PNST reply");
+                String dec = tv.getOrDefault("decoder", "unknown");
+                String hw = "true".equals(tv.get("decoder_hw")) ? "HW" : "SW";
+                summary = String.format(java.util.Locale.ROOT,
+                        "OK  RTT %.1f ms (p95 %.1f ms)  loss %.0f%% (%d/%d)\nTV: %s  dec: %s (%s)\nJSON ready (%d chars, scrubbed)",
+                        res.rttAvgMs, res.rttP95Ms, res.lossPct, res.recv, res.sent,
+                        tvBuild, dec, hw, json.length());
+            }
+            ui.post(() -> {
+                lastCastTest = res;
+                lastCastTestHost = host;
+                if (onDone != null) onDone.accept(summary);
+            });
+        }, "pn-cast-test");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    void exportCastDiagnostics(String host, int controlPort, String targetName, boolean share) {
+        int cp = controlPort > 0 ? controlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
+        long now = android.os.SystemClock.elapsedRealtime();
+        dev.peanuts.cast.TvCastSpike.ConnectionTestResult cached = lastCastTest;
+        boolean sameHost = host != null && host.equals(lastCastTestHost);
+        boolean freshTvStats = cached != null && sameHost && (now - cached.completedAtMs) < 10_000L;
+        boolean usableProbe = cached != null && sameHost && (now - cached.completedAtMs) < 300_000L;
+        Thread t = new Thread(() -> {
+            String tvJson = freshTvStats ? cached.tvStatsJson : "";
+            if (!freshTvStats && host != null && !host.isEmpty()) {
+                tvJson = dev.peanuts.cast.TvCastSpike.fetchTvStats(host, cp, 600L);
+            }
+            String json = buildCastDiagnosticsJson(usableProbe ? cached : null, tvJson, host, targetName);
+            File jsonFile = null;
+            if (share) {
+                File out = new File(LogProvider.dir(this), "tv-cast-diagnostics.json");
+                try {
+                    java.nio.file.Files.write(out.toPath(), json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    jsonFile = out;
+                } catch (java.io.IOException | RuntimeException e) {
+                    android.util.Log.w(dev.peanuts.cast.TvCastSpike.TAG,
+                            "could not write tv-cast-diagnostics.json: " + e.getMessage());
+                }
+            }
+            final File shareFile = jsonFile;
+            ui.post(() -> {
+                if (isFinishing()) return;
+                if (share) {
+                    android.content.Intent send;
+                    String chooserTitle;
+                    if (shareFile != null && shareFile.isFile()) {
+                        android.net.Uri uri = LogProvider.uri(shareFile);
+                        send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                                .setType("application/json")
+                                .putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
+                                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        send.setClipData(android.content.ClipData.newRawUri(shareFile.getName(), uri));
+                        chooserTitle = "Share " + shareFile.getName();
+                    } else {
+                        send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                                .setType("text/plain")
+                                .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
+                                .putExtra(android.content.Intent.EXTRA_TEXT, json);
+                        chooserTitle = "Share Cast diagnostics";
+                    }
+                    try {
+                        startActivity(android.content.Intent.createChooser(send, chooserTitle));
+                    } catch (RuntimeException e) {
+                        copyTextToClipboard("Peanuts TV Cast diagnostics", json);
+                        showCastNotice("Copied scrubbed diagnostics JSON");
+                    }
+                } else {
+                    copyTextToClipboard("Peanuts TV Cast diagnostics", json);
+                    showCastNotice("Copied scrubbed diagnostics JSON");
+                }
+            });
+        }, "pn-cast-diag");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void copyTextToClipboard(String label, String text) {
+        android.content.ClipboardManager cm = getSystemService(android.content.ClipboardManager.class);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, text));
+        }
+    }
+
+    private String handheldBuildTag() {
+        return "v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.NX_BRANCH + "@"
+                + BuildConfig.NX_COMMIT + BuildConfig.NX_DIRTY + ")";
+    }
+
+    private String handheldSocSummary() {
+        String chip = android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MODEL : android.os.Build.HARDWARE;
+        if (chip == null || chip.isEmpty() || "unknown".equalsIgnoreCase(chip)) {
+            chip = android.os.Build.HARDWARE == null ? "unknown" : android.os.Build.HARDWARE;
+        }
+        String mfg = android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER.trim();
+        String model = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.trim();
+        return (mfg + " " + model + " / " + chip + " (API " + android.os.Build.VERSION.SDK_INT + ")").trim();
+    }
+
+    private String handheldGpuDriverSummary() {
+        try {
+            GpuDriver.Info picked = GpuDriver.selected(this, titleId(), driverFallbackId());
+            String choice = picked == null ? Recommend.SYSTEM : picked.dir.getName();
+            java.util.Map<String, String> facts = Prefs.facts(this, choice);
+            if (!facts.containsKey("gpu.name") && !Recommend.SYSTEM.equals(choice)) {
+                facts = Prefs.facts(this, Recommend.SYSTEM);
+            }
+            String gpu = Readiness.gpu(facts);
+            if (picked != null && !gpu.contains(picked.label())) {
+                return gpu + " [" + picked.label() + "]";
+            }
+            return gpu;
+        } catch (RuntimeException ignored) {
+            return "unknown";
+        }
+    }
+
+    private String handheldNetTransport() {
+        try {
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return "unknown";
+            android.net.Network net = cm.getActiveNetwork();
+            if (net == null) return "none";
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps == null) return "unknown";
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+            return "other";
+        } catch (RuntimeException ignored) {
+            return "unknown";
+        }
+    }
+
+    private static boolean safeNativeFps(float[] out) {
+        try {
+            return Native.fps(out);
+        } catch (RuntimeException | UnsatisfiedLinkError ignored) {
+            return false;
+        }
+    }
+
+    private String buildCastDiagnosticsJson(dev.peanuts.cast.TvCastSpike.ConnectionTestResult test,
+                                            String tvStatsJson, String targetHost, String targetName) {
+        java.util.Map<String, String> tv = dev.peanuts.cast.CastDiagnostics.parseFlatJson(tvStatsJson);
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        dev.peanuts.cast.TvCastSpike.EncoderInfo enc = c != null
+                ? c.encoderInfo()
+                : dev.peanuts.cast.TvCastSpike.probeDefaultEncoder(castHevc);
+
+        dev.peanuts.cast.CastDiagnostics.ReportInput in = new dev.peanuts.cast.CastDiagnostics.ReportInput();
+        in.handheldBuild = handheldBuildTag();
+        in.tvBuild = tv.getOrDefault("tv_build", "");
+        in.protocolV = dev.peanuts.cast.CastProtocol.PROTOCOL_VERSION;
+        String gName = getIntent().getStringExtra("name");
+        in.game = (gName == null || gName.trim().isEmpty()) ? "unknown" : gName.trim();
+        float[] fpsOut = new float[6];
+        boolean hasFps = started && safeNativeFps(fpsOut);
+        if (hasFps) {
+            in.gameFps = fpsOut[0];
+        }
+        try {
+            int cap = controlsHost != null ? controlsHost.capRate(controlsHost.capRunning()) : 0;
+            String capStr = cap > 0 ? String.valueOf(cap) : "own";
+            if (hasFps && fpsOut[3] == 1f) capStr += " fg=on";
+            in.gameFpsCap = capStr;
+        } catch (RuntimeException | UnsatisfiedLinkError ignored) {
+            in.gameFpsCap = "";
+        }
+        in.handheldSoc = handheldSocSummary();
+        in.tvSoc = tv.getOrDefault("tv_soc", "");
+        in.tvAbi = tv.getOrDefault("tv_abi", "");
+        in.gpuDriver = handheldGpuDriverSummary();
+        in.network = "hh=" + handheldNetTransport() + " tv=" + tv.getOrDefault("tv_net", "unknown");
+        in.encoder = enc.name;
+        in.encoderHw = enc.hardwareAccelerated;
+        in.decoder = tv.getOrDefault("decoder", "");
+        in.decoderHw = "true".equals(tv.get("decoder_hw"));
+
+        StringBuilder neg = new StringBuilder();
+        if (enc.profile >= 0) neg.append("profile=").append(enc.profile).append(' ');
+        if (enc.bitrateMode >= 0) neg.append("brMode=").append(enc.bitrateMode).append(' ');
+        if (enc.bitrateMbps > 0) neg.append(enc.bitrateMbps).append("Mbps ");
+        neg.append("lat0=").append(enc.latency0);
+        if (enc.qtiLowLatency) neg.append(" qtiLL=true");
+        if (tv.containsKey("tv_low_latency")) neg.append(" tvLL=").append(tv.get("tv_low_latency"));
+        String tvDisp = tv.getOrDefault("tv_display", "");
+        if (!tvDisp.isEmpty()) neg.append(" disp=").append(tvDisp);
+        in.negotiated = neg.toString().trim();
+
+        in.audioRoute = dev.peanuts.cast.CastPolicy.audioRouteSummary(
+                dev.peanuts.cast.CastPrefs.audioRoute(this), isPrivateAudioConnected());
+        in.encFps = enc.fps;
+        in.encMs = enc.encMs;
+        in.idrCount = enc.idrCount;
+        in.fps = parseDoubleOr(tv.get("tv_fps"), 0.0);
+        in.decodeMs = parseDoubleOr(tv.get("decode_ms"), 0.0);
+        in.drops = parseLongOr(tv.get("drops"), 0L);
+        in.tvPacer = tv.getOrDefault("tv_pacer", "");
+        in.tvColor = tv.getOrDefault("tv_color", "");
+        in.audioUnderruns = (int) parseLongOr(tv.get("audio_underruns"), 0L);
+        in.tvAudio = tv.getOrDefault("tv_audio", "");
+        if (test != null && test.reachable) {
+            in.rttMs = test.rttAvgMs;
+            in.rttP95Ms = test.rttP95Ms;
+            in.lossPct = test.lossPct;
+        }
+        String tvErr = tv.getOrDefault("tv_last_error", "");
+        String hhErr = !enc.lastError.isEmpty() ? enc.lastError : castLastError;
+        if (!hhErr.isEmpty() && !tvErr.isEmpty()) in.lastError = hhErr + " | tv: " + tvErr;
+        else if (!hhErr.isEmpty()) in.lastError = hhErr;
+        else in.lastError = tvErr;
+        in.sensitiveTokens = new String[] {targetHost, targetName, castTargetHost, castTargetName};
+        return dev.peanuts.cast.CastDiagnostics.buildReportJson(in);
+    }
+
+    private static double parseDoubleOr(String s, double def) {
+        if (s == null || s.isEmpty()) return def;
+        try { return Double.parseDouble(s); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static long parseLongOr(String s, long def) {
+        if (s == null || s.isEmpty()) return def;
+        try { return Long.parseLong(s); } catch (NumberFormatException e) { return def; }
+    }
+
+    private void showCastErrorPrompt(String detail, String host, int controlPort, String label) {
+        if (isFinishing() || rootView == null) return;
+        String safeDetail = dev.peanuts.cast.CastDiagnostics.scrubPii(
+                detail == null ? "Stream ended unexpectedly." : detail, host, label, castTargetHost, castTargetName);
+        dev.peanuts.ui.Sheet s = dev.peanuts.ingame.Pop.sheet(this, "warning", "TV Cast stopped")
+                .setMessage(safeDetail + "\n\nYou can copy or share a scrubbed diagnostics report.")
+                .setNegativeButton("Close", null)
+                .setNeutralButton("Copy JSON", (d, w) -> exportCastDiagnostics(host, controlPort, label, false))
+                .setPositiveButton("Share JSON", (d, w) -> exportCastDiagnostics(host, controlPort, label, true));
+        dev.peanuts.ingame.Pop.show(this, s, 380, null);
+    }
+    void onInGameMenuChanged(boolean open) {
+        if (open && castLaunchBanner != null) castLaunchBanner.dismiss();
+        if (castOverlay != null) castOverlay.setMenuOpen(open);
+    }
+
+    private void applyCastAutoDocked(boolean wantDocked) {
+        if (!started || !canAutoDocked()) return;
+        if (wantDocked) {
+            if (!castForcedDocked && ScreenMode.mode(this, titleId()) == 1) {
+                if (Native.graphicsModeSet(-1, 1)) castForcedDocked = true;
+            }
+        } else if (castForcedDocked) {
+            castForcedDocked = false;
+            Native.graphicsModeSet(-1, 0);
+        }
+    }
+
+    private void startTvCast(String targetSpec, boolean hevc, int bitrateMbps) {
+        dev.peanuts.cast.TvCastTxt.Target t = dev.peanuts.cast.TvCastTxt.parseManualTarget(targetSpec);
+        if (t == null) return;
+        startTvCast(t.host, t.port, dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT, dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT, t.host, "", hevc, bitrateMbps);
+    }
+
+    void startTvCast(String host, int videoPort, int controlPort, int audioPort, String displayName, String serviceName, boolean hevc, int bitrateMbps) {
+        stopTvCast(false);
+        if (host == null || host.isEmpty()) return;
+        if (castLaunchBanner != null) castLaunchBanner.dismiss();
+        String label = (displayName != null && !displayName.isEmpty()) ? displayName : host;
+        String svc = serviceName == null ? "" : serviceName;
+        int cp = controlPort > 0 ? controlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
+        int ap = audioPort > 0 ? audioPort : dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT;
+        int br = dev.peanuts.cast.CastPolicy.sanitizeBitrate(bitrateMbps);
+        int mySeq = ++castConnectSeq;
+        long sid = new java.security.SecureRandom().nextLong();
+        if (sid == 0L) sid = 1L;
+        castConnecting = true;
+        castConnectingName = label;
+        notifyCastPanel();
+        showCastNotice("Connecting to " + label + "...");
+
+        final long sessionId = sid;
+        Thread helloThread = new Thread(() -> {
+            dev.peanuts.cast.TvCastSpike.HandshakeResult res = dev.peanuts.cast.TvCastSpike.handshake(
+                    host, cp, hevc, sessionId, dev.peanuts.cast.CastProtocol.HANDSHAKE_TIMEOUT_MS);
+            ui.post(() -> {
+                if (mySeq != castConnectSeq || isFinishing()) return;
+                castConnecting = false;
+                castConnectingName = "";
+                if (res.status != dev.peanuts.cast.TvCastSpike.HandshakeResult.Status.OK) {
+                    notifyCastPanel();
+                    String msg;
+                    if (res.status == dev.peanuts.cast.TvCastSpike.HandshakeResult.Status.BUSY) {
+                        msg = label + " is busy with another device";
+                        castLastError = "handshake busy";
+                    } else if (res.status == dev.peanuts.cast.TvCastSpike.HandshakeResult.Status.VERSION_MISMATCH) {
+                        msg = dev.peanuts.cast.CastPolicy.versionMismatchNotice(
+                                label, res.tvVersion, dev.peanuts.cast.CastProtocol.PROTOCOL_VERSION);
+                        castLastError = "handshake version_mismatch (tv v" + res.tvVersion + ")";
+                    } else {
+                        msg = "Could not reach " + label + "; stayed on handheld";
+                        castLastError = "handshake unreachable";
+                    }
+                    android.util.Log.w(dev.peanuts.cast.TvCastSpike.TAG, "handshake failed (" + res.status + "): " + res.detail);
+                    showCastNotice(msg);
+                    return;
+                }
+                startTvCastConfirmed(host, videoPort, cp, ap, label, svc, hevc, br, sessionId, res.refreshPeriodNs);
+            });
+        }, "pn-cast-hello");
+        helloThread.setDaemon(true);
+        helloThread.start();
+    }
+
+    private void startTvCastConfirmed(String host, int videoPort, int controlPort, int audioPort,
+                                      String label, String svc, boolean hevc, int br,
+                                      long sessionId, long tvRefreshNs) {
+        final dev.peanuts.cast.TvCastSpike[] castRef = new dev.peanuts.cast.TvCastSpike[1];
+        dev.peanuts.cast.TvCastSpike cast = new dev.peanuts.cast.TvCastSpike(
+                this, host, videoPort, controlPort, sessionId, hevc, 1920, 1080, br,
+                new dev.peanuts.cast.TvCastSpike.Listener() {
+                    @Override public void onStats(String summary) {
+                        castStatsSummary = summary;
+                        if (castOverlay != null) castOverlay.updateStats(summary);
+                        notifyCastPanel();
+                    }
+                    @Override public void onFirstFrameSent() {
+                        if (tvCast != castRef[0]) return;
+                        castFirstFrameSent = true;
+                        if (castPreparing && !castSimPreparing && Native.prewarmProgress() == 0) {
+                            castPreparing = false;
+                            prewarmDoneAtMs = 0L;
+                            if (castOverlay != null) castOverlay.setPreparing(false);
+                        }
+                    }
+                    @Override public void onError(String detail, boolean recoverable) {
+                        handleCastEncoderError(detail, recoverable);
+                    }
+                    @Override public void onRemoteDisconnect() {
+                        if (tvCast != castRef[0]) return;
+                        String target = castTargetName.isEmpty() ? "TV" : castTargetName;
+                        stopTvCast(false, false);
+                        showCastNotice("Disconnected by " + target + "; returned to handheld");
+                    }
+                    @Override public void onRemoteRefreshPeriod(long periodNs) {
+                        if (tvCast != castRef[0]) return;
+                        Native.setCastRefreshNs(periodNs);
+                    }
+                });
+        castRef[0] = cast;
+        try {
+            cast.start();
+        } catch (Throwable t) {
+            castLastError = "encoder start failed: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+            android.util.Log.e(dev.peanuts.cast.TvCastSpike.TAG, "[RED] startTvCast failed", t);
+            showCastNotice("Could not start video encoder; stayed on handheld");
+            showCastErrorPrompt("Could not start the hardware video encoder.", host, controlPort, label);
+            return;
+        }
+        castLastError = "";
+        tvCast = cast;
+        castTargetHost = host;
+        castTargetVideoPort = videoPort;
+        castTargetControlPort = controlPort;
+        castTargetAudioPort = audioPort;
+        castTargetName = label;
+        castTargetService = svc;
+        castHevc = hevc;
+        castBitrateMbps = br;
+        castSessionId = sessionId;
+        castFirstFrameSent = false;
+        castStatsSummary = "Starting encoder...";
+        dev.peanuts.cast.CastPrefs.saveLastTarget(this, host, videoPort, controlPort, audioPort, label, svc, br);
+        dev.peanuts.cast.CastPrefs.setSessionActive(this, true);
+        if (dev.peanuts.cast.CastPrefs.autoDocked(this)) applyCastAutoDocked(true);
+        boolean wantTvAudio = dev.peanuts.cast.CastPolicy.shouldRouteAudioToTv(
+                dev.peanuts.cast.CastPrefs.audioRoute(this), isPrivateAudioConnected());
+        castAudioOnTv = wantTvAudio;
+        Native.setCastAudio(wantTvAudio ? host : null, wantTvAudio ? audioPort : 0);
+        Native.setCastRefreshNs(tvRefreshNs > 0L ? tvRefreshNs : 16_666_667L);
+        routeChanged();
+        dev.peanuts.companion.Companion.setCasting(this, true);
+        applyGameSurface();
+        boolean prep = castSimPreparing || Native.prewarmProgress() != 0;
+        castPreparing = prep;
+        attachCastOverlay(label, prep);
+        if (prep) {
+            lastPrewarmSendMs = 0L;
+            prewarmDoneAtMs = 0L;
+            prewarmTick();
+        }
+        notifyCastPanel();
+    }
+
+    void stopTvCast(boolean destroying) {
+        stopTvCast(destroying, true);
+    }
+
+    void stopTvCast(boolean destroying, boolean sendDisconnect) {
+        castConnectSeq++;
+        castConnecting = false;
+        castConnectingName = "";
+        castPreparing = false;
+        castSimPreparing = false;
+        castFirstFrameSent = false;
+        prewarmDoneAtMs = 0L;
+        lastPrewarmSendMs = 0L;
+        castSessionId = 0L;
+        ui.removeCallbacks(resumeIdrFollowup);
+        cancelCastProbe();
+        dismissCastWakeDialog();
+        dev.peanuts.cast.TvCastSpike old = tvCast;
+        tvCast = null;
+        castTargetName = "";
+        castTargetHost = "";
+        castTargetService = "";
+        castStatsSummary = "";
+        castStoppedAt = 0;
+        castWasScreenOff = false;
+        if (castOverlay != null) {
+            castOverlay.detach();
+            castOverlay = null;
+        }
+        if (old != null) {
+            if (!destroying) {
+                dev.peanuts.cast.CastPrefs.setSessionActive(this, false);
+                applyCastAutoDocked(false);
+            }
+            dev.peanuts.companion.Companion.setCasting(this, false);
+            castAudioOnTv = false;
+            Native.setCastAudio(null, 0);
+            Native.setCastRefreshNs(0L);
+            if (!destroying) routeChanged();
+            // Detach Vulkan from encoder inputSurface BEFORE releasing MediaCodec.
+            Native.setSurface(destroying ? null : holderSurface);
+            old.stop(sendDisconnect);
+        }
+        notifyCastPanel();
+    }
+
+    private void handleCastEncoderError(String detail, boolean recoverable) {
+        if (tvCast == null || isFinishing()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (dev.peanuts.cast.CastPolicy.shouldRetryCodecError(recoverable, codecRetriesInWindow, now, codecRetryWindowStartMs)) {
+            if (codecRetryWindowStartMs <= 0 || now - codecRetryWindowStartMs >= dev.peanuts.cast.CastPolicy.CODEC_RETRY_WINDOW_MS) {
+                codecRetryWindowStartMs = now;
+                codecRetriesInWindow = 0;
+            }
+            codecRetriesInWindow++;
+            String h = castTargetHost, n = castTargetName, s = castTargetService;
+            int vp = castTargetVideoPort, cp = castTargetControlPort, ap = castTargetAudioPort, br = castBitrateMbps;
+            boolean hevc = castHevc;
+            android.util.Log.w(dev.peanuts.cast.TvCastSpike.TAG, "retrying encoder after error: " + detail);
+            stopTvCast(false, false);
+            startTvCast(h, vp, cp, ap, n, s, hevc, br);
+        } else {
+            String errHost = castTargetHost, errLabel = castTargetName;
+            int errCp = castTargetControlPort;
+            castLastError = "encoder error: " + (detail == null ? "unknown" : detail);
+            stopTvCast(false);
+            showCastNotice("TV Cast stopped (encoder error); returned to handheld");
+            showCastErrorPrompt("The hardware video encoder stopped unexpectedly.", errHost, errCp, errLabel);
+        }
+    }
+
+    private void handleCastResume() {
+        long awayMs = castStoppedAt > 0 ? (android.os.SystemClock.elapsedRealtime() - castStoppedAt) : 0;
+        boolean screenOff = castWasScreenOff;
+        castStoppedAt = 0;
+        castWasScreenOff = false;
+        dev.peanuts.cast.CastPolicy.WakeAction act = dev.peanuts.cast.CastPolicy.wakeAction(
+                screenOff, awayMs, dev.peanuts.cast.CastPrefs.stopOnSleep(this), !castTargetService.isEmpty());
+        switch (act) {
+            case STOP_NOW:
+                stopTvCast(false);
+                break;
+            case PROBE_THEN_PROMPT: {
+                String wantSvc = castTargetService, wantHost = castTargetHost, label = castTargetName;
+                probeForReceiver(wantSvc, wantHost, dev.peanuts.cast.CastPolicy.WAKE_PROBE_MS, match -> {
+                    if (tvCast == null || isFinishing()) return;
+                    if (match != null) {
+                        showCastWakePrompt();
+                    } else {
+                        stopTvCast(false);
+                        showCastNotice("Returned to handheld (" + label + " unavailable)");
+                    }
+                });
+                break;
+            }
+            case PROMPT_NOW:
+                showCastWakePrompt();
+                break;
+            case RESUME_SILENT:
+                tvCast.requestSyncFrame("resume");
+                ui.removeCallbacks(resumeIdrFollowup);
+                ui.postDelayed(resumeIdrFollowup, 250);
+                break;
+        }
+    }
+
+    private void autoReconnectRemembered(dev.peanuts.cast.CastPrefs.SavedTarget target) {
+        if (isCasting() || isFinishing() || target == null) return;
+        if (target.serviceName == null || target.serviceName.isEmpty()) {
+            startTvCast(target.host, target.videoPort, target.controlPort, target.audioPort, target.name, "", false, target.bitrateMbps);
+            return;
+        }
+        probeForReceiver(target.serviceName, target.host, dev.peanuts.cast.CastPolicy.AUTO_RECONNECT_PROBE_MS, match -> {
+            if (isCasting() || isFinishing()) return;
+            if (match != null) {
+                startTvCast(match.host, match.txt.videoPort, match.txt.controlPort, match.txt.audioPort, match.txt.name, match.service, false, target.bitrateMbps);
+            } else {
+                dev.peanuts.cast.CastPrefs.setSessionActive(this, false);
+                if (dev.peanuts.cast.CastPrefs.launchPrompt(this) && castLaunchBanner != null) castLaunchBanner.startScan();
+            }
+        });
+    }
+
+    private void probeForReceiver(String wantService, String wantHost, long timeoutMs,
+                                  java.util.function.Consumer<dev.peanuts.cast.TvCastBrowser.Found> done) {
+        cancelCastProbe();
+        boolean[] finished = {false};
+        dev.peanuts.cast.TvCastBrowser[] ref = new dev.peanuts.cast.TvCastBrowser[1];
+        Runnable timeout = () -> {
+            if (finished[0]) return;
+            finished[0] = true;
+            cancelCastProbe();
+            done.accept(null);
+        };
+        ref[0] = new dev.peanuts.cast.TvCastBrowser(this, list -> {
+            if (finished[0] || list == null) return;
+            for (dev.peanuts.cast.TvCastBrowser.Found tv : list) {
+                boolean svcMatch = wantService != null && !wantService.isEmpty() && wantService.equals(tv.service);
+                boolean hostMatch = wantHost != null && !wantHost.isEmpty() && wantHost.equals(tv.host);
+                if (svcMatch || hostMatch) {
+                    finished[0] = true;
+                    cancelCastProbe();
+                    done.accept(tv);
+                    return;
+                }
+            }
+        });
+        castProbeBrowser = ref[0];
+        castProbeTimeout = timeout;
+        ref[0].start();
+        ui.postDelayed(timeout, timeoutMs);
+    }
+
+    private void cancelCastProbe() {
+        if (castProbeTimeout != null) {
+            ui.removeCallbacks(castProbeTimeout);
+            castProbeTimeout = null;
+        }
+        if (castProbeBrowser != null) {
+            castProbeBrowser.stop();
+            castProbeBrowser = null;
+        }
+    }
+
+    private void showCastWakePrompt() {
+        dismissCastWakeDialog();
+        if (tvCast == null || isFinishing()) return;
+        String label = castTargetName.isEmpty() ? "TV" : castTargetName;
+        dev.peanuts.ui.Sheet s = dev.peanuts.ingame.Pop.sheet(this, "tv", "Resume casting to " + label + "?")
+                .setMessage("You were casting before sleep. Play on the handheld screen or resume on the TV?")
+                .setPositiveButton("Resume on TV", (d, w) -> {
+                    if (tvCast != null) {
+                        tvCast.requestSyncFrame("wake-resume");
+                        ui.removeCallbacks(resumeIdrFollowup);
+                        ui.postDelayed(resumeIdrFollowup, 250);
+                    }
+                })
+                .setNegativeButton("Play on Handheld", (d, w) -> stopTvCast(false))
+                .setOnCancelListener(d -> stopTvCast(false))
+                .setOnDismissListener(d -> { if (castWakeDialog == d) castWakeDialog = null; });
+        AlertDialog dialog = dev.peanuts.ingame.Pop.show(this, s, 360, null);
+        castWakeDialog = dialog;
+        android.widget.Button safe = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (safe != null) safe.post(() -> { if (!safe.isInTouchMode()) safe.requestFocusFromTouch(); else safe.requestFocus(); });
+    }
+
+    private void dismissCastWakeDialog() {
+        if (castWakeDialog != null) {
+            try { castWakeDialog.dismiss(); } catch (RuntimeException ignored) {}
+            castWakeDialog = null;
+        }
+    }
+
+    private void showCastNotice(String message) {
+        if (rootView == null || isFinishing()) return;
+        TextView n = new TextView(this);
+        n.setText(message);
+        n.setTextColor(dev.peanuts.ingame.Look.TEXT);
+        n.setTextSize(13);
+        n.setFocusable(false);
+        n.setFocusableInTouchMode(false);
+        n.setDefaultFocusHighlightEnabled(false);
+        int p = dev.peanuts.ingame.Look.dp(this, 10);
+        n.setPadding(p + dev.peanuts.ingame.Look.dp(this, 4), p, p + dev.peanuts.ingame.Look.dp(this, 4), p);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xEE202124);
+        bg.setCornerRadius(dev.peanuts.ingame.Look.dp(this, 12));
+        bg.setStroke(Math.max(1, dev.peanuts.ingame.Look.dp(this, 1)), dev.peanuts.ingame.Look.PEANUT);
+        n.setBackground(bg);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = dev.peanuts.ingame.Look.dp(this, 16);
+        int idx = panel != null ? rootView.indexOfChild(panel) : rootView.getChildCount();
+        rootView.addView(n, Math.max(0, idx), lp);
+        n.postDelayed(() -> n.animate().alpha(0f).setDuration(300).withEndAction(() -> rootView.removeView(n)).start(), 4000);
+    }
+
+    private void attachCastOverlay(String targetLabel, boolean preparing) {
+        if (rootView == null || gameSurface == null) return;
+        if (castOverlay != null) castOverlay.detach();
+        boolean hasPad = !pads.isEmpty();
+        if (!hasPad) {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice d = InputDevice.getDevice(id);
+                if (gamepadLike(d)) { hasPad = true; break; }
+            }
+        }
+        View insertBelow = pausedView != null ? pausedView : panel;
+        castOverlay = new dev.peanuts.cast.CastHandheldOverlay(
+                this, rootView, gameSurface, insertBelow,
+                getIntent().getStringExtra("name"), targetLabel, hasPad,
+                new dev.peanuts.cast.CastHandheldOverlay.Host() {
+                    @Override public void onModeChanged(dev.peanuts.cast.CastHandheldOverlay.Mode mode) { notifyCastPanel(); }
+                    @Override public void onTouchOverride(int ov) { if (controls != null) controls.setCastOverride(ov); }
+                    @Override public void onRequestIdr() { requestCastIdr(); }
+                    @Override public void onStopCast() { stopTvCast(false); }
+                });
+        castOverlay.setPreparing(preparing);
+        castOverlay.setMenuOpen(InGamePanel.isMainMenuOpen());
+        castOverlay.attach();
+    }
 
     private static boolean gamepad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK

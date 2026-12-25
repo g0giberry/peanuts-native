@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package dev.peanuts.tv;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Locale;
+
+/**
+ * Pure Java state, protocol, preset, and audio-fade helpers for the Peanuts TV receiver.
+ * Contains no Android dependencies so JVM tests can verify every transition directly.
+ */
+public final class TvReceiverPolicy {
+    public static final int PROTOCOL_VERSION = 1;
+
+    public static final int MAGIC_DATA = 0x504E5456;       // "PNTV"
+    public static final int DATA_HEADER_BYTES = 24;
+    public static final int MAGIC_IDR = 0x504E4944;        // "PNID"
+    public static final int MAGIC_DISCONNECT = 0x504E4443; // "PNDC"
+    public static final int MAGIC_AUDIO = 0x504E4155;      // "PNAU"
+    public static final int AUDIO_HEADER_BYTES = 16;
+    public static final int MAGIC_REFRESH = 0x504E5246;    // "PNRF"
+    public static final int REFRESH_PACKET_BYTES = 12;
+
+    public static final int MAGIC_HELLO = 0x504E4845;      // "PNHE"
+    public static final int HELLO_PACKET_BYTES = 16;
+    public static final int HELLO_FLAG_HEVC = 1;
+    public static final int HELLO_FLAG_PROBE = 2;
+    public static final int MAGIC_HELLO_OK = 0x504E4F4B;   // "PNOK"
+    public static final int HELLO_OK_PACKET_BYTES = 24;
+    public static final int HELLO_STATUS_OK = 0;
+    public static final int HELLO_STATUS_BUSY = 1;
+    public static final int HELLO_STATUS_VERSION_MISMATCH = 2;
+
+    public static final int MAGIC_PREWARM = 0x504E5052;    // "PNPR"
+    public static final int PREWARM_HEADER_BYTES = 14;
+    public static final int PREWARM_NAME_MAX_BYTES = 96;
+
+    public static final int MAGIC_STATS = 0x504E5354;      // "PNST"
+    public static final int STATS_HEADER_BYTES = 16;
+    public static final int STATS_FLAG_REQUEST = 0;
+    public static final int STATS_FLAG_RESPONSE = 1;
+    public static final int STATS_MAX_PAYLOAD_BYTES = 1100;
+
+    /** WMM AC_VI / DSCP CS5 traffic class hint for low-latency UDP sockets. */
+    public static final int IP_TOS_AC_VI = 0xA0;
+
+    public static final int DISCONNECT_BURST_COUNT = 3;
+    public static final long DISCONNECT_BURST_SPACING_MS = 20L;
+
+    public static final long STREAM_PAUSE_MS = 2000L;
+    public static final long STREAM_IDLE_TIMEOUT_MS = 12_000L;
+    public static final long PREWARM_TIMEOUT_MS = 5000L;
+    public static final long BACK_DOUBLE_PRESS_MS = 2000L;
+    public static final long HUD_AUTO_HIDE_MS = 4000L;
+    public static final long AUDIO_SILENCE_PAUSE_MS = 150L;
+    public static final long IDR_RETRY_MS = 150L;
+
+    public enum StreamState {
+        IDLE,
+        PREPARING,
+        STREAMING,
+        PAUSED_WAIT
+    }
+
+    public static final class HelloPacket {
+        public final int version;
+        public final int flags;
+        public final long sessionId;
+
+        public HelloPacket(int version, int flags, long sessionId) {
+            this.version = version;
+            this.flags = flags;
+            this.sessionId = sessionId;
+        }
+    }
+
+    public static final class PrewarmPacket {
+        public final int done;
+        public final int total;
+        public final String title;
+
+        public PrewarmPacket(int done, int total, String title) {
+            this.done = done;
+            this.total = total;
+            this.title = title;
+        }
+    }
+
+    public static final class StatsPacket {
+        public final int flags;
+        public final long nonce;
+        public final String jsonPayload;
+
+        public StatsPacket(int flags, long nonce, String jsonPayload) {
+            this.flags = flags;
+            this.nonce = nonce;
+            this.jsonPayload = jsonPayload;
+        }
+    }
+
+    public enum HudMode {
+        AUTO("auto", "Auto-hide"),
+        ALWAYS("always", "Always on"),
+        OFF("off", "Off");
+
+        public final String key;
+        public final String label;
+
+        HudMode(String key, String label) {
+            this.key = key;
+            this.label = label;
+        }
+
+        public static HudMode fromKey(String key) {
+            if (key != null) {
+                for (HudMode m : values()) {
+                    if (m.key.equals(key)) return m;
+                }
+            }
+            return AUTO;
+        }
+
+        public HudMode next() {
+            HudMode[] v = values();
+            return v[(ordinal() + 1) % v.length];
+        }
+    }
+
+    public enum LatencyPreset {
+        LOW_LATENCY("low", "Low Latency", 64, 6, 10),
+        WIFI_SMOOTH("smooth", "Wi-Fi Smooth", 96, 9, 20);
+
+        public final String key;
+        public final String label;
+        public final int bufferMs;
+        public final int prefillPkts;
+        public final int videoCushionMs;
+
+        LatencyPreset(String key, String label, int bufferMs, int prefillPkts, int videoCushionMs) {
+            this.key = key;
+            this.label = label;
+            this.bufferMs = bufferMs;
+            this.prefillPkts = prefillPkts;
+            this.videoCushionMs = videoCushionMs;
+        }
+
+        public static LatencyPreset fromKey(String key) {
+            if (key != null) {
+                for (LatencyPreset p : values()) {
+                    if (p.key.equals(key)) return p;
+                }
+            }
+            return LOW_LATENCY;
+        }
+
+        public LatencyPreset next() {
+            LatencyPreset[] v = values();
+            return v[(ordinal() + 1) % v.length];
+        }
+    }
+
+    public enum DisplayPref {
+        NATIVE("native", "TV Native"),
+        MODE_1080P60("1080p60", "1080p 60 Hz");
+
+        public final String key;
+        public final String label;
+
+        DisplayPref(String key, String label) {
+            this.key = key;
+            this.label = label;
+        }
+
+        public static DisplayPref fromKey(String key) {
+            if (key != null) {
+                for (DisplayPref d : values()) {
+                    if (d.key.equals(key)) return d;
+                }
+            }
+            return NATIVE;
+        }
+
+        public DisplayPref next() {
+            DisplayPref[] v = values();
+            return v[(ordinal() + 1) % v.length];
+        }
+    }
+
+    private TvReceiverPolicy() {}
+
+    /** Evaluates the stream-idle watchdog from elapsed time since the last video packet. */
+    public static StreamState evaluateWatchdog(StreamState current, long nowMs, long lastVideoPktMs) {
+        if (current == null || current == StreamState.IDLE) return StreamState.IDLE;
+        if (current == StreamState.PREPARING) return StreamState.PREPARING;
+        long gapMs = nowMs - lastVideoPktMs;
+        if (gapMs >= STREAM_IDLE_TIMEOUT_MS) return StreamState.IDLE;
+        if (gapMs >= STREAM_PAUSE_MS) return StreamState.PAUSED_WAIT;
+        return StreamState.STREAMING;
+    }
+
+    /** Returns IDLE when no {@code PNPR} prewarm heartbeat has arrived within the timeout. */
+    public static StreamState evaluatePreparingTimeout(long nowMs, long lastPrewarmMs) {
+        if (lastPrewarmMs <= 0L) return StreamState.PREPARING;
+        return (nowMs - lastPrewarmMs) >= PREWARM_TIMEOUT_MS ? StreamState.IDLE : StreamState.PREPARING;
+    }
+
+    /** Returns true when a second Back press arrived within the disconnect confirmation window. */
+    public static boolean isDoubleBackConfirm(long nowMs, long lastBackMs) {
+        return lastBackMs > 0L && nowMs >= lastBackMs && (nowMs - lastBackMs) <= BACK_DOUBLE_PRESS_MS;
+    }
+
+    /** Formats active display mode resolution and refresh rate (e.g. {@code 3840x2160 @ 59.94 Hz}). */
+    public static String formatDisplayMode(int width, int height, float refreshHz) {
+        if (width <= 0 || height <= 0 || refreshHz <= 0f) return "";
+        return String.format(Locale.ROOT, "%dx%d @ %.2f Hz", width, height, refreshHz);
+    }
+
+    /** Formats {@code DisplayPref.label} with active resolution/refresh when {@code NATIVE} is active. */
+    public static String formatDisplayPrefLabel(DisplayPref pref, int width, int height, float refreshHz) {
+        DisplayPref p = pref == null ? DisplayPref.NATIVE : pref;
+        String mode = formatDisplayMode(width, height, refreshHz);
+        if (p == DisplayPref.NATIVE && !mode.isEmpty()) {
+            return p.label + " (" + mode + ")";
+        }
+        return p.label;
+    }
+
+    /** Returns true if {@code buf[0..len)} begins with the big-endian 4-byte control magic. */
+    public static boolean isControlMagic(byte[] buf, int len, int expectedMagic) {
+        if (buf == null || len < 4 || buf.length < 4) return false;
+        return getInt(buf, 0) == expectedMagic;
+    }
+
+    /** Encodes a 4-byte big-endian control packet ({@code PNID} or {@code PNDC}). */
+    public static byte[] encodeControlPacket(int magic) {
+        byte[] b = new byte[4];
+        putInt(b, 0, magic);
+        return b;
+    }
+
+    /** Returns true when a non-keyframe skips ahead of the last frame fed to the decoder. */
+    public static boolean hasFrameGap(int lastFedFrameId, int nextFrameId) {
+        return lastFedFrameId >= 0 && (nextFrameId - lastFedFrameId) != 1;
+    }
+
+    /** Encodes a 12-byte big-endian refresh-period packet ({@code PNRF} + 8-byte periodNs). */
+    public static byte[] encodeRefreshPacket(long refreshPeriodNs) {
+        byte[] b = new byte[REFRESH_PACKET_BYTES];
+        putInt(b, 0, MAGIC_REFRESH);
+        putLong(b, 4, refreshPeriodNs);
+        return b;
+    }
+
+    /** Decodes a {@code PNRF} refresh-period packet in nanoseconds, or {@code 0} if invalid. */
+    public static long decodeRefreshPacket(byte[] buf, int len) {
+        if (buf == null || len < REFRESH_PACKET_BYTES || buf.length < REFRESH_PACKET_BYTES) return 0L;
+        if (!isControlMagic(buf, len, MAGIC_REFRESH)) return 0L;
+        long v = getLong(buf, 4);
+        return v > 0L ? v : 0L;
+    }
+
+    public static HelloPacket decodeHello(byte[] buf, int len) {
+        if (buf == null || len < HELLO_PACKET_BYTES || buf.length < HELLO_PACKET_BYTES) return null;
+        if (!isControlMagic(buf, len, MAGIC_HELLO)) return null;
+        return new HelloPacket(getShort(buf, 4) & 0xFFFF, getShort(buf, 6) & 0xFFFF, getLong(buf, 8));
+    }
+
+    public static byte[] encodeHelloOk(int tvVersion, int status, long sessionId, long refreshPeriodNs) {
+        byte[] b = new byte[HELLO_OK_PACKET_BYTES];
+        putInt(b, 0, MAGIC_HELLO_OK);
+        putShort(b, 4, tvVersion & 0xFFFF);
+        b[6] = (byte) (status & 0xFF);
+        b[7] = 0;
+        putLong(b, 8, sessionId);
+        putLong(b, 16, Math.max(0L, refreshPeriodNs));
+        return b;
+    }
+
+    public static PrewarmPacket decodePrewarm(byte[] buf, int len) {
+        if (buf == null || len < PREWARM_HEADER_BYTES || buf.length < PREWARM_HEADER_BYTES) return null;
+        if (!isControlMagic(buf, len, MAGIC_PREWARM)) return null;
+        int done = getInt(buf, 4);
+        int total = getInt(buf, 8);
+        int nameLen = getShort(buf, 12) & 0xFFFF;
+        if (nameLen > PREWARM_NAME_MAX_BYTES || PREWARM_HEADER_BYTES + nameLen > len
+                || PREWARM_HEADER_BYTES + nameLen > buf.length) {
+            return null;
+        }
+        String title = nameLen > 0
+                ? new String(Arrays.copyOfRange(buf, PREWARM_HEADER_BYTES, PREWARM_HEADER_BYTES + nameLen),
+                        StandardCharsets.UTF_8)
+                : "";
+        return new PrewarmPacket(Math.max(0, done), Math.max(0, total), title);
+    }
+
+    /** Encodes a 16-byte {@code PNST} diagnostics request packet. */
+    public static byte[] encodeStatsRequest(long nonce) {
+        byte[] b = new byte[STATS_HEADER_BYTES];
+        putInt(b, 0, MAGIC_STATS);
+        putShort(b, 4, STATS_FLAG_REQUEST);
+        putShort(b, 6, 0);
+        putLong(b, 8, nonce);
+        return b;
+    }
+
+    /** Decodes a {@code PNST} diagnostics request packet, or null if malformed. */
+    public static StatsPacket decodeStatsRequest(byte[] buf, int len) {
+        if (buf == null || len < STATS_HEADER_BYTES || buf.length < STATS_HEADER_BYTES) return null;
+        if (!isControlMagic(buf, len, MAGIC_STATS)) return null;
+        int flags = getShort(buf, 4) & 0xFFFF;
+        if (flags != STATS_FLAG_REQUEST) return null;
+        return new StatsPacket(flags, getLong(buf, 8), "");
+    }
+
+    /** Encodes a {@code PNST} diagnostics response packet with UTF-8 boundary-safe truncation. */
+    public static byte[] encodeStatsResponse(long nonce, String jsonPayload) {
+        String safe = truncateUtf8(jsonPayload == null ? "{}" : jsonPayload, STATS_MAX_PAYLOAD_BYTES);
+        byte[] body = safe.getBytes(StandardCharsets.UTF_8);
+        byte[] b = new byte[STATS_HEADER_BYTES + body.length];
+        putInt(b, 0, MAGIC_STATS);
+        putShort(b, 4, STATS_FLAG_RESPONSE);
+        putShort(b, 6, body.length);
+        putLong(b, 8, nonce);
+        if (body.length > 0) {
+            System.arraycopy(body, 0, b, STATS_HEADER_BYTES, body.length);
+        }
+        return b;
+    }
+
+    /** Decodes a {@code PNST} diagnostics response packet, or null if malformed. */
+    public static StatsPacket decodeStatsResponse(byte[] buf, int len) {
+        if (buf == null || len < STATS_HEADER_BYTES || buf.length < STATS_HEADER_BYTES) return null;
+        if (!isControlMagic(buf, len, MAGIC_STATS)) return null;
+        int flags = getShort(buf, 4) & 0xFFFF;
+        if (flags != STATS_FLAG_RESPONSE) return null;
+        int bodyLen = getShort(buf, 6) & 0xFFFF;
+        if (bodyLen > STATS_MAX_PAYLOAD_BYTES || STATS_HEADER_BYTES + bodyLen > len
+                || STATS_HEADER_BYTES + bodyLen > buf.length) {
+            return null;
+        }
+        String json = bodyLen > 0
+                ? new String(Arrays.copyOfRange(buf, STATS_HEADER_BYTES, STATS_HEADER_BYTES + bodyLen),
+                        StandardCharsets.UTF_8)
+                : "";
+        return new StatsPacket(flags, getLong(buf, 8), json);
+    }
+
+    private static String truncateUtf8(String s, int maxBytes) {
+        if (s == null || s.isEmpty() || maxBytes <= 0) return "";
+        int bytes = 0;
+        int i = 0;
+        while (i < s.length()) {
+            int cp = s.codePointAt(i);
+            int n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (bytes + n > maxBytes) break;
+            bytes += n;
+            i += Character.charCount(cp);
+        }
+        return s.substring(0, i);
+    }
+
+    /**
+     * Applies an in-place linear fade-in ramp (0.0 -> 1.0) over stereo 16-bit little-endian PCM
+     * frames in {@code buf[offset .. offset + lenBytes)} to eliminate cold-start clicks.
+     */
+    public static void applyFadeInPcm16(byte[] buf, int offset, int lenBytes) {
+        if (buf == null || offset < 0 || lenBytes < 4 || offset + lenBytes > buf.length) return;
+        int frames = lenBytes / 4;
+        if (frames <= 1) return;
+        double denom = frames - 1;
+        for (int i = 0; i < frames; i++) {
+            double gain = i / denom;
+            int base = offset + i * 4;
+            scaleSampleLe16(buf, base, gain);
+            scaleSampleLe16(buf, base + 2, gain);
+        }
+    }
+
+    private static void scaleSampleLe16(byte[] buf, int pos, double gain) {
+        short s = (short) ((buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8));
+        int scaled = (int) Math.round(s * gain);
+        if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
+        else if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
+        buf[pos] = (byte) (scaled & 0xFF);
+        buf[pos + 1] = (byte) ((scaled >>> 8) & 0xFF);
+    }
+
+    public static boolean shouldShowHudOnLock(HudMode mode) {
+        return mode == HudMode.AUTO || mode == HudMode.ALWAYS;
+    }
+
+    public static boolean shouldAutoHideHud(HudMode mode) {
+        return mode == HudMode.AUTO;
+    }
+
+    public static int getShort(byte[] b, int o) {
+        return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF);
+    }
+
+    public static int getInt(byte[] b, int o) {
+        return ((b[o] & 0xFF) << 24) | ((b[o + 1] & 0xFF) << 16)
+                | ((b[o + 2] & 0xFF) << 8) | (b[o + 3] & 0xFF);
+    }
+
+    public static long getLong(byte[] b, int o) {
+        long v = 0L;
+        for (int i = 0; i < 8; i++) v = (v << 8) | (b[o + i] & 0xFFL);
+        return v;
+    }
+
+    private static void putShort(byte[] b, int o, int v) {
+        b[o] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 1] = (byte) (v & 0xFF);
+    }
+
+    private static void putInt(byte[] b, int o, int v) {
+        b[o] = (byte) ((v >>> 24) & 0xFF);
+        b[o + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[o + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 3] = (byte) (v & 0xFF);
+    }
+
+    private static void putLong(byte[] b, int o, long v) {
+        for (int i = 0; i < 8; i++) b[o + i] = (byte) ((v >>> (56 - 8 * i)) & 0xFF);
+    }
+}

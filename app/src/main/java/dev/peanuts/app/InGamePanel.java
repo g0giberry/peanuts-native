@@ -54,7 +54,8 @@ public final class InGamePanel {
     private static final Handler UI = new Handler(Looper.getMainLooper());
     private static GameMenu menu;
     private static SidePanel panelOf;
-    private static GameMenu.Item backupRow, companionRow, arrangeRow, controllersRow;   // companionRow and arrangeRow, the game's companion on one screen
+    private static GameMenu.Item backupRow, companionRow, arrangeRow, controllersRow, castRow;   // companionRow and arrangeRow, the game's companion on one screen
+    private static GameMenu.Item fromRow; // remembers whether Quick menu or Cast to TV opened the quick menu
     private static boolean fromGame;     // the quick menu was opened from the game menu: B goes back there
     private static boolean padOpened;    // ... with a controller
     private static final java.util.Map<SidePanel, Rail> rails = new java.util.WeakHashMap<>();
@@ -76,6 +77,11 @@ public final class InGamePanel {
         int size = Prefs.panelSize(a);
         int w = menuWidth(a, a.getResources().getDisplayMetrics().widthPixels);
         menu = new GameMenu(a, w, Math.round(PanelLook.rowPx(size, a.getResources().getDisplayMetrics().density) * 0.92f), scale);   // a little under the panel's rows: all six and Stop fit 411 dp (the Thor)
+        menu.onOpened = () -> syncMenuOpen(a);
+        menu.onClosed = () -> syncMenuOpen(a);
+        Runnable prevPanelOpen = panel.onOpen;
+        panel.onOpen = () -> { if (prevPanelOpen != null) prevPanelOpen.run(); syncMenuOpen(a); };
+        panel.onClose = () -> syncMenuOpen(a);
         String id = String.valueOf(a.getIntent().getStringExtra("title_id")), name = a.getIntent().getStringExtra("name");
         menu.game(name, null, dev.peanuts.companion.Companion::startedAt);   // read when the menu opens: Companion.start comes after attach
         List<GameMenu.Item> rows = new ArrayList<>();
@@ -103,6 +109,8 @@ public final class InGamePanel {
             menu.close(() -> dev.peanuts.companion.ArrangeScreens.open(a));
         });
         rows.add(arrangeRow);
+        castRow = new GameMenu.Item("tv", "Cast to TV", true, () -> openCast(a, padOpened));
+        rows.add(castRow);
         quickRow = new GameMenu.Item("panel", "Quick menu", true, () -> quick(a, true, padOpened));
         rows.add(quickRow);
         int qk = dev.peanuts.PeanutsPrefs.quickKey(a);
@@ -227,7 +235,7 @@ public final class InGamePanel {
         if (holdRun != null) UI.removeCallbacks(holdRun);
         if (backRun != null) UI.removeCallbacks(backRun);
         release();
-        menu = null; panelOf = null; backupRow = null; companionRow = null; arrangeRow = null; quickRow = null; menuRows = null; menuStop = null;   // companionRow, arrangeRow
+        menu = null; panelOf = null; backupRow = null; companionRow = null; arrangeRow = null; castRow = null; fromRow = null; quickRow = null; menuRows = null; menuStop = null;   // companionRow, arrangeRow
         rightPanel = null; bottomPanel = null; bottomScreen = null; topDim = null; rightRows = null; gameRows = null; cover = null; version = null;
         fromGame = false; padOpened = false; homeHeld = false; bottomKeys = false; backDown = false; backHeld = false; shownTab = -1; quickKey = -1; layoutMode = -1;
         stickDir = PadPanel.NONE;
@@ -432,6 +440,36 @@ public final class InGamePanel {
         padOpened = pad;
         menu.open(pad);
         if (backupRow != null && !backingUp) new Thread(() -> { String v = lastBackup(a); UI.post(() -> backupRow.value(v, false)); }, "peanuts-menu-backups").start();
+        if (castRow != null && a instanceof GameActivity) {
+            GameActivity ga = (GameActivity) a;
+            castRow.value(ga.isCasting() ? ga.castTargetName() : null, false);
+        }
+    }
+
+    static boolean isMainMenuOpen() {
+        return (menu != null && menu.isOpen())
+                || (panelOf != null && panelOf.isOpen())
+                || (rightPanel != null && rightPanel.isOpen());
+    }
+
+    private static void syncMenuOpen(Activity a) {
+        if (a instanceof GameActivity) ((GameActivity) a).onInGameMenuChanged(isMainMenuOpen());
+    }
+
+    static void openCast(Activity a, boolean pad) {
+        if (oneMode(a)) {
+            openOne(a, false, pad);
+            SidePanel o = one();
+            if (o != null) o.openOn("Display", pad);
+            return;
+        }
+        SidePanel p = panel(a);
+        if (p == null) return;
+        fromGame = true;
+        fromRow = castRow;
+        if (menu != null && menu.isOpen()) menu.close(null);
+        if (one() != null) one().close();
+        p.openOn("Display", pad);
     }
 
     /** The quick menu: from the game menu (it slides out to the left while the quick menu comes in), or on its own */
@@ -439,6 +477,7 @@ public final class InGamePanel {
         SidePanel p = panel(a);
         if (p == null) return;
         fromGame = fromGameMenu;
+        fromRow = fromGameMenu ? quickRow : null;
         if (menu != null && menu.isOpen()) menu.close(null);
         if (one() != null) one().close();
         if (pad) p.padToggle(); else p.open();
@@ -676,15 +715,24 @@ public final class InGamePanel {
         if (scrim != null && scrim != sheet) scrim.animate().alpha(0f).setDuration(Look.CLOSE_MS).setInterpolator(Look.IN).start();
     }
 
+    /** Cancels an open inline "Stop the game?" prompt inside One-menu GameRows before closing the panel. */
+    static boolean consumePanelBack(SidePanel p) {
+        if (p == rightPanel && rightRows != null && rightRows.cancelStop()) return true;
+        if (p == bottomPanel && gameRows != null && gameRows.cancelStop()) return true;
+        return false;
+    }
+
     /** SidePanel.padKey's back key, the header's back button: back to the game menu when that opened the quick menu, else to the game */
     static void panelBack(SidePanel p) {
         if (p == bottomPanel || p == rightPanel) { p.close(); return; }
         boolean back = fromGame;
+        GameMenu.Item restore = fromRow != null ? fromRow : quickRow;
         fromGame = false;
+        fromRow = null;
         p.close();
         if (back && p.getContext() instanceof Activity) {
             openGame((Activity) p.getContext(), padOpened || !p.isInTouchMode());
-            if (menu != null && quickRow != null) menu.at(quickRow);   // back on the row it came from, as a console's menus do
+            if (menu != null && restore != null) menu.at(restore);   // back on the row it came from, as a console's menus do
         }
     }
 
@@ -786,6 +834,10 @@ public final class InGamePanel {
 
     /** A one menu slides in, on Game (onGame) or on the tab shown last; with the controller (pad) the focus on Game's first row or the panel's */
     private static void show(SidePanel p, GameRows g, boolean onGame, boolean pad) {
+        if (castRow != null && p.getContext() instanceof GameActivity) {
+            GameActivity ga = (GameActivity) p.getContext();
+            castRow.value(ga.isCasting() ? ga.castTargetName() : null, false);
+        }
         g.refresh();
         if (pad) p.padToggle(); else p.open();
         Rail r = rails.get(p);
@@ -801,6 +853,9 @@ public final class InGamePanel {
         if (rightPanel == null) {
             rightRows = gameRows(a, () -> rightPanel);
             rightPanel = oneMenu(a, rightRows);
+            Runnable prevRightOpen = rightPanel.onOpen;
+            rightPanel.onOpen = () -> { if (prevRightOpen != null) prevRightOpen.run(); syncMenuOpen(a); };
+            rightPanel.onClose = () -> syncMenuOpen(a);
             ViewGroup root = (ViewGroup) panelOf.getParent();
             root.addView(rightPanel, root.indexOfChild(panelOf) + 1, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }

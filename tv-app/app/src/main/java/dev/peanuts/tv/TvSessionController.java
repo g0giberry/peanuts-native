@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package dev.peanuts.tv;
+
+import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.SystemClock;
+import android.util.Log;
+import android.util.LongSparseArray;
+import android.view.Surface;
+
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import dev.peanuts.tv.TvReceiverPolicy.LatencyPreset;
+import dev.peanuts.tv.TvReceiverPolicy.StreamState;
+
+/**
+ * Headless transport, session-lock, decoder, frame-pacer, and AudioTrack controller for Peanuts TV.
+ * Separated from {@link MainActivity} so UI stays lean ahead of Phase 5 diagnostics and Phase 6a Rust transport.
+ */
+final class TvSessionController {
+    private static final String TAG = "PeanutsTv";
+    static final int DATA_PORT = 5004;
+    static final int CONTROL_PORT = 5005;
+    static final int AUDIO_PORT = 5006;
+
+    private static final int HEADER_BYTES = TvReceiverPolicy.DATA_HEADER_BYTES;
+    private static final int AUDIO_HEADER_BYTES = TvReceiverPolicy.AUDIO_HEADER_BYTES;
+    private static final byte FLAG_CONFIG = 1;
+    private static final byte FLAG_KEYFRAME = 2;
+    private static final byte CODEC_HEVC = 1;
+
+    interface Listener {
+        void onBeaconState(boolean active, String displayName);
+        void onStateChanged(StreamState state);
+        void onPrewarmProgress(int done, int total, String gameTitle);
+        void onVideoLocked();
+        void onPausedCountdown(int remainSec, String sender);
+        void onHudStats(String hudText);
+        void onResetToIdle();
+    }
+
+    private final Context app;
+    private final Listener listener;
+    private final ExecutorService bgExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "pn-tv-reset");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private volatile LatencyPreset latencyPreset;
+    private final TvFramePacer framePacer;
+
+    private volatile Surface surface;
+    private volatile boolean running;
+    private volatile StreamState streamState = StreamState.IDLE;
+    private volatile int sessionEpoch;
+    private volatile long activeSessionId;
+    private volatile long lastVideoPacketMs;
+    private volatile long lastPrewarmMs;
+    private volatile InetAddress lastSenderAddr;
+    private volatile String lastSender = "none";
+
+    private TvCastBeacon beacon;
+    private WifiManager.WifiLock wifiLock;
+    private Thread rxThread;
+    private Thread ctlThread;
+    private Thread audThread;
+    private Thread drainThread;
+    private DatagramSocket rxSocket;
+    private DatagramSocket ctlSocket;
+    private DatagramSocket audSocket;
+
+    // Dedicated lifecycle lock (never synchronize on Activity.this)
+    private final Object resetLock = new Object();
+
+    // Audio state guarded by audioLock (leaf lock; never acquire statsLock inside)
+    private final Object audioLock = new Object();
+    private AudioTrack audioTrack;
+    private int audioRate;
+    private String audioPresetKey = "";
+    private boolean audioPlaying;
+    private int audioPrefillPkts;
+    private boolean audioFadeInNeeded = true;
+    private long lastAudioPktMs;
+
+    // Decoder state guarded by codecLock
+    private final Object codecLock = new Object();
+    private MediaCodec codec;
+    private int activeCodecId = -1;
+    private byte[] cachedConfig;
+    private int videoW = 1920;
+    private int videoH = 1080;
+
+    // Telemetry guarded by statsLock
+    private final LongSparseArray<Long> submitTimesNs = new LongSparseArray<>();
+    private final Object statsLock = new Object();
+    private long winStartNs;
+    private int winPresented;
+    private int winSuperseded;
+    private long winBytes;
+    private long winDrops;
+    private long winDecodeSumNs;
+    private long winDecodeMinNs = Long.MAX_VALUE;
+    private long winDecodeMaxNs;
+    private long winAudPkts;
+    private long winAudBytes;
+    private long winAudDrops;
+    private long lastIdrReqMs;
+    private boolean presentedInEpoch;
+
+    private volatile long vsyncPhaseNs;
+    private volatile long vsyncPeriodNs = TvFramePacer.DEFAULT_VSYNC_PERIOD_NS;
+    private volatile long lastSentRefreshNs;
+    private volatile long lastRefreshSendMs;
+
+    // Non-PII diagnostics snapshot for PNST replies
+    private volatile String decoderName = "";
+    private volatile boolean decoderHw;
+    private volatile boolean decoderLowLatency;
+    private volatile int decoderOpRate;
+    private volatile double lastWinFps;
+    private volatile double lastWinDecodeMs;
+    private volatile double lastWinMbps;
+    private volatile long totalDrops;
+    private volatile long totalSuperseded;
+    private volatile long totalSlips;
+    private volatile long totalAudDrops;
+    private volatile int lastAudUnderruns;
+    private volatile int lastAudPerfMode = -1;
+    private volatile String decoderColorSummary = "";
+    private volatile String lastError = "";
+    private volatile String displayModeSummary = "";
+    private volatile String probedDecoderName;
+    private volatile boolean probedDecoderHw;
+
+    TvSessionController(Context context, LatencyPreset initialPreset, Listener listener) {
+        this.app = context.getApplicationContext();
+        this.latencyPreset = initialPreset;
+        this.framePacer = new TvFramePacer(initialPreset.videoCushionMs);
+        this.listener = listener;
+    }
+
+    StreamState state() { return streamState; }
+    String lastSender() { return lastSender; }
+    boolean isRunning() { return running; }
+
+    void setLatencyPreset(LatencyPreset preset) {
+        this.latencyPreset = preset;
+        this.framePacer.setCushionMs(preset.videoCushionMs);
+    }
+
+    void updateDisplaySummary(String summary) {
+        this.displayModeSummary = summary == null ? "" : summary;
+    }
+
+    void updateVsync(long frameTimeNanos, float refreshHz) {
+        vsyncPhaseNs = frameTimeNanos;
+        if (refreshHz >= 20f && refreshHz <= 240f) {
+            vsyncPeriodNs = Math.round(1_000_000_000.0 / refreshHz);
+        }
+    }
+
+    void setSurface(Surface s) {
+        this.surface = s;
+    }
+
+    void start() {
+        stop();
+        running = true;
+        winStartNs = SystemClock.elapsedRealtimeNanos();
+        beacon = new TvCastBeacon(app, DATA_PORT, CONTROL_PORT, AUDIO_PORT, 1920, 1080, 60, "h264",
+                (active, displayName, serviceName) -> listener.onBeaconState(active, displayName));
+        beacon.start();
+
+        rxThread = new Thread(this::receiveLoop, "pn-tv-rx");
+        rxThread.start();
+        ctlThread = new Thread(this::controlReceiveLoop, "pn-tv-ctl");
+        ctlThread.start();
+        audThread = new Thread(this::audioReceiveLoop, "pn-tv-aud");
+        audThread.start();
+    }
+
+    void stop() {
+        running = false;
+        releaseWifiLock();
+        if (beacon != null) {
+            beacon.stop();
+            beacon = null;
+        }
+        if (rxSocket != null) { rxSocket.close(); rxSocket = null; }
+        if (ctlSocket != null) { ctlSocket.close(); ctlSocket = null; }
+        if (audSocket != null) { audSocket.close(); audSocket = null; }
+        joinQuietly(rxThread); rxThread = null;
+        joinQuietly(ctlThread); ctlThread = null;
+        joinQuietly(audThread); audThread = null;
+        stopAudioTrack();
+        stopDecoder();
+    }
+
+    void shutdown() {
+        stop();
+        bgExec.shutdownNow();
+    }
+
+    void requestIdrNow() {
+        InetAddress sender = lastSenderAddr;
+        if (sender != null) bgExec.execute(() -> requestIdr(sender));
+    }
+
+    void disconnectToIdle(String reason) {
+        InetAddress sender = lastSenderAddr;
+        if (sender != null) sendDisconnectBurst(sender);
+        bgExec.execute(() -> resetToIdle(reason));
+    }
+
+    void evaluateWatchdogTick() {
+        if (!running) return;
+        StreamState cur = streamState;
+        if (cur == StreamState.IDLE) return;
+        long nowMs = SystemClock.elapsedRealtime();
+        if (cur == StreamState.PREPARING) {
+            StreamState next = TvReceiverPolicy.evaluatePreparingTimeout(nowMs, lastPrewarmMs);
+            if (next == StreamState.IDLE) {
+                Log.i(TAG, "preparing timeout; returning to idle");
+                bgExec.execute(() -> resetToIdle("preparing-timeout"));
+            }
+            return;
+        }
+        long lastMs = lastVideoPacketMs;
+        StreamState next = TvReceiverPolicy.evaluateWatchdog(cur, nowMs, lastMs);
+        if (next == StreamState.PAUSED_WAIT) {
+            if (cur != StreamState.PAUSED_WAIT) {
+                setState(StreamState.PAUSED_WAIT);
+            }
+            long remainMs = Math.max(0L, TvReceiverPolicy.STREAM_IDLE_TIMEOUT_MS - (nowMs - lastMs));
+            listener.onPausedCountdown((int) Math.ceil(remainMs / 1000.0), lastSender);
+        } else if (next == StreamState.IDLE) {
+            Log.i(TAG, "stream idle timeout; returning to idle");
+            bgExec.execute(() -> resetToIdle("idle-timeout"));
+        }
+    }
+
+    private void setState(StreamState next) {
+        if (streamState == next) return;
+        streamState = next;
+        listener.onStateChanged(next);
+    }
+
+    void resetToIdle(String reason) {
+        synchronized (resetLock) {
+            if (streamState == StreamState.IDLE && codec == null && audioTrack == null && activeSessionId == 0L) {
+                return;
+            }
+            Log.i(TAG, "resetToIdle (" + reason + ", sender=" + lastSender + ")");
+            sessionEpoch++;
+            streamState = StreamState.IDLE;
+            activeSessionId = 0L;
+            lastSenderAddr = null;
+            lastSender = "none";
+            lastVideoPacketMs = 0L;
+            lastPrewarmMs = 0L;
+            cachedConfig = null;
+            presentedInEpoch = false;
+
+            releaseWifiLock();
+            if (beacon != null) beacon.setBusy(false);
+            stopAudioTrack();
+            stopDecoder();
+            framePacer.reset();
+            lastSentRefreshNs = 0L;
+            lastRefreshSendMs = 0L;
+            lastWinFps = 0.0;
+            lastWinDecodeMs = 0.0;
+            lastWinMbps = 0.0;
+            totalDrops = 0L;
+            totalSuperseded = 0L;
+            totalSlips = 0L;
+            totalAudDrops = 0L;
+            lastAudUnderruns = 0;
+            lastAudPerfMode = -1;
+            decoderColorSummary = "";
+
+            synchronized (statsLock) {
+                submitTimesNs.clear();
+                winStartNs = SystemClock.elapsedRealtimeNanos();
+                winPresented = 0;
+                winSuperseded = 0;
+                winBytes = 0;
+                winDrops = 0;
+                winDecodeSumNs = 0;
+                winDecodeMinNs = Long.MAX_VALUE;
+                winDecodeMaxNs = 0;
+                winAudPkts = 0;
+                winAudBytes = 0;
+                winAudDrops = 0;
+            }
+        }
+        listener.onResetToIdle();
+    }
+
+    private void controlReceiveLoop() {
+        try {
+            ctlSocket = new DatagramSocket(CONTROL_PORT);
+            setSocketTos(ctlSocket);
+            Log.i(TAG, "control listening on UDP " + localIpv4() + ":" + CONTROL_PORT);
+            byte[] buf = new byte[256];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            while (running) {
+                ctlSocket.receive(pkt);
+                int len = pkt.getLength();
+                InetAddress from = pkt.getAddress();
+
+                TvReceiverPolicy.HelloPacket hello = TvReceiverPolicy.decodeHello(buf, len);
+                if (hello != null) {
+                    handleHello(from, pkt.getPort(), hello);
+                    continue;
+                }
+
+                TvReceiverPolicy.PrewarmPacket pr = TvReceiverPolicy.decodePrewarm(buf, len);
+                if (pr != null) {
+                    handlePrewarm(from, pr);
+                    continue;
+                }
+
+                TvReceiverPolicy.StatsPacket statsReq = TvReceiverPolicy.decodeStatsRequest(buf, len);
+                if (statsReq != null) {
+                    handleStatsRequest(from, pkt.getPort(), statsReq);
+                    continue;
+                }
+
+                if (TvReceiverPolicy.isControlMagic(buf, len, TvReceiverPolicy.MAGIC_DISCONNECT)) {
+                    InetAddress expected = lastSenderAddr;
+                    if (streamState != StreamState.IDLE
+                            && (expected == null || from.equals(expected))) {
+                        Log.i(TAG, "received PNDC disconnect from " + from.getHostAddress());
+                        resetToIdle("handheld-disconnect");
+                    }
+                }
+            }
+        } catch (IOException e) {
+            if (running) Log.w(TAG, "controlReceiveLoop stopped: " + e.getMessage());
+        }
+    }
+
+    private void handleHello(InetAddress from, int fromPort, TvReceiverPolicy.HelloPacket hello) {
+        boolean probeOnly = (hello.flags & TvReceiverPolicy.HELLO_FLAG_PROBE) != 0;
+        int status;
+        if (hello.version != TvReceiverPolicy.PROTOCOL_VERSION) {
+            status = TvReceiverPolicy.HELLO_STATUS_VERSION_MISMATCH;
+            if (!probeOnly) {
+                Log.i(TAG, "PNHE version mismatch v=" + hello.version + " from " + from.getHostAddress());
+            }
+        } else {
+            InetAddress owner = lastSenderAddr;
+            boolean occupiedByOther = (streamState != StreamState.IDLE)
+                    && owner != null && !owner.equals(from)
+                    && (activeSessionId == 0L || activeSessionId != hello.sessionId);
+            if (occupiedByOther) {
+                status = TvReceiverPolicy.HELLO_STATUS_BUSY;
+                if (!probeOnly) {
+                    Log.i(TAG, "PNHE rejected (busy) from " + from.getHostAddress()
+                            + " (active=" + owner.getHostAddress() + ")");
+                }
+            } else {
+                status = TvReceiverPolicy.HELLO_STATUS_OK;
+                if (!probeOnly) {
+                    activeSessionId = hello.sessionId;
+                    lastSenderAddr = from;
+                    lastSender = from.getHostAddress();
+                    lastPrewarmMs = SystemClock.elapsedRealtime();
+                    acquireWifiLock();
+                    if (beacon != null) beacon.setBusy(true);
+                    Log.i(TAG, "PNHE accepted sid=" + Long.toHexString(hello.sessionId)
+                            + " from " + from.getHostAddress());
+                }
+            }
+        }
+        byte[] reply = TvReceiverPolicy.encodeHelloOk(
+                TvReceiverPolicy.PROTOCOL_VERSION, status, hello.sessionId, vsyncPeriodNs);
+        try {
+            DatagramSocket s = ctlSocket;
+            if (s != null && !s.isClosed()) {
+                s.send(new DatagramPacket(reply, reply.length, from, fromPort));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void handleStatsRequest(InetAddress from, int fromPort, TvReceiverPolicy.StatsPacket req) {
+        String json = buildStatsJson();
+        byte[] reply = TvReceiverPolicy.encodeStatsResponse(req.nonce, json);
+        try {
+            DatagramSocket s = ctlSocket;
+            if (s != null && !s.isClosed()) {
+                s.send(new DatagramPacket(reply, reply.length, from, fromPort));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private String buildStatsJson() {
+        String decName = decoderName;
+        boolean decHw = decoderHw;
+        if (decName == null || decName.isEmpty()) {
+            ensureProbedDecoder();
+            decName = probedDecoderName == null ? "" : probedDecoderName;
+            decHw = probedDecoderHw;
+        }
+        String tvBuild = "v" + BuildConfig.VERSION_NAME
+                + " (" + BuildConfig.TV_BRANCH + "@" + BuildConfig.TV_COMMIT + ")";
+        String tvPacer = String.format(Locale.ROOT,
+                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f",
+                streamState.name().toLowerCase(Locale.ROOT),
+                latencyPreset.key,
+                framePacer.stepVsyncs(),
+                Math.max(0L, totalSuperseded),
+                Math.max(0L, totalSlips),
+                Math.max(0.0, lastWinMbps));
+        String tvAudio = "perf=" + lastAudPerfMode
+                + " adrop=" + Math.max(0L, totalAudDrops)
+                + " under=" + Math.max(0, lastAudUnderruns);
+        StringBuilder sb = new StringBuilder(512);
+        sb.append('{');
+        appendJsonStr(sb, "tv_build", tvBuild, true);
+        sb.append("\"protocol_v\":").append(BuildConfig.PROTOCOL_VERSION).append(',');
+        appendJsonStr(sb, "tv_soc", resolveTvSoc(), true);
+        appendJsonStr(sb, "tv_abi", resolvePrimaryAbi(), true);
+        appendJsonStr(sb, "tv_net", resolveNetTransport(app), true);
+        appendJsonStr(sb, "tv_display", displayModeSummary, true);
+        appendJsonStr(sb, "decoder", decName, true);
+        sb.append("\"decoder_hw\":").append(decHw ? "true" : "false").append(',');
+        sb.append("\"tv_low_latency\":").append(decoderLowLatency ? "true" : "false").append(',');
+        sb.append("\"tv_op_rate\":").append(decoderOpRate).append(',');
+        appendJsonStr(sb, "tv_color", decoderColorSummary, true);
+        sb.append("\"tv_fps\":").append(String.format(Locale.ROOT, "%.1f", lastWinFps)).append(',');
+        sb.append("\"decode_ms\":").append(String.format(Locale.ROOT, "%.2f", lastWinDecodeMs)).append(',');
+        sb.append("\"drops\":").append(Math.max(0L, totalDrops)).append(',');
+        appendJsonStr(sb, "tv_pacer", tvPacer, true);
+        sb.append("\"audio_underruns\":").append(Math.max(0, lastAudUnderruns)).append(',');
+        appendJsonStr(sb, "tv_audio", tvAudio, true);
+        appendJsonStr(sb, "tv_last_error", lastError, false);
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private void ensureProbedDecoder() {
+        if (probedDecoderName != null) return;
+        String found = "";
+        boolean hw = false;
+        try {
+            MediaCodecInfo[] infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            for (MediaCodecInfo info : infos) {
+                if (info.isEncoder()) continue;
+                for (String t : info.getSupportedTypes()) {
+                    if (MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(t)) {
+                        boolean isHw = info.isHardwareAccelerated();
+                        if (found.isEmpty() || (isHw && !hw)) {
+                            found = info.getName();
+                            hw = isHw;
+                        }
+                        if (hw) break;
+                    }
+                }
+                if (hw) break;
+            }
+        } catch (RuntimeException ignored) {}
+        probedDecoderName = found;
+        probedDecoderHw = hw;
+    }
+
+    private static String resolveTvSoc() {
+        String chip = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE;
+        if (chip == null || chip.isEmpty() || "unknown".equalsIgnoreCase(chip)) {
+            chip = Build.HARDWARE == null ? "unknown" : Build.HARDWARE;
+        }
+        String mfg = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.trim();
+        String model = Build.MODEL == null ? "" : Build.MODEL.trim();
+        return (mfg + " " + model + " / " + chip + " (API " + Build.VERSION.SDK_INT + ")").trim();
+    }
+
+    private static String resolvePrimaryAbi() {
+        String[] abis = Build.SUPPORTED_ABIS;
+        return (abis != null && abis.length > 0 && abis[0] != null) ? abis[0] : "unknown";
+    }
+
+    private static String resolveNetTransport(Context c) {
+        try {
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            if (cm == null) return "unknown";
+            Network net = cm.getActiveNetwork();
+            if (net == null) return "none";
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps == null) return "unknown";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+            return "other";
+        } catch (RuntimeException ignored) {
+            return "unknown";
+        }
+    }
+
+    private static String formatColorSummary(MediaFormat fmt) {
+        if (fmt == null) return "";
+        int std = fmt.containsKey(MediaFormat.KEY_COLOR_STANDARD) ? fmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) : -1;
+        int rng = fmt.containsKey(MediaFormat.KEY_COLOR_RANGE) ? fmt.getInteger(MediaFormat.KEY_COLOR_RANGE) : -1;
+        int xfer = fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER) ? fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) : -1;
+        if (std < 0 && rng < 0 && xfer < 0) return "";
+        return "std=" + std + " rng=" + rng + " xfer=" + xfer;
+    }
+
+    private static void appendJsonStr(StringBuilder sb, String key, String value, boolean comma) {
+        sb.append('"').append(key).append("\":\"").append(escapeJson(value)).append('"');
+        if (comma) sb.append(',');
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(s.length() + 4);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') out.append('\\').append(c);
+            else if (c < 0x20) out.append(' ');
+            else out.append(c);
+        }
+        return out.toString();
+    }
+
+    private void handlePrewarm(InetAddress from, TvReceiverPolicy.PrewarmPacket pr) {
+        InetAddress owner = lastSenderAddr;
+        if (streamState != StreamState.IDLE && owner != null && !owner.equals(from)) {
+            return;
+        }
+        lastSenderAddr = from;
+        lastSender = from.getHostAddress();
+        lastPrewarmMs = SystemClock.elapsedRealtime();
+        acquireWifiLock();
+        if (beacon != null) beacon.setBusy(true);
+        if (streamState != StreamState.PREPARING) {
+            presentedInEpoch = false;
+            setState(StreamState.PREPARING);
+        }
+        listener.onPrewarmProgress(pr.done, pr.total, pr.title);
+    }
+
+    private void sendDisconnectBurst(InetAddress target) {
+        if (target == null) return;
+        byte[] payload = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_DISCONNECT);
+        Thread t = new Thread(() -> {
+            try (DatagramSocket s = new DatagramSocket()) {
+                setSocketTos(s);
+                for (int i = 0; i < TvReceiverPolicy.DISCONNECT_BURST_COUNT; i++) {
+                    s.send(new DatagramPacket(payload, payload.length, target, CONTROL_PORT));
+                    if (i + 1 < TvReceiverPolicy.DISCONNECT_BURST_COUNT) {
+                        try { Thread.sleep(TvReceiverPolicy.DISCONNECT_BURST_SPACING_MS); } catch (InterruptedException ignored) { break; }
+                    }
+                }
+                Log.i(TAG, "sent PNDC disconnect burst to " + target.getHostAddress() + ":" + CONTROL_PORT);
+            } catch (IOException e) {
+                Log.w(TAG, "PNDC disconnect burst failed: " + e.getMessage());
+            }
+        }, "pn-tv-dc");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void audioReceiveLoop() {
+        try {
+            audSocket = new DatagramSocket(AUDIO_PORT);
+            audSocket.setReceiveBufferSize(256 * 1024);
+            audSocket.setSoTimeout(100);
+            setSocketTos(audSocket);
+            Log.i(TAG, "audio listening on UDP " + localIpv4() + ":" + AUDIO_PORT);
+            byte[] buf = new byte[2048];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            while (running) {
+                try {
+                    audSocket.receive(pkt);
+                } catch (SocketTimeoutException timeout) {
+                    synchronized (audioLock) {
+                        if (audioTrack != null && audioPlaying
+                                && SystemClock.elapsedRealtime() - lastAudioPktMs >= TvReceiverPolicy.AUDIO_SILENCE_PAUSE_MS) {
+                            try {
+                                audioTrack.setVolume(0f);
+                                audioTrack.pause();
+                                audioTrack.flush();
+                            } catch (RuntimeException ignored) {}
+                            audioPlaying = false;
+                            audioPrefillPkts = 0;
+                            audioFadeInNeeded = true;
+                        }
+                    }
+                    continue;
+                }
+                int len = pkt.getLength();
+                if (len <= AUDIO_HEADER_BYTES) continue;
+                if (TvReceiverPolicy.getInt(buf, 0) != TvReceiverPolicy.MAGIC_AUDIO) continue;
+                if (streamState == StreamState.IDLE || streamState == StreamState.PREPARING) continue;
+                InetAddress owner = lastSenderAddr;
+                if (owner != null && !owner.equals(pkt.getAddress())) continue;
+                int rate = TvReceiverPolicy.getInt(buf, 8);
+                int ch = buf[12] & 0xFF;
+                int pcmBytes = len - AUDIO_HEADER_BYTES;
+                if (rate <= 0 || ch != 2 || pcmBytes <= 0) continue;
+
+                LatencyPreset preset = latencyPreset;
+                boolean wroteAudio = false;
+                int written = 0;
+                synchronized (audioLock) {
+                    AudioTrack at = ensureAudioTrackLocked(rate, preset);
+                    if (at != null) {
+                        lastAudioPktMs = SystemClock.elapsedRealtime();
+                        if (!audioPlaying && audioPrefillPkts == 0 && audioFadeInNeeded) {
+                            TvReceiverPolicy.applyFadeInPcm16(buf, AUDIO_HEADER_BYTES, pcmBytes);
+                            audioFadeInNeeded = false;
+                            try { at.setVolume(1.0f); } catch (RuntimeException ignored) {}
+                        }
+                        written = at.write(buf, AUDIO_HEADER_BYTES, pcmBytes, AudioTrack.WRITE_NON_BLOCKING);
+                        if (!audioPlaying) {
+                            audioPrefillPkts++;
+                            if (audioPrefillPkts >= preset.prefillPkts) {
+                                try { at.play(); audioPlaying = true; } catch (RuntimeException ignored) {}
+                            }
+                        }
+                        wroteAudio = true;
+                    }
+                }
+                if (wroteAudio) {
+                    synchronized (statsLock) {
+                        winAudPkts++;
+                        winAudBytes += pcmBytes;
+                        if (written < pcmBytes) winAudDrops++;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            if (running) Log.w(TAG, "audioReceiveLoop stopped: " + e.getMessage());
+        }
+    }
+
+    private AudioTrack ensureAudioTrackLocked(int rate, LatencyPreset preset) {
+        if (audioTrack != null && audioRate == rate && preset.key.equals(audioPresetKey)) {
+            return audioTrack;
+        }
+        releaseAudioTrackLocked();
+        try {
+            int minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            int targetBuf = Math.max(minBuf, (rate * 4 * preset.bufferMs) / 1000);
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build();
+            AudioTrack at = new AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(targetBuf)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build();
+            audioTrack = at;
+            audioRate = rate;
+            audioPresetKey = preset.key;
+            audioPlaying = false;
+            audioPrefillPkts = 0;
+            audioFadeInNeeded = true;
+            lastAudPerfMode = at.getPerformanceMode();
+            Log.i(TAG, "AudioTrack ready (" + preset.label + ", prefill " + (preset.prefillPkts * 5) + "ms): "
+                    + rate + "Hz stereo, buf=" + targetBuf + "B (" + (targetBuf * 1000 / (rate * 4))
+                    + "ms), perf=" + at.getPerformanceMode());
+            return at;
+        } catch (RuntimeException e) {
+            lastError = "AudioTrack init failed";
+            Log.e(TAG, "AudioTrack init failed: " + e.getMessage(), e);
+            return null;
+        }
+    }
+
+    private void stopAudioTrack() {
+        synchronized (audioLock) {
+            releaseAudioTrackLocked();
+        }
+    }
+
+    private void releaseAudioTrackLocked() {
+        AudioTrack at = audioTrack;
+        audioTrack = null;
+        audioRate = 0;
+        audioPresetKey = "";
+        audioPlaying = false;
+        audioPrefillPkts = 0;
+        audioFadeInNeeded = true;
+        lastAudPerfMode = -1;
+        if (at != null) {
+            try { at.setVolume(0f); } catch (RuntimeException ignored) {}
+            try { at.pause(); at.flush(); at.stop(); } catch (RuntimeException ignored) {}
+            try { at.release(); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    private void receiveLoop() {
+        try {
+            rxSocket = new DatagramSocket(DATA_PORT);
+            rxSocket.setReceiveBufferSize(4 * 1024 * 1024);
+            setSocketTos(rxSocket);
+            Log.i(TAG, "listening on UDP " + localIpv4() + ":" + DATA_PORT);
+
+            byte[] buf = new byte[2048];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+
+            int prevEpoch = sessionEpoch;
+            int curFrameId = -1;
+            int lastFedFrameId = -1;
+            boolean waitingForIdr = false;
+            int curFragCnt = 0;
+            int curRecvCnt = 0;
+            byte curFlags = 0;
+            byte curCodec = 0;
+            long curPtsUs = 0;
+            byte[][] fragPool = new byte[128][];
+            int[] fragLens = new int[128];
+            int[] fragStamp = new int[128];
+            int reasmStamp = 1;
+            byte[] assembled = new byte[512 * 1024];
+
+            while (running) {
+                rxSocket.receive(pkt);
+                int len = pkt.getLength();
+                if (len <= HEADER_BYTES) continue;
+                if (TvReceiverPolicy.getInt(buf, 0) != TvReceiverPolicy.MAGIC_DATA) continue;
+
+                int localEpoch = sessionEpoch;
+                if (localEpoch != prevEpoch) {
+                    prevEpoch = localEpoch;
+                    curFrameId = -1;
+                    lastFedFrameId = -1;
+                    waitingForIdr = false;
+                }
+
+                InetAddress sender = pkt.getAddress();
+                InetAddress owner = lastSenderAddr;
+                if (streamState != StreamState.IDLE && owner != null && !owner.equals(sender)) {
+                    continue;
+                }
+
+                int frameId = TvReceiverPolicy.getInt(buf, 4);
+                int fragIdx = TvReceiverPolicy.getShort(buf, 8) & 0xFFFF;
+                int fragCnt = TvReceiverPolicy.getShort(buf, 10) & 0xFFFF;
+                byte flags = buf[12];
+                byte codecId = buf[13];
+                long ptsUs = TvReceiverPolicy.getLong(buf, 16);
+                int payloadLen = len - HEADER_BYTES;
+                if (fragCnt == 0 || fragIdx >= fragCnt) continue;
+
+                lastSenderAddr = sender;
+                lastSender = sender.getHostAddress();
+                maybeSendRefreshPeriod(sender);
+
+                // FLAG_CONFIG (frameId == 0) must NOT arm the 2 s / 12 s video watchdog during cold shader prewarm.
+                if (frameId == 0 && (flags & FLAG_CONFIG) != 0) {
+                    if (streamState == StreamState.IDLE) {
+                        acquireWifiLock();
+                        if (beacon != null) beacon.setBusy(true);
+                        lastPrewarmMs = SystemClock.elapsedRealtime();
+                        setState(StreamState.PREPARING);
+                    }
+                    if (fragCnt == 1) {
+                        byte[] cfg = new byte[payloadLen];
+                        System.arraycopy(buf, HEADER_BYTES, cfg, 0, payloadLen);
+                        cachedConfig = cfg;
+                        Log.i(TAG, "received CODEC_CONFIG (" + cfg.length + "B, codec=" + codecId + ") hex=" + hexHead(cfg, 16));
+                        boolean had = activeCodecId == codecId && codec != null;
+                        if (ensureDecoder(codecId, cfg, localEpoch) && !had) {
+                            requestIdr(sender);
+                        }
+                    }
+                    continue;
+                }
+
+                lastVideoPacketMs = SystemClock.elapsedRealtime();
+                boolean wasPaused = streamState == StreamState.PAUSED_WAIT;
+                if (streamState != StreamState.STREAMING) {
+                    acquireWifiLock();
+                    if (beacon != null) beacon.setBusy(true);
+                    setState(StreamState.STREAMING);
+                }
+
+                if (wasPaused && (flags & FLAG_KEYFRAME) == 0) {
+                    requestIdr(sender);
+                }
+
+                if (frameId != curFrameId) {
+                    if (curFrameId >= 0 && curRecvCnt < curFragCnt) {
+                        synchronized (statsLock) { winDrops++; }
+                        waitingForIdr = true;
+                        requestIdr(sender);
+                    }
+                    if (curFrameId >= 0 && frameId < curFrameId && (curFrameId - frameId) < 1000) {
+                        continue;
+                    }
+                    curFrameId = frameId;
+                    curFragCnt = fragCnt;
+                    curRecvCnt = 0;
+                    curFlags = flags;
+                    curCodec = codecId;
+                    curPtsUs = ptsUs;
+                    reasmStamp++;
+                    if (reasmStamp == 0) {
+                        Arrays.fill(fragStamp, 0);
+                        reasmStamp = 1;
+                    }
+                    if (fragCnt > fragPool.length) {
+                        int nextLen = Math.max(fragCnt, fragPool.length * 2);
+                        fragPool = Arrays.copyOf(fragPool, nextLen);
+                        fragLens = Arrays.copyOf(fragLens, nextLen);
+                        fragStamp = Arrays.copyOf(fragStamp, nextLen);
+                    }
+                }
+
+                if (fragStamp[fragIdx] != reasmStamp) {
+                    byte[] slot = fragPool[fragIdx];
+                    if (slot == null || slot.length < payloadLen) {
+                        slot = new byte[Math.max(2048, payloadLen)];
+                        fragPool[fragIdx] = slot;
+                    }
+                    System.arraycopy(buf, HEADER_BYTES, slot, 0, payloadLen);
+                    fragLens[fragIdx] = payloadLen;
+                    fragStamp[fragIdx] = reasmStamp;
+                    curRecvCnt++;
+
+                    if (curRecvCnt == curFragCnt) {
+                        int totalLen = 0;
+                        for (int i = 0; i < curFragCnt; i++) {
+                            if (fragStamp[i] == reasmStamp) totalLen += fragLens[i];
+                        }
+                        if (totalLen > assembled.length) {
+                            assembled = new byte[Math.max(totalLen, assembled.length * 2)];
+                        }
+                        int off = 0;
+                        for (int i = 0; i < curFragCnt; i++) {
+                            if (fragStamp[i] == reasmStamp) {
+                                int n = fragLens[i];
+                                System.arraycopy(fragPool[i], 0, assembled, off, n);
+                                off += n;
+                            }
+                        }
+                        synchronized (statsLock) { winBytes += totalLen; }
+                        boolean isKey = (curFlags & FLAG_KEYFRAME) != 0;
+                        if (!isKey && TvReceiverPolicy.hasFrameGap(lastFedFrameId, curFrameId)) {
+                            synchronized (statsLock) { winDrops++; }
+                            waitingForIdr = true;
+                        }
+                        if (waitingForIdr) {
+                            if (isKey) {
+                                waitingForIdr = false;
+                            } else {
+                                requestIdr(sender);
+                                curFrameId = -1;
+                                continue;
+                            }
+                        }
+                        boolean hasDecoder;
+                        synchronized (codecLock) {
+                            hasDecoder = (localEpoch == sessionEpoch && codec != null && activeCodecId == curCodec);
+                        }
+                        byte[] seed = hasDecoder ? null : (isKey ? Arrays.copyOf(assembled, totalLen) : cachedConfig);
+                        if (!ensureDecoder(curCodec, seed, localEpoch)) {
+                            if (!isKey) requestIdr(sender);
+                        } else {
+                            lastFedFrameId = curFrameId;
+                            feedDecoder(assembled, totalLen, curPtsUs, isKey);
+                        }
+                        curFrameId = -1;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            if (running) Log.w(TAG, "receive loop stopped: " + e.getMessage());
+        }
+    }
+
+    private boolean ensureDecoder(int codecId, byte[] seedData, int epoch) {
+        Surface s = surface;
+        if (s == null || !s.isValid()) return false;
+        synchronized (codecLock) {
+            if (epoch != sessionEpoch) return false;
+            if (codec != null && activeCodecId == codecId) return true;
+            if (seedData == null || seedData.length == 0) return false;
+            stopDecoderLocked();
+            String mime = codecId == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+            int[] operatingRates = {Short.MAX_VALUE, 120, 0};
+            for (int opRate : operatingRates) {
+                MediaCodec mc = null;
+                try {
+                    mc = MediaCodec.createDecoderByType(mime);
+                    MediaFormat fmt = MediaFormat.createVideoFormat(mime, 1920, 1080);
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1920 * 1080);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+                    fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                    if (codecId != CODEC_HEVC) {
+                        TvH264Csd csd = TvH264Csd.extract(seedData);
+                        if (csd != null && csd.csd0 != null) {
+                            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd.csd0));
+                            if (csd.csd1 != null) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd.csd1));
+                        }
+                    } else {
+                        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(seedData));
+                    }
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                    }
+                    if (opRate > 0) {
+                        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, opRate);
+                    }
+                    try { fmt.setInteger("vendor.low-latency.enable", 1); } catch (RuntimeException ignored) {}
+                    try { fmt.setInteger("nv-low-latency", 1); } catch (RuntimeException ignored) {}
+                    mc.configure(fmt, s, null, 0);
+                    mc.start();
+                    codec = mc;
+                    activeCodecId = codecId;
+                    decoderName = mc.getName();
+                    decoderHw = mc.getCodecInfo().isHardwareAccelerated();
+                    decoderLowLatency = (Build.VERSION.SDK_INT >= 30);
+                    decoderOpRate = opRate;
+                    lastError = "";
+                    MediaFormat outFmt = mc.getOutputFormat();
+                    decoderColorSummary = formatColorSummary(outFmt);
+                    presentedInEpoch = false;
+                    framePacer.reset();
+                    final int myEpoch = epoch;
+                    Log.i(TAG, "decoder started: " + mc.getName() + " mime=" + mime
+                            + " hw=" + decoderHw + " opRate=" + opRate + " outFmt=" + outFmt);
+                    drainThread = new Thread(() -> drainLoop(myEpoch), "pn-tv-drain");
+                    drainThread.start();
+                    return true;
+                } catch (IOException | RuntimeException e) {
+                    lastError = "decoder init failed (opRate=" + opRate + ")";
+                    Log.w(TAG, "decoder init attempt failed (mime=" + mime + ", opRate=" + opRate + "): " + e.getMessage());
+                    if (mc != null) {
+                        try { mc.release(); } catch (RuntimeException ignored) {}
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    private void feedDecoder(byte[] data, int len, long ptsUs, boolean isKey) {
+        MediaCodec mc;
+        synchronized (codecLock) { mc = codec; }
+        if (mc == null) return;
+        try {
+            int inIdx = mc.dequeueInputBuffer(5_000);
+            if (inIdx < 0) {
+                synchronized (statsLock) { winDrops++; }
+                return;
+            }
+            ByteBuffer inBuf = mc.getInputBuffer(inIdx);
+            if (inBuf == null || inBuf.capacity() < len) {
+                mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0);
+                return;
+            }
+            inBuf.clear();
+            inBuf.put(data, 0, len);
+            long submitNs = System.nanoTime();
+            long localPtsUs = submitNs / 1000L;
+            synchronized (statsLock) {
+                submitTimesNs.put(localPtsUs, submitNs);
+                if (submitTimesNs.size() > 120) submitTimesNs.removeAt(0);
+            }
+            int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+            mc.queueInputBuffer(inIdx, 0, len, localPtsUs, flags);
+        } catch (RuntimeException e) {
+            if (running) Log.w(TAG, "feedDecoder error: " + e.getMessage());
+        }
+    }
+
+    private void drainLoop(int myEpoch) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (running && myEpoch == sessionEpoch) {
+            MediaCodec mc;
+            synchronized (codecLock) { mc = codec; }
+            if (mc == null) break;
+            try {
+                int outIdx = mc.dequeueOutputBuffer(info, 10_000);
+                if (outIdx >= 0) {
+                    long doneNs = System.nanoTime();
+                    recordDecodeTime(info.presentationTimeUs, doneNs);
+                    long renderTsNs = framePacer.schedule(doneNs, vsyncPhaseNs, vsyncPeriodNs);
+                    if (renderTsNs == TvFramePacer.DROP) {
+                        mc.releaseOutputBuffer(outIdx, false);
+                        synchronized (statsLock) {
+                            winSuperseded++;
+                        }
+                    } else {
+                        mc.releaseOutputBuffer(outIdx, renderTsNs);
+                        if (!presentedInEpoch && myEpoch == sessionEpoch) {
+                            presentedInEpoch = true;
+                            listener.onVideoLocked();
+                        }
+                        synchronized (statsLock) {
+                            winPresented++;
+                        }
+                    }
+                    maybeReportStats();
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFmt = mc.getOutputFormat();
+                    videoW = outFmt.getInteger(MediaFormat.KEY_WIDTH);
+                    videoH = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
+                    String color = formatColorSummary(outFmt);
+                    if (!color.isEmpty()) decoderColorSummary = color;
+                    Log.i(TAG, "output format: " + videoW + "x" + videoH + " " + outFmt);
+                }
+            } catch (RuntimeException e) {
+                if (running && myEpoch == sessionEpoch) Log.w(TAG, "drainLoop error: " + e.getMessage());
+                break;
+            }
+        }
+    }
+
+    private void recordDecodeTime(long ptsUs, long doneNs) {
+        synchronized (statsLock) {
+            Long subNs = submitTimesNs.get(ptsUs);
+            if (subNs != null) {
+                long dt = doneNs - subNs;
+                winDecodeSumNs += dt;
+                if (dt < winDecodeMinNs) winDecodeMinNs = dt;
+                if (dt > winDecodeMaxNs) winDecodeMaxNs = dt;
+                submitTimesNs.remove(ptsUs);
+            }
+        }
+    }
+
+    private void maybeReportStats() {
+        double secs, fps, mbps, avgDecMs, minDecMs, maxDecMs, audMbps;
+        long drops, audPkts, audDrops;
+        int sup;
+        synchronized (statsLock) {
+            long nowNs = SystemClock.elapsedRealtimeNanos();
+            long elapsed = nowNs - winStartNs;
+            if (elapsed < 1_000_000_000L) return;
+
+            secs = elapsed / 1e9;
+            fps = winPresented / secs;
+            mbps = (winBytes * 8.0) / 1e6 / secs;
+            int decSamples = winPresented + winSuperseded;
+            avgDecMs = decSamples > 0 ? (winDecodeSumNs / (double) decSamples) / 1e6 : 0.0;
+            minDecMs = winDecodeMinNs == Long.MAX_VALUE ? 0.0 : winDecodeMinNs / 1e6;
+            maxDecMs = winDecodeMaxNs / 1e6;
+            drops = winDrops;
+            sup = winSuperseded;
+            audPkts = winAudPkts;
+            audMbps = (winAudBytes * 8.0) / 1e6 / secs;
+            audDrops = winAudDrops;
+
+            winStartNs = nowNs;
+            winPresented = 0;
+            winSuperseded = 0;
+            winBytes = 0;
+            winDrops = 0;
+            winDecodeSumNs = 0;
+            winDecodeMinNs = Long.MAX_VALUE;
+            winDecodeMaxNs = 0;
+            winAudPkts = 0;
+            winAudBytes = 0;
+            winAudDrops = 0;
+        }
+
+        int audUnder;
+        synchronized (audioLock) {
+            audUnder = audioTrack != null ? audioTrack.getUnderrunCount() : 0;
+        }
+        int slips = framePacer.drainSlips();
+        int step = framePacer.stepVsyncs();
+        double leadMs = framePacer.lastLeadNs() / 1e6;
+        lastWinFps = fps;
+        lastWinDecodeMs = avgDecMs;
+        lastWinMbps = mbps;
+        totalDrops += drops;
+        totalSuperseded += sup;
+        totalSlips += slips;
+        totalAudDrops += audDrops;
+        lastAudUnderruns = audUnder;
+
+        String line = String.format(Locale.ROOT,
+                "Peanuts TV  %dx%d  |  %.1f fps (%dx)  |  dec %.1f ms (%.1f-%.1f)  |  sup %d  |  slip %d  |  lead %.1f ms  |  drops %d  |  %.1f Mbps\nAudio: %.2f Mbps (%d pkt/s, drop %d, under %d)  |  %s -> %s:%d\nOK: hide HUD  |  Menu / Down: settings  |  Back x2: disconnect",
+                videoW, videoH, fps, step, avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, drops, mbps,
+                audMbps, Math.round(audPkts / secs), audDrops, audUnder, lastSender, localIpv4(), DATA_PORT);
+        Log.i(TAG, String.format(Locale.ROOT,
+                "stats %dx%d fps=%.1f step=%d dec=%.2fms (%.2f-%.2f) sup=%d slip=%d lead=%.1fms mbps=%.2f drops=%d aud=%.2fMbps pkts=%d adrop=%d under=%d from=%s",
+                videoW, videoH, fps, step, avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, mbps, drops,
+                audMbps, audPkts, audDrops, audUnder, lastSender));
+        listener.onHudStats(line);
+    }
+
+    private void maybeSendRefreshPeriod(InetAddress sender) {
+        long periodNs = vsyncPeriodNs;
+        if (periodNs <= 0L) return;
+        long nowMs = SystemClock.elapsedRealtime();
+        long prevNs = lastSentRefreshNs;
+        if (periodNs == prevNs && (nowMs - lastRefreshSendMs) < 5_000L) return;
+        lastSentRefreshNs = periodNs;
+        lastRefreshSendMs = nowMs;
+        try {
+            DatagramSocket s = rxSocket;
+            if (s == null || s.isClosed()) return;
+            byte[] pkt = TvReceiverPolicy.encodeRefreshPacket(periodNs);
+            s.send(new DatagramPacket(pkt, pkt.length, sender, CONTROL_PORT));
+            if (periodNs != prevNs) {
+                Log.i(TAG, String.format(Locale.ROOT,
+                        "sent PNRF refresh %.3f ms (%.2f Hz) to %s",
+                        periodNs / 1e6, 1e9 / periodNs, sender.getHostAddress()));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void requestIdr(InetAddress sender) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastIdrReqMs < TvReceiverPolicy.IDR_RETRY_MS) return;
+        lastIdrReqMs = now;
+        try {
+            DatagramSocket s = rxSocket;
+            if (s == null || s.isClosed()) return;
+            byte[] req = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_IDR);
+            s.send(new DatagramPacket(req, req.length, sender, CONTROL_PORT));
+        } catch (IOException ignored) {}
+    }
+
+    private void acquireWifiLock() {
+        if (wifiLock != null) return;
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null) return;
+            WifiManager.WifiLock lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, TAG);
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            wifiLock = lock;
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void releaseWifiLock() {
+        WifiManager.WifiLock lock = wifiLock;
+        wifiLock = null;
+        if (lock != null) {
+            try { lock.release(); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    private static void setSocketTos(DatagramSocket s) {
+        if (s == null) return;
+        try { s.setTrafficClass(TvReceiverPolicy.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+    }
+
+    private void stopDecoder() {
+        synchronized (codecLock) { stopDecoderLocked(); }
+    }
+
+    private void stopDecoderLocked() {
+        MediaCodec mc = codec;
+        codec = null;
+        activeCodecId = -1;
+        if (mc != null) {
+            try { mc.flush(); } catch (RuntimeException ignored) {}
+            try { mc.stop(); } catch (RuntimeException ignored) {}
+            try { mc.release(); } catch (RuntimeException ignored) {}
+        }
+        drainThread = null;
+    }
+
+    static String localIpv4() {
+        try {
+            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                for (InetAddress a : Collections.list(nif.getInetAddresses())) {
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        return a.getHostAddress();
+                    }
+                }
+            }
+        } catch (SocketException ignored) {}
+        return "0.0.0.0";
+    }
+
+    private static void joinQuietly(Thread t) {
+        if (t == null) return;
+        try { t.join(300); } catch (InterruptedException ignored) {}
+    }
+
+    private static String hexHead(byte[] b, int max) {
+        int n = Math.min(b.length, max);
+        StringBuilder sb = new StringBuilder(n * 3);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(String.format(Locale.ROOT, "%02x", b[i] & 0xFF));
+        }
+        return sb.toString();
+    }
+}

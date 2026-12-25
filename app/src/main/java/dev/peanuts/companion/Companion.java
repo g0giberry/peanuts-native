@@ -203,4 +203,36 @@ public final class Companion {
         for (String s : env) if (s.startsWith("PN_COMPANION=")) return;
         env.add("PN_COMPANION=off");
     }
+
+    /** Whether a companion package is currently loaded (or developer readout is enabled) for this game. */
+    public static boolean hasCompanion(Activity game) {
+        if (game == null) return false;
+        String id = CompanionDisplayController.titleId(game);
+        if (CompanionSection.secondScreen(game, id).equals(CompanionSection.OFF)) return false;
+        return dev.peanuts.Bridge.rtStateSafe() == dev.peanuts.Bridge.RT_LOADED
+                || PeanutsPrefs.developerReadout(game);
+    }
+
+    /** Notifies the active display controller that TV casting started or stopped so CompanionBeside steps aside. */
+    public static void setCasting(Activity game, boolean casting) {
+        CompanionDisplayController controller = active;
+        if (controller != null && controller.owns(game)) controller.setCasting(casting);
+    }
+
+    /** True when the active display controller already shows the companion on a second display. */
+    public static boolean showingOnOtherDisplay(Activity game) {
+        CompanionDisplayController controller = active;
+        return controller != null && controller.owns(game) && controller.showingOnOtherDisplay();
+    }
+
+    /** Pauses the secondary-display companion while the main screen embeds it during TV casting, restoring on exit. */
+    public static void setCastEmbedActive(Activity game, boolean on) {
+        CompanionDisplayController controller = active;
+        if (controller != null && controller.owns(game)) controller.setCastEmbedActive(on);
+    }
+
+    /** Creates an embedded full-screen {@link CompanionPage} view for the handheld display while casting. */
+    public static CompanionEmbed createEmbeddedPage(Activity game, String gameName) {
+        return new CompanionEmbed(game, gameName);
+    }
 }

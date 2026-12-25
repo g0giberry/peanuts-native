@@ -84,11 +84,11 @@ pub use pace::{
 };
 pub use panel::{
     PN_PANEL_BAD, PN_PANEL_BLOCK, PN_PANEL_FIRST, PN_PANEL_GAP, PN_PANEL_MAX_NS, PN_PANEL_MIN_NS,
-    PnPanel, PnPanelGrid, pn_sched_panel_absdiff, pn_sched_panel_cap_vote, pn_sched_panel_fit,
-    pn_sched_panel_grid_next, pn_sched_panel_grid_next_deadline, pn_sched_panel_hold,
-    pn_sched_panel_meter_next, pn_sched_panel_near, pn_sched_panel_reset, pn_sched_panel_same_mode,
-    pn_sched_panel_sample, pn_sched_panel_seed, pn_sched_panel_spread, pn_sched_panel_tick,
-    pn_sched_panel_up,
+    PnPanel, PnPanelGrid, nxhost_cast_refresh_ns_set, pn_sched_cast_refresh_ns,
+    pn_sched_panel_absdiff, pn_sched_panel_cap_vote, pn_sched_panel_fit, pn_sched_panel_grid_next,
+    pn_sched_panel_grid_next_deadline, pn_sched_panel_hold, pn_sched_panel_meter_next,
+    pn_sched_panel_near, pn_sched_panel_reset, pn_sched_panel_same_mode, pn_sched_panel_sample,
+    pn_sched_panel_seed, pn_sched_panel_spread, pn_sched_panel_tick, pn_sched_panel_up,
 };
 pub use present::{
     PnPresentPace, PnWindowImage, pn_sched_present_pace, pn_sched_window_image, present_pace,

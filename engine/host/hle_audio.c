@@ -128,10 +128,10 @@ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // pad 0 
     }
     atomic_fetch_add_explicit(&a->played_bytes, n0 - n, memory_order_relaxed);   // n: the bytes that were not queued
     if (released) notify_release(a);
+    nxhost_cast_audio_tap(a->id, s16, (uint32_t)(a->ch > 0 ? ns / (uint64_t)a->ch : 0), RATE, (uint32_t)a->ch);
     return pad ? n0 : n0 - n;
 }
-// A six-channel output (front-left front-right center LFE back-left back-right) goes to the device as stereo, downmixed here with the audio renderer's default Q15 coefficients (hle_audren.c): Core Audio's own 6 → 2 mapping keeps only the front pair, so voices on the center (Luigi's Mansion 3) and the back channels were silent. The queue still takes all six guest channels,
-// in blocks through a stack buffer (no allocation in the real-time callback)
+// A six-channel output (FL/FR/C/LFE/BL/BR) goes to the device as stereo via the audio renderer's default Q15 coefficients (hle_audren.c) in stack blocks (no allocation in callback).
 static void pull(aout *a, uint8_t *dst, uint64_t n) { pull_x(a, dst, n, 1); }
 static int device_channels(const aout *a) { return a->ch == 6 ? 2 : a->ch; }
 static uint64_t pull_device_x(aout *a, uint8_t *dst, uint64_t bytes, int pad) {   // pad as pull_x; returns the device bytes made (whole frames)
@@ -361,7 +361,7 @@ static void backend_stop(aout *a) {
 static int real_audio(void) { const char *e = pn_env_get("DM_AUDIO"); return e ? atoi(e) != 0 : 1; }   // as iOS: the product has sound, DM_AUDIO=0 for the silent sink
 // Start the AudioUnit of an output whose backend is BK_NONE (callers hold g_aos_lock). When the device refuses (the session is held by a call, or is being reset), the silent sink stands in and the watchdog retries
 static void au_go(aout *a, uint64_t now) {
-    au_status_t st = a->au ? au_start(a->au) : -1;
+    au_status_t st = a->au && !nxhost_cast_audio_active() ? au_start(a->au) : -1;
     a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_relaxed); a->wd_t = now;
     a->started = now_ns();   // opening it can take a second itself
     if (!st) { a->backend = BK_AU; a->stalled = 0; return; }
@@ -431,7 +431,7 @@ static void *au_watchdog(void *p) {
                 a->retry_ms = 0;
                 a->wd_n = n; a->wd_t = t;
             }
-            if (a->stalled && a->backend == BK_NULL && !g_suspended && t >= a->retry_at) {
+            if (a->stalled && a->backend == BK_NULL && !g_suspended && !nxhost_cast_audio_active() && t >= a->retry_at) {
                 null_stop(a); au_go(a, t);
                 if (a->backend == BK_AU) LOG("audio #%d: AudioUnit restarted", a->id);
             }
@@ -829,8 +829,8 @@ void dm_audio_reset(void) {
         int playing = a->backend == BK_AU;
         // It plays where a new one would: opened once more it would only drop out. In players' logs that were 61 of 72 (some device came or went, not this one; or the watchdog was first)
         struct aa_out *o = (struct aa_out *)a->au;
-        if (playing && device > 0 && !atomic_load(&o->lost) && AAudioStream_getDeviceId(o->s) == device) continue;
-        playing |= a->backend == BK_NULL && a->stalled;   // the silent sink stands in for a stream that was lost: it plays on the new route too
+        if (playing && device > 0 && !atomic_load(&o->lost) && !nxhost_cast_audio_active() && AAudioStream_getDeviceId(o->s) == device) continue;
+        playing |= a->backend == BK_NULL && (a->stalled || !nxhost_cast_audio_active());   // the silent sink stands in for a stream that was lost or casting: it plays on the new route too
         if (playing) backend_stop(a);
         again++;
         au_dispose(a->au);

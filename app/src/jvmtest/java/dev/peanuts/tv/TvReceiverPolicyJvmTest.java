@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package dev.peanuts.tv;
+
+import dev.peanuts.tv.TvReceiverPolicy.DisplayPref;
+import dev.peanuts.tv.TvReceiverPolicy.HudMode;
+import dev.peanuts.tv.TvReceiverPolicy.LatencyPreset;
+import dev.peanuts.tv.TvReceiverPolicy.StreamState;
+
+public final class TvReceiverPolicyJvmTest {
+    private static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    private static void eq(Object a, Object b, String msg) {
+        if (a == null ? b != null : !a.equals(b)) {
+            throw new AssertionError(msg + ": expected=" + b + " got=" + a);
+        }
+    }
+
+    private static short readLe16(byte[] buf, int pos) {
+        return (short) ((buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8));
+    }
+
+    private static void writeLe16(byte[] buf, int pos, short val) {
+        buf[pos] = (byte) (val & 0xFF);
+        buf[pos + 1] = (byte) ((val >>> 8) & 0xFF);
+    }
+
+    public static void main(String[] args) {
+        // evaluateWatchdog
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.IDLE, 10_000L, 0L),
+                StreamState.IDLE, "idle stays idle");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.PREPARING, 20_000L, 0L),
+                StreamState.PREPARING, "preparing ignores video watchdog");
+        eq(TvReceiverPolicy.evaluatePreparingTimeout(4_999L, 0L),
+                StreamState.PREPARING, "preparing zero timestamp waits");
+        eq(TvReceiverPolicy.evaluatePreparingTimeout(5_999L, 1_000L),
+                StreamState.PREPARING, "preparing before 5s stays preparing");
+        eq(TvReceiverPolicy.evaluatePreparingTimeout(6_000L, 1_000L),
+                StreamState.IDLE, "preparing times out at 5s");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.STREAMING, 1500L, 0L),
+                StreamState.STREAMING, "streaming under 2s");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.STREAMING, 2000L, 0L),
+                StreamState.PAUSED_WAIT, "paused at 2s");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.PAUSED_WAIT, 11_999L, 0L),
+                StreamState.PAUSED_WAIT, "still paused before 12s");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.PAUSED_WAIT, 12_000L, 0L),
+                StreamState.IDLE, "idle at 12s");
+        eq(TvReceiverPolicy.evaluateWatchdog(StreamState.PAUSED_WAIT, 12_500L, 12_400L),
+                StreamState.STREAMING, "resumed packet returns to streaming");
+
+        // Double-press Back confirmation
+        check(!TvReceiverPolicy.isDoubleBackConfirm(1000L, 0L), "first back is not confirm");
+        check(TvReceiverPolicy.isDoubleBackConfirm(2500L, 1000L), "second back within 2s confirms");
+        check(TvReceiverPolicy.isDoubleBackConfirm(3000L, 1000L), "second back at 2s confirms");
+        check(!TvReceiverPolicy.isDoubleBackConfirm(3001L, 1000L), "second back past 2s expires");
+
+        // Display mode formatting
+        eq(TvReceiverPolicy.formatDisplayMode(3840, 2160, 59.94f),
+                "3840x2160 @ 59.94 Hz", "4k5994 mode");
+        eq(TvReceiverPolicy.formatDisplayMode(1920, 1080, 60.0f),
+                "1920x1080 @ 60.00 Hz", "1080p60 mode");
+        eq(TvReceiverPolicy.formatDisplayPrefLabel(DisplayPref.NATIVE, 3840, 2160, 59.94f),
+                "TV Native (3840x2160 @ 59.94 Hz)", "native label includes mode");
+        eq(TvReceiverPolicy.formatDisplayPrefLabel(DisplayPref.MODE_1080P60, 1920, 1080, 60.0f),
+                "1080p 60 Hz", "fixed mode label");
+
+        // Control packet encode/decode
+        byte[] idr = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_IDR);
+        byte[] dc = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_DISCONNECT);
+        eq(idr.length, 4, "idr length");
+        eq(dc.length, 4, "dc length");
+        check(TvReceiverPolicy.isControlMagic(idr, 4, TvReceiverPolicy.MAGIC_IDR), "idr magic matches");
+        check(TvReceiverPolicy.isControlMagic(dc, 4, TvReceiverPolicy.MAGIC_DISCONNECT), "dc magic matches");
+        check(!TvReceiverPolicy.isControlMagic(dc, 4, TvReceiverPolicy.MAGIC_IDR), "dc does not match idr");
+        check(!TvReceiverPolicy.isControlMagic(dc, 3, TvReceiverPolicy.MAGIC_DISCONNECT), "short packet rejected");
+        check(!TvReceiverPolicy.isControlMagic(null, 4, TvReceiverPolicy.MAGIC_DISCONNECT), "null packet rejected");
+
+        // Enum round-trips and cycling
+        eq(HudMode.fromKey(null), HudMode.AUTO, "hud default");
+        eq(HudMode.fromKey("always"), HudMode.ALWAYS, "hud always");
+        eq(HudMode.fromKey("off"), HudMode.OFF, "hud off");
+        eq(HudMode.AUTO.next(), HudMode.ALWAYS, "hud cycle 1");
+        eq(HudMode.ALWAYS.next(), HudMode.OFF, "hud cycle 2");
+        eq(HudMode.OFF.next(), HudMode.AUTO, "hud wrap");
+        check(TvReceiverPolicy.shouldShowHudOnLock(HudMode.AUTO), "auto shows on lock");
+        check(TvReceiverPolicy.shouldShowHudOnLock(HudMode.ALWAYS), "always shows on lock");
+        check(!TvReceiverPolicy.shouldShowHudOnLock(HudMode.OFF), "off hides on lock");
+        check(TvReceiverPolicy.shouldAutoHideHud(HudMode.AUTO), "auto hides");
+        check(!TvReceiverPolicy.shouldAutoHideHud(HudMode.ALWAYS), "always does not hide");
+
+        eq(LatencyPreset.fromKey(null), LatencyPreset.LOW_LATENCY, "preset default");
+        eq(LatencyPreset.fromKey("smooth"), LatencyPreset.WIFI_SMOOTH, "preset smooth");
+        eq(LatencyPreset.LOW_LATENCY.next(), LatencyPreset.WIFI_SMOOTH, "preset cycle");
+        eq(LatencyPreset.WIFI_SMOOTH.next(), LatencyPreset.LOW_LATENCY, "preset wrap");
+        eq(LatencyPreset.LOW_LATENCY.videoCushionMs, 10, "low latency cushion ms");
+        eq(LatencyPreset.WIFI_SMOOTH.videoCushionMs, 20, "wifi smooth cushion ms");
+
+        // TvFramePacer tests
+        testFramePacer();
+
+        eq(DisplayPref.fromKey(null), DisplayPref.NATIVE, "display default");
+        eq(DisplayPref.fromKey("1080p60"), DisplayPref.MODE_1080P60, "display 1080p60");
+        eq(DisplayPref.NATIVE.next(), DisplayPref.MODE_1080P60, "display cycle");
+        eq(DisplayPref.MODE_1080P60.next(), DisplayPref.NATIVE, "display wrap");
+
+        // PCM16 fade-in ramp (5 stereo frames = 20 bytes)
+        byte[] pcm = new byte[20];
+        for (int i = 0; i < 5; i++) {
+            writeLe16(pcm, i * 4, (short) 1000);
+            writeLe16(pcm, i * 4 + 2, (short) -1000);
+        }
+        TvReceiverPolicy.applyFadeInPcm16(pcm, 0, pcm.length);
+        eq(readLe16(pcm, 0), (short) 0, "first left sample faded to 0");
+        eq(readLe16(pcm, 2), (short) 0, "first right sample faded to 0");
+        eq(readLe16(pcm, 8), (short) 500, "middle left sample faded to half");
+        eq(readLe16(pcm, 10), (short) -500, "middle right sample faded to -half");
+        eq(readLe16(pcm, 16), (short) 1000, "last left sample at full");
+        eq(readLe16(pcm, 18), (short) -1000, "last right sample at full");
+
+        // Safe no-ops for edge lengths
+        TvReceiverPolicy.applyFadeInPcm16(null, 0, 8);
+        TvReceiverPolicy.applyFadeInPcm16(new byte[2], 0, 2);
+        TvReceiverPolicy.applyFadeInPcm16(new byte[4], 0, 8);
+
+        // PNRF refresh packet encode/decode round-trip and malformed inputs
+        byte[] rf = TvReceiverPolicy.encodeRefreshPacket(16_683_333L);
+        eq(rf.length, TvReceiverPolicy.REFRESH_PACKET_BYTES, "pnrf length");
+        check(TvReceiverPolicy.isControlMagic(rf, rf.length, TvReceiverPolicy.MAGIC_REFRESH), "pnrf magic");
+        eq(TvReceiverPolicy.decodeRefreshPacket(rf, rf.length), 16_683_333L, "pnrf round-trip");
+        eq(TvReceiverPolicy.decodeRefreshPacket(rf, 11), 0L, "pnrf short rejected");
+        eq(TvReceiverPolicy.decodeRefreshPacket(null, 12), 0L, "pnrf null rejected");
+        eq(TvReceiverPolicy.decodeRefreshPacket(TvReceiverPolicy.encodeRefreshPacket(0L), 12), 0L, "pnrf zero rejected");
+        eq(TvReceiverPolicy.decodeRefreshPacket(dc, 4), 0L, "pnrf wrong magic rejected");
+
+        // hasFrameGap checks
+        check(!TvReceiverPolicy.hasFrameGap(-1, 10), "initial frame has no gap");
+        check(!TvReceiverPolicy.hasFrameGap(10, 11), "sequential frame has no gap");
+        check(TvReceiverPolicy.hasFrameGap(10, 12), "skipped frame detected as gap");
+        check(TvReceiverPolicy.hasFrameGap(10, 15), "multi-frame jump detected as gap");
+
+        System.out.println("ok");
+    }
+
+    private static void testFramePacer() {
+        long period5994 = 16_683_333L;
+        long phase = 1_000_000_000L;
+
+        // snapToVsync alignment
+        eq(TvFramePacer.snapToVsync(phase + 2 * period5994, phase, period5994),
+                phase + 2 * period5994, "snap exact multiple");
+        eq(TvFramePacer.snapToVsync(phase + 2 * period5994 + 3_000_000L, phase, period5994),
+                phase + 2 * period5994, "snap positive offset");
+        eq(TvFramePacer.snapToVsync(phase + 2 * period5994 - 3_000_000L, phase, period5994),
+                phase + 2 * period5994, "snap negative offset");
+        eq(TvFramePacer.snapToVsync(phase - 1 * period5994 + 1_000_000L, phase, period5994),
+                phase - 1 * period5994, "snap before phase");
+        eq(TvFramePacer.snapToVsync(123_456L, 0L, period5994), 123_456L, "snap zero phase fallback");
+
+        // Steady 59.94 fps stream with ±7 ms arrival jitter under LOW_LATENCY (10 ms) -> 0 slips, 0 drops, lead <= 38 ms
+        TvFramePacer p = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long t0 = phase + 5_000_000L;
+        long[] jitter7Ns = {
+            0L, 6_500_000L, -6_000_000L, 7_000_000L, -6_500_000L,
+            4_500_000L, -5_000_000L, 6_000_000L, -7_000_000L, 2_500_000L
+        };
+        long prevTs = -1L;
+        for (int i = 0; i < 300; i++) {
+            long now = t0 + i * period5994 + jitter7Ns[i % jitter7Ns.length];
+            long ts = p.schedule(now, phase, period5994);
+            check(ts != TvFramePacer.DROP, "steady 7ms jitter should not drop at i=" + i);
+            if (prevTs >= 0) {
+                eq(ts - prevTs, period5994, "exact 1x vsync spacing at i=" + i);
+            }
+            long expectedOffset = period5994 - (period5994 / 4L);
+            eq(Math.floorMod(ts - phase, period5994), expectedOffset, "aligned to V - T/4 at i=" + i);
+            prevTs = ts;
+        }
+        eq(p.stepVsyncs(), 1, "60 fps stays step=1");
+        eq(p.drainSlips(), 0, "steady 7ms jitter slips");
+        eq(p.drainDrops(), 0, "steady 7ms jitter drops");
+        check(p.lastLeadNs() <= 38_000_000L, "low latency lead stays <= 38 ms: " + p.lastLeadNs());
+
+        // Steady 59.94 fps stream with ±15 ms arrival jitter under WIFI_SMOOTH (20 ms) -> 0 slips, 0 drops
+        TvFramePacer smooth = new TvFramePacer(LatencyPreset.WIFI_SMOOTH.videoCushionMs);
+        long[] jitter15Ns = {
+            0L, 14_000_000L, -13_000_000L, 15_000_000L, -14_000_000L,
+            9_000_000L, -10_000_000L, 12_000_000L, -15_000_000L, 5_000_000L
+        };
+        long prevSmoothTs = -1L;
+        for (int i = 0; i < 300; i++) {
+            long now = t0 + i * period5994 + jitter15Ns[i % jitter15Ns.length];
+            long ts = smooth.schedule(now, phase, period5994);
+            check(ts != TvFramePacer.DROP, "wifi smooth 15ms jitter should not drop at i=" + i);
+            if (prevSmoothTs >= 0) {
+                eq(ts - prevSmoothTs, period5994, "wifi smooth exact 1x spacing at i=" + i);
+            }
+            prevSmoothTs = ts;
+        }
+        eq(smooth.drainSlips(), 0, "wifi smooth 15ms jitter slips");
+        eq(smooth.drainDrops(), 0, "wifi smooth 15ms jitter drops");
+
+        // Burst-and-gap (23 ms late followed by 10 ms early) -> 0 slips, 0 drops, consecutive VSYNCs
+        TvFramePacer burst = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long base = t0;
+        long b0 = burst.schedule(base, phase, period5994);
+        long b1 = burst.schedule(base + 23_000_000L, phase, period5994);
+        long b2 = burst.schedule(base + 33_000_000L, phase, period5994);
+        long b3 = burst.schedule(base + 3 * period5994, phase, period5994);
+        eq(b1 - b0, period5994, "burst frame 1 consecutive");
+        eq(b2 - b1, period5994, "burst frame 2 consecutive");
+        eq(b3 - b2, period5994, "burst frame 3 consecutive");
+        eq(burst.drainSlips(), 0, "burst slips");
+        eq(burst.drainDrops(), 0, "burst drops");
+
+        // 30 fps cadence (2 * period5994) with ±8 ms jitter -> locks stepVsyncs=2 with 0 slips/drops after lock
+        TvFramePacer p30 = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long now30 = t0;
+        for (int i = 0; i < 30; i++) {
+            now30 += (i == 0 ? 0 : 2 * period5994);
+            p30.schedule(now30 + jitter7Ns[i % jitter7Ns.length], phase, period5994);
+        }
+        eq(p30.stepVsyncs(), 2, "30 fps locks to step=2");
+        p30.drainSlips();
+        p30.drainDrops();
+        long prev30 = -1L;
+        for (int i = 0; i < 120; i++) {
+            now30 += 2 * period5994;
+            long ts = p30.schedule(now30 + jitter7Ns[i % jitter7Ns.length], phase, period5994);
+            check(ts != TvFramePacer.DROP, "steady 30 fps should not drop at i=" + i);
+            if (prev30 >= 0) {
+                eq(ts - prev30, 2 * period5994, "30 fps exact 2x vsync spacing at i=" + i);
+            }
+            prev30 = ts;
+        }
+        eq(p30.drainSlips(), 0, "steady 30 fps slips after lock");
+        eq(p30.drainDrops(), 0, "steady 30 fps drops after lock");
+
+        // 30 -> 60 fps transition drops back down to step=1 cleanly
+        for (int i = 0; i < 20; i++) {
+            now30 += period5994;
+            p30.schedule(now30, phase, period5994);
+        }
+        eq(p30.stepVsyncs(), 1, "30->60 transition returns to step=1");
+    }
+}

@@ -40,6 +40,13 @@ if (nxVersionCode == null) {
 def signStore = System.getenv('NX_SIGN_STORE'), signAlias = System.getenv('NX_SIGN_ALIAS'), signPass = System.getenv('NX_SIGN_PASS')
 if (nxRelease && !(signStore && signAlias && signPass && new File(signStore).isFile()))
     throw new GradleException('nxRelease needs the release key: NX_SIGN_STORE (an existing keystore), NX_SIGN_ALIAS and NX_SIGN_PASS')
+def tvCastBetaSign = providers.gradleProperty('tvCastBetaSign').getOrElse('false') == 'true'
+def betaSignStore = System.getenv('PN_TV_CAST_SIGN_STORE') ?: signStore
+def betaSignAlias = System.getenv('PN_TV_CAST_SIGN_ALIAS') ?: signAlias
+def betaSignPass = System.getenv('PN_TV_CAST_SIGN_PASS') ?: signPass
+def betaSignKeyPass = System.getenv('PN_TV_CAST_SIGN_KEY_PASS') ?: betaSignPass
+if (tvCastBetaSign && !(betaSignStore && betaSignAlias && betaSignPass && new File(betaSignStore).isFile()))
+    throw new GradleException('tvCastBetaSign needs PN_TV_CAST_SIGN_STORE (existing keystore), PN_TV_CAST_SIGN_ALIAS and PN_TV_CAST_SIGN_PASS')
 // Android 12 support (upstream v0.3.41's -PnxMinSdk switch, groundwork there): the APK's minSdk is 31 (Android 12/12L) by default here, where
 // upstream keeps 33. -PnxMinSdk=32 or 33 raises it again; only 31..33 are accepted. The launcher runs on 31/32 (every API 33 call has a SDK_INT guard, lint's
 // NewApi check finds none unguarded: packer/tests/test_android_api31.py); games still need Android 13 or a Vulkan 1.3 driver (Readiness's android.sdk row)
@@ -565,13 +572,14 @@ android {
     }
     signingConfigs {
         if (nxRelease) live { storeFile file(signStore); storePassword signPass; keyAlias signAlias; keyPassword signPass }
+        if (tvCastBetaSign) beta { storeFile file(betaSignStore); storePassword betaSignPass; keyAlias betaSignAlias; keyPassword betaSignKeyPass }
     }
     buildTypes {
         debug { jniDebuggable true }
         release {
             minifyEnabled false
-            debuggable !nxRelease       // bring-up builds: run-as and the app's files stay reachable over adb; the release is not debuggable
-            signingConfig nxRelease ? signingConfigs.live : signingConfigs.debug
+            debuggable !(nxRelease || tvCastBetaSign)       // bring-up builds stay debuggable; release and signed beta APKs do not
+            signingConfig nxRelease ? signingConfigs.live : (tvCastBetaSign ? signingConfigs.beta : signingConfigs.debug)
         }
     }
     externalNativeBuild {

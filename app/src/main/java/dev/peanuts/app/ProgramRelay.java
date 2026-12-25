@@ -74,6 +74,15 @@ final class ProgramRelay {
                         .putExtra("gpu_lost", again).putExtra("title_id", cur.getStringExtra("title_id")).putExtra("name", cur.getStringExtra("name")).putExtra("pack", cur.getStringExtra("pack"))
                         .putExtra("display_id", display);
                 if (paramFile != null) sw.putExtra("param_file", paramFile);
+                if (a.isCasting() && !a.castTargetHost.isEmpty()) {
+                    sw.putExtra("cast_target", a.castTargetHost + ":" + a.castTargetVideoPort);
+                    sw.putExtra("cast_name", a.castTargetName());
+                    sw.putExtra("cast_control_port", a.castTargetControlPort);
+                    sw.putExtra("cast_audio_port", a.castTargetAudioPort);
+                    sw.putExtra("cast_bitrate", a.castBitrateMbps);
+                    sw.putExtra("cast_service", a.castTargetService);
+                    a.stopTvCast(true);
+                }
                 for (String k : new String[] {"no_pause", "show_when_locked", "frontend"}) if (cur.getBooleanExtra(k, false)) sw.putExtra(k, true);
                 String who = cur.getStringExtra(dev.peanuts.users.WhoPlays.EXTRA);
                 if (who != null) sw.putExtra(dev.peanuts.users.WhoPlays.EXTRA, who);   // the same player: the next program opens the same user's save

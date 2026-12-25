@@ -82,6 +82,8 @@ public final class GameMenu extends FrameLayout {
     private int askSel;         // inline Stop: 0 Keep playing, 1 Stop
     private boolean open, asking, pad;
     private java.util.function.LongSupplier startedAt = () -> 0;   // read at each opening: the game's start is known only after the menu is made
+    /** After it has opened (visible) */
+    public Runnable onOpened;
     /** After it has closed (gone) */
     public Runnable onClosed;
 
@@ -403,6 +405,7 @@ public final class GameMenu extends FrameLayout {
     public void open(boolean withPad) {
         if (open) return;
         open = true;
+        if (onOpened != null) onOpened.run();
         pad = withPad;
         MenuFeel.open(this);
         asking = false;

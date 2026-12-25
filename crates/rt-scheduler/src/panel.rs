@@ -4,6 +4,12 @@
 //! and desired-present-time grid chaining for the Android Vulkan present path
 //! (`vka_present.c`).
 
+use std::panic::catch_unwind;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Optional external TV Cast display refresh period in ns (`0` = use handheld panel).
+static CAST_REFRESH_NS: AtomicU64 = AtomicU64::new(0);
+
 /// Minimum believable refresh period in nanoseconds (5 ms, 200 Hz).
 pub const PN_PANEL_MIN_NS: u64 = 5_000_000;
 
@@ -281,8 +287,30 @@ pub extern "C" fn pn_sched_panel_fit(period_ns: u64, panel_ns: u64) -> u64 {
     fit_impl(period_ns, panel_ns)
 }
 
+/// Set the external TV Cast display refresh period in ns (`0` or out-of-range clears back to the handheld panel).
+#[unsafe(no_mangle)]
+pub extern "C" fn nxhost_cast_refresh_ns_set(refresh_ns: u64) {
+    let _ = catch_unwind(|| {
+        let v = if (PN_PANEL_MIN_NS..=PN_PANEL_MAX_NS).contains(&refresh_ns) {
+            refresh_ns
+        } else {
+            0
+        };
+        CAST_REFRESH_NS.store(v, Ordering::Relaxed);
+    });
+}
+
+/// Return the active external TV Cast display refresh period in ns (`0` when not casting).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_sched_cast_refresh_ns() -> u64 {
+    catch_unwind(|| CAST_REFRESH_NS.load(Ordering::Relaxed)).unwrap_or(0)
+}
+
 /// Return the pacing clock period in ns: whole panel refreshes via [`pn_sched_panel_fit`]
 /// when `panel_ns != 0`, `on != 0`, and `local_play == 0`; otherwise `period_ns`.
+///
+/// While TV Cast is active ([`nxhost_cast_refresh_ns_set`]), the cast display period
+/// replaces `panel_ns` so the game tracks the TV instead of a stale handheld OLED reading.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_sched_panel_tick(
     period_ns: u64,
@@ -290,8 +318,10 @@ pub extern "C" fn pn_sched_panel_tick(
     on: i32,
     local_play: i32,
 ) -> u64 {
-    if panel_ns != 0 && on != 0 && local_play == 0 {
-        fit_impl(period_ns, panel_ns)
+    let cast_ns = CAST_REFRESH_NS.load(Ordering::Relaxed);
+    let effective_panel_ns = if cast_ns != 0 { cast_ns } else { panel_ns };
+    if effective_panel_ns != 0 && on != 0 && local_play == 0 {
+        fit_impl(period_ns, effective_panel_ns)
     } else {
         period_ns
     }
@@ -400,6 +430,11 @@ pub unsafe extern "C" fn pn_sched_panel_grid_next_deadline(
     }
     // SAFETY: caller guarantees `g` is valid and writable when non-null.
     let grid = unsafe { &mut *g };
+    if CAST_REFRESH_NS.load(Ordering::Relaxed) != 0 {
+        grid.last = 0;
+        grid.ideal = 0;
+        return 0;
+    }
     let hold = hold_impl(period_ns, r);
     if hold == 0 || anchor == 0 {
         grid.last = 0;
@@ -470,7 +505,7 @@ pub unsafe extern "C" fn pn_sched_panel_meter_next(
     }
     // SAFETY: caller guarantees `g` is valid and writable when non-null.
     let grid = unsafe { &mut *g };
-    if anchor == 0 || r == 0 || period_ns == 0 {
+    if CAST_REFRESH_NS.load(Ordering::Relaxed) != 0 || anchor == 0 || r == 0 || period_ns == 0 {
         *grid = PnPanelGrid::default();
         return 0;
     }
@@ -547,4 +582,107 @@ pub unsafe extern "C" fn pn_sched_panel_grid_next(
 ) -> u64 {
     // SAFETY: preconditions match `pn_sched_panel_grid_next_deadline`.
     unsafe { pn_sched_panel_grid_next_deadline(g, anchor, r, period_ns, now, 0, late) }
+}
+
+#[cfg(test)]
+mod cast_refresh_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CastGuard;
+    impl Drop for CastGuard {
+        fn drop(&mut self) {
+            nxhost_cast_refresh_ns_set(0);
+        }
+    }
+
+    #[test]
+    fn cast_refresh_overrides_panel_tick_and_respects_guards() {
+        let _lk = TEST_LOCK.lock().unwrap();
+        let _g = CastGuard;
+
+        nxhost_cast_refresh_ns_set(16_683_333);
+        assert_eq!(pn_sched_cast_refresh_ns(), 16_683_333);
+        assert_eq!(
+            pn_sched_panel_tick(16_666_666, 16_723_000, 1, 0),
+            16_683_333
+        );
+        assert_eq!(
+            pn_sched_panel_tick(16_666_666, 16_723_000, 0, 0),
+            16_666_666
+        );
+        assert_eq!(
+            pn_sched_panel_tick(16_666_666, 16_723_000, 1, 1),
+            16_666_666
+        );
+        nxhost_cast_refresh_ns_set(0);
+        assert_eq!(pn_sched_cast_refresh_ns(), 0);
+        assert_eq!(
+            pn_sched_panel_tick(16_666_666, 16_723_000, 1, 0),
+            16_723_000
+        );
+    }
+
+    #[test]
+    fn cast_refresh_disables_grid_and_meter_until_cleared() {
+        let _lk = TEST_LOCK.lock().unwrap();
+        let _g = CastGuard;
+        let mut grid = PnPanelGrid {
+            last: 123,
+            ideal: 456,
+            before: 2,
+            ahead: 5,
+            restarted: true,
+        };
+        let mut late = 1i32;
+
+        nxhost_cast_refresh_ns_set(16_683_333);
+        assert_eq!(
+            unsafe {
+                pn_sched_panel_grid_next_deadline(
+                    &mut grid,
+                    1_000_000_000,
+                    16_723_000,
+                    16_666_666,
+                    1_000_000_000,
+                    0,
+                    &mut late,
+                )
+            },
+            0
+        );
+        assert_eq!(late, 0);
+        assert_eq!(
+            unsafe {
+                pn_sched_panel_meter_next(
+                    &mut grid,
+                    1_000_000_000,
+                    16_723_000,
+                    16_666_666,
+                    1_000_000_000,
+                    0,
+                    &mut late,
+                )
+            },
+            0
+        );
+        assert_eq!(grid, PnPanelGrid::default());
+
+        nxhost_cast_refresh_ns_set(0);
+        let ts = unsafe {
+            pn_sched_panel_meter_next(
+                &mut grid,
+                1_000_000_000,
+                16_723_000,
+                16_666_666,
+                1_000_000_000,
+                0,
+                &mut late,
+            )
+        };
+        assert!(ts > 0);
+        assert_eq!(grid.last, ts);
+    }
 }

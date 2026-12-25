@@ -55,3 +55,4 @@ Using Peanuts Native: setting it up, playing, the settings, and what to do when 
 | [LAUNCHERS.md](LAUNCHERS.md) | Starting a game from a home screen shortcut or an emulator frontend |
 | [Peanuts Local](../multiplayer/local/README.md) | Playing a game's local wireless mode with other devices on the same Wi-Fi |
 | [Peanuts Online](../multiplayer/online/README.md) | Playing a game's own online mode on Nextendo Network |
+| [TV Cast](tv-cast.md) | Casting a game to Android TV with low latency while keeping the handheld screen free (experimental) |

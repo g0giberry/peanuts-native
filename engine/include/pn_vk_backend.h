@@ -693,7 +693,7 @@ extern int g_vattr_clear;
 /**
  * The most images a swapchain has here (`MAXIMG`).
  */
-#define PN_VKB_SWAPCHAIN_IMAGES 8
+#define PN_VKB_SWAPCHAIN_IMAGES 32
 
 /**
  * Mesh draws on a device without `VK_EXT_mesh_shader`.
