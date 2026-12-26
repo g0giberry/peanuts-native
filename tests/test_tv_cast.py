@@ -228,6 +228,34 @@ int main(void) {
             self.assertNotEqual(r2.returncode, 0)
             self.assertIn('repository', r2.stderr)
 
+    def test_poor_network_simulation(self):
+        with tempfile.TemporaryDirectory() as t:
+            r = subprocess.run(
+                ['javac', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', t,
+                 str(CAST / 'CastPolicy.java'),
+                 str(TV_DIR / 'TvReceiverPolicy.java'),
+                 str(TV_DIR / 'TvFramePacer.java'),
+                 str(CAST_TESTS / 'CastPoorNetworkJvmTest.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = subprocess.run(
+                ['java', '-cp', t, 'dev.peanuts.cast.CastPoorNetworkJvmTest'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.strip(), 'ok')
+
+    def test_log_provider_json_sharing(self):
+        lp = (REPO / 'app/src/main/java/dev/peanuts/app/LogProvider.java').read_text(encoding='utf-8')
+        self.assertIn('".json"', lp)
+        self.assertIn('"application/json"', lp)
+        self.assertIn('getPathSegments().size() != 1', lp)
+        self.assertIn('!n.startsWith(".")', lp)
+        self.assertIn('projection == null || projection.length == 0', lp)
+        self.assertIn('OpenableColumns.DISPLAY_NAME', lp)
+        self.assertIn('OpenableColumns.SIZE', lp)
+
     def test_tv_app_hygiene_and_build(self):
         gradle = (REPO / 'tv-app/app/build.gradle').read_text(encoding='utf-8')
         manifest = (REPO / 'tv-app/app/src/main/AndroidManifest.xml').read_text(encoding='utf-8')

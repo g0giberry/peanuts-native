@@ -51,6 +51,7 @@ public final class CastPanelView extends LinearLayout {
         boolean isHandheldModeNow();
         void onAutoDockedChanged(boolean enabled);
         boolean isPrivateAudioConnected();
+        boolean isOn24GhzWifi();
         void onAudioRouteChanged(CastPolicy.AudioRoute route);
         void runConnectionTest(String host, int controlPort, String targetName, Consumer<String> onDone);
         void exportDiagnostics(String host, int controlPort, String targetName, boolean share);
@@ -262,6 +263,10 @@ public final class CastPanelView extends LinearLayout {
             }
         }
 
+        if (!host.isConnecting() && host.isOn24GhzWifi() && bitrateMbps > 8) {
+            cards.note("2.4 GHz Wi-Fi detected. Use Low (720p) for smoother casting, or switch to 5 GHz.");
+        }
+
         buildQualityRow(cards);
 
         String lastIp = CastPrefs.lastManualIp(act);
@@ -302,7 +307,11 @@ public final class CastPanelView extends LinearLayout {
             cards.note("Game is in Handheld mode (720p). Turn on Docked mode while casting for sharper 1080p.");
         }
 
-        // Live stream quality notched slider (applies immediately without restarting)
+        if (host.isOn24GhzWifi() && bitrateMbps > 8) {
+            cards.note("2.4 GHz Wi-Fi detected. Use Low (720p) for smoother casting, or switch to 5 GHz.");
+        }
+
+        // Live stream quality notched slider (Low restarts encoder at 720p VBR)
         buildQualityRow(cards);
 
         // Handheld display mode segmented choice
@@ -350,7 +359,7 @@ public final class CastPanelView extends LinearLayout {
                 qualityHint(bitrateMbps),
                 CastPolicy.QUALITY_LABELS,
                 idx,
-                i -> CastPolicy.QUALITY_MBPS[i] + " Mbps",
+                i -> CastPolicy.qualityValueLabel(CastPolicy.QUALITY_MBPS[i]),
                 i -> {
                     bitrateMbps = CastPolicy.QUALITY_MBPS[i];
                     CastPrefs.setBitrateMbps(act, bitrateMbps);
@@ -367,7 +376,7 @@ public final class CastPanelView extends LinearLayout {
     }
 
     private static String qualityHint(int mbps) {
-        return CastPolicy.qualitySummary(mbps) + ". Higher is sharper; lower helps weak Wi-Fi.";
+        return CastPolicy.qualitySummary(mbps) + ". Low uses 720p for 2.4 GHz or weak Wi-Fi.";
     }
 
     private static final class DiagTarget {
@@ -386,6 +395,16 @@ public final class CastPanelView extends LinearLayout {
         CastPrefs.SavedTarget saved = CastPrefs.lastTarget(act);
         if (host.isCasting() && saved != null && !saved.host.isEmpty()) {
             return new DiagTarget(saved.host, saved.controlPort, saved.name);
+        }
+        if (saved != null && !saved.host.isEmpty()) {
+            for (TvCastBrowser.Found tv : discovered) {
+                if (!tv.txt.isCompatible()) continue;
+                boolean svcMatch = !saved.serviceName.isEmpty() && saved.serviceName.equals(tv.service);
+                boolean hostMatch = saved.host.equals(tv.host);
+                if (svcMatch || hostMatch) {
+                    return new DiagTarget(tv.host, tv.txt.controlPort, tv.txt.name);
+                }
+            }
         }
         for (TvCastBrowser.Found tv : discovered) {
             if (tv.txt.isCompatible()) {

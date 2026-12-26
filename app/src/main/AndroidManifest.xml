@@ -10,6 +10,7 @@
     <!-- Internet: the launcher's driver download (DriverFetch), on the user's tap, and the release app's update check (Updater) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />   <!-- build kits ready ahead wait for Wi-Fi (KitsAhead: the job's network constraint, a metered network) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />   <!-- TV Cast reads non-location Wi-Fi band, link speed, and RSSI for 2.4 GHz hints and diagnostics -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />   <!-- Peanuts Local's room beacon and rooms list hear mDNS on Android 12, and 13 before T extensions 7 (dev.peanuts.local.RoomBrowser.multicastLock) -->
     <!-- The in-app updater installs a newer release's APK through PackageInstaller (Updater); Android asks the player to allow it and to confirm each install -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

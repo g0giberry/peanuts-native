@@ -14,7 +14,7 @@ Peanuts TV Cast is designed to be zero-config by default. Everything the handhel
 
 ## What it does
 
-- Streams 1080p at 60 fps directly from Vulkan into the handheld hardware H.264 encoder (preferring High profile and VBR with zero B-frames, falling back cleanly to Main/Constrained Baseline and CBR) with zero CPU readback and no screen capture permission prompt.
+- Streams up to 1080p at 60 fps (`Low` uses 720p VBR for 2.4 GHz or weak Wi-Fi) directly from Vulkan into the handheld hardware H.264 encoder (preferring High profile and VBR with zero B-frames, falling back cleanly to Main/Constrained Baseline and CBR) with zero CPU readback and no screen capture permission prompt.
 - Syncs the game automatically to the TV or projector's native refresh rate (`PNRF`, within ±2%) so 4K `59.94 Hz` displays stay locked with zero HDMI mode-switch blackout.
 - Aligns decoded frames to TV VSYNC with a compact jitter cushion (`TvFramePacer`: 10 ms `Low Latency` / 20 ms `Wi-Fi Smooth`) and drops corrupted P-frames until the next keyframe (`waitingForIdr`) to prevent smearing after packet loss.
 - Streams uncompressed 48 kHz stereo PCM16 audio over UDP in 5 ms chunks and automatically mutes the handheld speakers while casting.
@@ -28,7 +28,7 @@ Checked on an AYN Odin 3 (Android 15, Snapdragon 8 Elite, Wi-Fi) casting Metroid
 - Both the Qualcomm system Adreno 830 driver and custom Turnip Gen8 V39 Patched render zero-copy into the hardware encoder swapchain at 59.8 to 60.0 fps.
 - On 4K `59.94 Hz` (`TV Native`, zero HDMI mode switch), `PNRF` refresh sync + `TvFramePacer` holds **`59.91 fps`**, **`99.95%` exact 1-vsync cadence** (`2,058 / 2,059` intervals, `1` hitch in `34.4 s`, `actual-desired` p50 `4.06 ms`), steady **`5.24 ms`** decode, and `sup=0 / slip=0 / drops=0 / under=0` at **`38.2 Mbps`**.
 - Audio runs continuously at 1.54 Mbps (200 to 204 packets per second) with zero underruns on both `Low Latency` (64 ms / 30 ms prefill) and `Wi-Fi Smooth` (96 ms / 45 ms prefill).
-- Automatic LAN discovery (`_peanuts-tv._udp`) finds the Shield TV from the in-game **Cast to TV** menu in ~0.2 s without needing ADB commands, with a manual IP fallback and `15 / 20 / 30 / 40 Mbps` quality picker.
+- Automatic LAN discovery (`_peanuts-tv._udp`) finds the Shield TV from the in-game **Cast to TV** menu in ~0.2 s without needing ADB commands, with a manual IP fallback and `Low (720p, 8 Mbps)` / `Balanced (1080p, 20 Mbps)` / `High (1080p, 30 Mbps)` / `Max (1080p, 40 Mbps)` quality picker.
 - Switching between full-screen **Companion**, **Touch controls**, and **Blackout** (formerly OLED Black, with automatic screen dimming and restore) works mid-stream without interrupting gamepad input.
 - Video and audio start and stop cleanly mid-game without restarting the game.
 

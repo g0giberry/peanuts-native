@@ -43,6 +43,9 @@ public final class TvCastSpike {
     private static final long MAX_REFRESH_NS = 25_000_000L;
     static final int DISCONNECT_BURST_COUNT = CastProtocol.DISCONNECT_BURST_COUNT;
     static final long DISCONNECT_BURST_SPACING_MS = CastProtocol.DISCONNECT_BURST_SPACING_MS;
+    private static final long PACE_FRAG_THRESHOLD = 12;
+    private static final long PACE_MAX_FRAME_NS = 5_000_000L;
+    private static final long PACE_MAX_CHUNK_NS = 250_000L;
     static final int HEADER_BYTES = CastProtocol.DATA_HEADER_BYTES;
     static final int MAX_PAYLOAD = 1300;
 
@@ -86,6 +89,9 @@ public final class TvCastSpike {
     public static final class EncoderInfo {
         public final String name;
         public final boolean hardwareAccelerated;
+        public final boolean configured;
+        public final int width;
+        public final int height;
         public final int profile;
         public final int bitrateMode;
         public final boolean latency0;
@@ -99,8 +105,18 @@ public final class TvCastSpike {
         public EncoderInfo(String name, boolean hardwareAccelerated, int profile, int bitrateMode,
                            boolean latency0, boolean qtiLowLatency, int bitrateMbps,
                            double fps, double encMs, int idrCount, String lastError) {
+            this(name, hardwareAccelerated, false, 0, 0, profile, bitrateMode,
+                    latency0, qtiLowLatency, bitrateMbps, fps, encMs, idrCount, lastError);
+        }
+
+        public EncoderInfo(String name, boolean hardwareAccelerated, boolean configured, int width, int height,
+                           int profile, int bitrateMode, boolean latency0, boolean qtiLowLatency,
+                           int bitrateMbps, double fps, double encMs, int idrCount, String lastError) {
             this.name = name == null ? "" : name;
             this.hardwareAccelerated = hardwareAccelerated;
+            this.configured = configured;
+            this.width = Math.max(0, width);
+            this.height = Math.max(0, height);
             this.profile = profile;
             this.bitrateMode = bitrateMode;
             this.latency0 = latency0;
@@ -152,6 +168,7 @@ public final class TvCastSpike {
         default void onError(String detail, boolean recoverable) {}
         default void onRemoteDisconnect() {}
         default void onRemoteRefreshPeriod(long periodNs) {}
+        default void onPoorQuality() {}
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -164,7 +181,9 @@ public final class TvCastSpike {
     private final boolean hevc;
     private final int width;
     private final int height;
+    private final boolean preferCbr;
     private volatile int bitrateBps;
+    private final CastPolicy.IdrMonitor idrMonitor = new CastPolicy.IdrMonitor();
 
     private volatile boolean stopped;
     private HandlerThread encThread;
@@ -229,9 +248,14 @@ public final class TvCastSpike {
         this.hevc = hevc;
         this.width = width;
         this.height = height;
+        this.preferCbr = CastPolicy.preferCbr(bitrateMbps);
         this.bitrateBps = Math.max(2, bitrateMbps) * 1_000_000;
         this.listener = listener;
     }
+
+    public int width() { return width; }
+    public int height() { return height; }
+    public boolean preferCbr() { return preferCbr; }
 
     /** Performs a blocking {@code PNHE}/{@code PNOK} reachability and version handshake. Call off main thread. */
     public static HandshakeResult handshake(String host, int controlPort, boolean hevc,
@@ -277,7 +301,10 @@ public final class TvCastSpike {
     }
 
     public EncoderInfo encoderInfo() {
-        return new EncoderInfo(encoderName, encoderHw, negotiatedProfile, negotiatedBrMode,
+        boolean isConfigured = !encoderName.isEmpty();
+        return new EncoderInfo(encoderName, encoderHw, isConfigured,
+                isConfigured ? width : 0, isConfigured ? height : 0,
+                negotiatedProfile, negotiatedBrMode,
                 negotiatedLatency0, negotiatedQtiLowLat, bitrateBps / 1_000_000,
                 lastFps, lastEncMs, idrCount, lastError);
     }
@@ -312,9 +339,17 @@ public final class TvCastSpike {
      * Uses {@link CastProtocol#HELLO_FLAG_PROBE} so the TV never locks a session or sets {@code busy=1}.
      */
     public static ConnectionTestResult runConnectionTest(String host, int controlPort, boolean hevc) {
+        return runProbe(host, controlPort, hevc, 9, 180L, 160);
+    }
+
+    /** Runs a ~350 ms probe-only RTT/loss and {@code PNST} check for diagnostics export. */
+    public static ConnectionTestResult runQuickProbe(String host, int controlPort, boolean hevc) {
+        return runProbe(host, controlPort, hevc, 5, 60L, 120);
+    }
+
+    private static ConnectionTestResult runProbe(String host, int controlPort, boolean hevc,
+                                                 int probeCount, long spacingMs, int sockTimeoutMs) {
         int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
-        int probeCount = 9;
-        long spacingMs = 180L;
         int sent = 0;
         int recv = 0;
         double[] rtts = new double[probeCount];
@@ -329,7 +364,7 @@ public final class TvCastSpike {
 
         try (DatagramSocket sock = new DatagramSocket()) {
             try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
-            sock.setSoTimeout(160);
+            sock.setSoTimeout(sockTimeoutMs);
             InetAddress addr = InetAddress.getByName(host);
             DatagramPacket in = new DatagramPacket(rxBuf, rxBuf.length);
             for (int i = 0; i < probeCount; i++) {
@@ -614,6 +649,7 @@ public final class TvCastSpike {
             eventPos = 0;
             eventCount = 0;
         }
+        idrMonitor.reset();
         codec.start();
 
         startControlListener();
@@ -631,11 +667,17 @@ public final class TvCastSpike {
                         MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline,
                         -1
                 };
-        int[] bitrateModes = {
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                -1
-        };
+        int[] bitrateModes = preferCbr
+                ? new int[] {
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                        -1
+                }
+                : new int[] {
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                        -1
+                };
         boolean[] tryLatency = {true, false};
         RuntimeException last = null;
         for (int profile : profiles) {
@@ -724,7 +766,19 @@ public final class TvCastSpike {
                         int magic = ((buf[0] & 0xFF) << 24) | ((buf[1] & 0xFF) << 16)
                                 | ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
                         if (magic == MAGIC_IDR) {
-                            requestSyncFrame("tv-request");
+                            long nowMs = SystemClock.elapsedRealtime();
+                            int res = idrMonitor.onTvIdrRequest(nowMs, traceStartMs);
+                            if (res > 0) {
+                                boolean record = idrMonitor.shouldRecordIdrEvent();
+                                int n = idrMonitor.acceptedCount();
+                                requestSyncFrame("tv-request", record, record && n > 3 ? "tv-request #" + n : "tv-request");
+                                if (res == 2) {
+                                    recordEvent("poor_quality", "pnid_burst");
+                                    if (listener != null) {
+                                        mainHandler.post(() -> { if (!stopped) listener.onPoorQuality(); });
+                                    }
+                                }
+                            }
                         } else if (magic == MAGIC_DISCONNECT) {
                             InetAddress expected = targetAddr;
                             if (expected == null || pkt.getAddress().equals(expected)) {
@@ -788,13 +842,17 @@ public final class TvCastSpike {
     }
 
     public void requestSyncFrame(String reason) {
+        requestSyncFrame(reason, true, reason);
+    }
+
+    private void requestSyncFrame(String reason, boolean record, String eventDetail) {
         MediaCodec mc = codec;
         if (stopped || mc == null) return;
         try {
             Bundle b = new Bundle();
             b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
             mc.setParameters(b);
-            recordEvent("idr_req", reason);
+            if (record) recordEvent("idr_req", eventDetail);
             Log.i(TAG, "requested IDR sync frame (" + reason + ")");
         } catch (RuntimeException e) {
             Log.w(TAG, "requestSyncFrame failed: " + e.getMessage());
@@ -934,6 +992,11 @@ public final class TvCastSpike {
         }
         byte codecId = hevc ? CODEC_HEVC : CODEC_H264;
         byte[] pktBuf = new byte[HEADER_BYTES + Math.min(data.length, MAX_PAYLOAD)];
+        long paceChunkNs = 0L;
+        if (fragCnt > PACE_FRAG_THRESHOLD) {
+            int chunks = Math.max(1, (fragCnt - 1) / 4);
+            paceChunkNs = Math.min(PACE_MAX_CHUNK_NS, PACE_MAX_FRAME_NS / chunks);
+        }
 
         for (int i = 0; i < fragCnt; i++) {
             int off = i * MAX_PAYLOAD;
@@ -953,6 +1016,10 @@ public final class TvCastSpike {
             } catch (IOException e) {
                 if (!stopped) Log.w(TAG, "udp send failed: " + e.getMessage());
                 return;
+            }
+            if (paceChunkNs > 0L && (i & 3) == 3 && i + 1 < fragCnt) {
+                if (stopped) return;
+                java.util.concurrent.locks.LockSupport.parkNanos(paceChunkNs);
             }
         }
     }

@@ -16,6 +16,67 @@ public final class CastPolicy {
     public static final long AUTO_RECONNECT_PROBE_MS = 2000L;
     public static final long CODEC_RETRY_WINDOW_MS = 10_000L;
     public static final int CODEC_MAX_RETRIES = 1;
+    public static final long MIN_TV_IDR_INTERVAL_MS = 350L;
+    public static final long POOR_QUALITY_GRACE_MS = 5_000L;
+    public static final long POOR_QUALITY_WINDOW_MS = 10_000L;
+    public static final int POOR_QUALITY_IDR_THRESHOLD = 4;
+
+    /**
+     * Pure-Java sender-side {@code PNID} cooldown, burst poor-quality detector, and event-ring
+     * rate limiter so JVM tests can simulate IDR storms deterministically.
+     */
+    public static final class IdrMonitor {
+        private long lastAcceptedMs;
+        private final long[] burstMs = new long[POOR_QUALITY_IDR_THRESHOLD];
+        private int pos;
+        private int count;
+        private boolean notified;
+        private int acceptedCount;
+
+        public void reset() {
+            lastAcceptedMs = 0L;
+            pos = 0;
+            count = 0;
+            notified = false;
+            acceptedCount = 0;
+        }
+
+        /**
+         * Evaluates an incoming TV {@code PNID} request.
+         * Returns {@code 0} when throttled, {@code 1} when accepted normally, or {@code 2} when
+         * accepted and triggering the one-time poor-quality notice.
+         */
+        public int onTvIdrRequest(long nowMs, long sessionStartMs) {
+            if (lastAcceptedMs > 0L && nowMs >= lastAcceptedMs
+                    && (nowMs - lastAcceptedMs) < MIN_TV_IDR_INTERVAL_MS) {
+                return 0;
+            }
+            lastAcceptedMs = nowMs;
+            acceptedCount++;
+            if (!notified && sessionStartMs > 0L && (nowMs - sessionStartMs) >= POOR_QUALITY_GRACE_MS) {
+                burstMs[pos] = nowMs;
+                pos = (pos + 1) % POOR_QUALITY_IDR_THRESHOLD;
+                if (count < POOR_QUALITY_IDR_THRESHOLD) count++;
+                if (count >= POOR_QUALITY_IDR_THRESHOLD) {
+                    long oldest = burstMs[pos];
+                    if (nowMs - oldest <= POOR_QUALITY_WINDOW_MS) {
+                        notified = true;
+                        return 2;
+                    }
+                }
+            }
+            return 1;
+        }
+
+        /** Rate-limits {@code idr_req} events so IDR storms never evict {@code poor_quality}. */
+        public boolean shouldRecordIdrEvent() {
+            return acceptedCount <= 3 || (acceptedCount % 10) == 0;
+        }
+
+        public int acceptedCount() {
+            return acceptedCount;
+        }
+    }
 
     public enum DefaultHandheldMode {
         COMPANION,
@@ -129,28 +190,67 @@ public final class CastPolicy {
         return tvNames.size() + " TVs nearby: Tap to cast";
     }
 
-    public static final int[] QUALITY_MBPS = {15, 20, 30, 40};
-    public static final String[] QUALITY_LABELS = {"Smooth", "Balanced", "Crisp", "Max"};
+    public static final int[] QUALITY_MBPS = {8, 20, 30, 40};
+    public static final String[] QUALITY_LABELS = {"Low", "Balanced", "High", "Max"};
 
-    /** Restricts stream bitrate to the supported presets (default 20 Mbps). */
+    /** Restricts stream bitrate to the supported presets (migrating legacy 15 -> 8, default 20). */
     public static int sanitizeBitrate(int mbps) {
-        return (mbps == 15 || mbps == 20 || mbps == 30 || mbps == 40) ? mbps : 20;
+        if (mbps == 15) return 8;
+        return (mbps == 8 || mbps == 20 || mbps == 30 || mbps == 40) ? mbps : 20;
+    }
+
+    /** Returns the target encoder width for a stream quality preset (Low uses 720p). */
+    public static int streamWidth(int mbps) {
+        return sanitizeBitrate(mbps) <= 8 ? 1280 : 1920;
+    }
+
+    /** Returns the target encoder height for a stream quality preset (Low uses 720p). */
+    public static int streamHeight(int mbps) {
+        return sanitizeBitrate(mbps) <= 8 ? 720 : 1080;
+    }
+
+    /** Returns true when the preset should prefer CBR (all presets prefer VBR so quiet scenes stay small on weak Wi-Fi). */
+    public static boolean preferCbr(int mbps) {
+        return false;
     }
 
     /** Returns the player-facing preset label for a supported bitrate. */
     public static String qualityLabel(int mbps) {
         switch (sanitizeBitrate(mbps)) {
-            case 15: return "Smooth";
-            case 30: return "Crisp";
+            case 8: return "Low";
+            case 30: return "High";
             case 40: return "Max";
             default: return "Balanced";
         }
     }
 
-    /** Returns a compact label + bitrate summary, e.g. {@code Balanced (20 Mbps)}. */
+    /** Returns the resolution and bitrate label shown beside the quality slider. */
+    public static String qualityValueLabel(int mbps) {
+        int br = sanitizeBitrate(mbps);
+        return streamHeight(br) + "p, " + br + " Mbps";
+    }
+
+    /** Returns a compact label + resolution + bitrate summary, e.g. {@code Balanced (1080p, 20 Mbps)}. */
     public static String qualitySummary(int mbps) {
         int br = sanitizeBitrate(mbps);
-        return qualityLabel(br) + " (" + br + " Mbps)";
+        return qualityLabel(br) + " (" + qualityValueLabel(br) + ")";
+    }
+
+    /** Returns the next lower quality preset bitrate, or {@code -1} when already at Low (8 Mbps). */
+    public static int nextLowerBitrate(int mbps) {
+        switch (sanitizeBitrate(mbps)) {
+            case 40: return 30;
+            case 30: return 20;
+            case 20: return 8;
+            default: return -1;
+        }
+    }
+
+    /** Returns a one-time poor-Wi-Fi suggestion naming the next lower preset, or {@code null} at Low. */
+    public static String poorQualityNotice(int mbps) {
+        int next = nextLowerBitrate(mbps);
+        if (next <= 0) return null;
+        return "Spotty Wi-Fi: try lowering Stream quality to " + qualitySummary(next) + " in Cast menu";
     }
 
     /**

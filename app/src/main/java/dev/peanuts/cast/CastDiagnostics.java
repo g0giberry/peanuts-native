@@ -74,6 +74,7 @@ public final class CastDiagnostics {
         public double lossPct = -1.0;
         public String lastError = "";
         public String[] sensitiveTokens = new String[0];
+        public String[] nameTokens = new String[0];
         public boolean includeTraces;
         public String handheldTraceJson = "";
         public String tvTraceJson = "";
@@ -114,10 +115,59 @@ public final class CastDiagnostics {
         return s;
     }
 
+    /** Returns true when a Wi-Fi frequency in MHz falls in the 2.4 GHz band. */
+    public static boolean isWifi24Ghz(int freqMhz) {
+        return freqMhz >= 2400 && freqMhz <= 2500;
+    }
+
+    /**
+     * Formats non-location Wi-Fi RF link telemetry for diagnostics
+     * (for example {@code wifi(2.4GHz/72M/-71dBm/n)}), or {@code "wifi"} when unavailable.
+     */
+    public static String formatWifiSummary(int freqMhz, int linkMbps, int rssiDbm, int wifiStandard) {
+        StringBuilder parts = new StringBuilder(32);
+        if (freqMhz >= 2400 && freqMhz <= 2500) appendWifiPart(parts, "2.4GHz");
+        else if (freqMhz >= 4900 && freqMhz < 5925) appendWifiPart(parts, "5GHz");
+        else if (freqMhz >= 5925 && freqMhz <= 7125) appendWifiPart(parts, "6GHz");
+        if (linkMbps > 0) appendWifiPart(parts, linkMbps + "M");
+        if (rssiDbm > -127 && rssiDbm < 0) appendWifiPart(parts, rssiDbm + "dBm");
+        String std = wifiStandardLabel(wifiStandard);
+        if (!std.isEmpty()) appendWifiPart(parts, std);
+        return parts.length() == 0 ? "wifi" : "wifi(" + parts + ")";
+    }
+
+    private static void appendWifiPart(StringBuilder sb, String part) {
+        if (sb.length() > 0) sb.append('/');
+        sb.append(part);
+    }
+
+    private static String wifiStandardLabel(int std) {
+        switch (std) {
+            case 4: return "n";
+            case 5: return "ac";
+            case 6: return "ax";
+            case 7: return "ad";
+            case 8: return "be";
+            default: return "";
+        }
+    }
+
+    private static String[] mergeTokens(String[] a, String[] b) {
+        int la = a == null ? 0 : a.length;
+        int lb = b == null ? 0 : b.length;
+        if (la == 0) return b == null ? new String[0] : b;
+        if (lb == 0) return a;
+        String[] out = new String[la + lb];
+        System.arraycopy(a, 0, out, 0, la);
+        System.arraycopy(b, 0, out, la, lb);
+        return out;
+    }
+
     /** Formats a scrubbed, deterministic, pretty-printed JSON diagnostics report. */
     public static String buildReportJson(ReportInput in) {
         ReportInput r = in == null ? new ReportInput() : in;
         String[] tokens = r.sensitiveTokens;
+        String[] freeTextTokens = mergeTokens(r.sensitiveTokens, r.nameTokens);
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\n");
         appendString(sb, "handheld_build", sanitizeBuild(r.handheldBuild, tokens), true);
@@ -150,11 +200,11 @@ public final class CastDiagnostics {
         appendNullableNumber(sb, "rtt_ms", r.rttMs, 2, true);
         appendNullableNumber(sb, "rtt_p95_ms", r.rttP95Ms, 2, true);
         appendNullableNumber(sb, "loss_pct", r.lossPct, 1, true);
-        appendString(sb, "last_error", scrubPii(r.lastError, tokens), r.includeTraces);
+        appendString(sb, "last_error", scrubPii(r.lastError, freeTextTokens), r.includeTraces);
         if (r.includeTraces) {
             appendRawJsonOrNull(sb, "handheld_trace", r.handheldTraceJson, tokens, true);
             appendRawJsonOrNull(sb, "tv_trace", r.tvTraceJson, tokens, true);
-            appendStringArray(sb, "host_tail", r.hostTail, tokens, false);
+            appendStringArray(sb, "host_tail", r.hostTail, freeTextTokens, false);
         }
         sb.append("}\n");
         return sb.toString();

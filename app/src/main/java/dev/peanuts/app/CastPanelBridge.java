@@ -34,6 +34,7 @@ final class CastPanelBridge {
             @Override public boolean isHandheldModeNow() { return game.isHandheldModeNow(); }
             @Override public void onAutoDockedChanged(boolean enabled) { game.onCastAutoDockedChanged(enabled); }
             @Override public boolean isPrivateAudioConnected() { return game.isPrivateAudioConnected(); }
+            @Override public boolean isOn24GhzWifi() { return game.isCastOn24GhzWifi(); }
             @Override public void onAudioRouteChanged(CastPolicy.AudioRoute route) { game.onCastAudioRouteChanged(route); }
             @Override public void runConnectionTest(String host, int controlPort, String targetName, Consumer<String> onDone) {
                 game.runCastConnectionTest(host, controlPort, targetName, onDone);

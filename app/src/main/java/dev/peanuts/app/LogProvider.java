@@ -38,9 +38,15 @@ public final class LogProvider extends ContentProvider {
 
     static Uri uri(File log) { return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(log.getName())); }
 
+    private boolean allowedName(String n) {
+        return n != null && !n.isEmpty() && !n.startsWith(".") && !n.contains("/")
+                && (n.endsWith(".log") || n.endsWith(DIGEST) || n.endsWith(".json"));
+    }
+
     private File file(Uri uri) throws FileNotFoundException {
+        if (uri.getPathSegments().size() != 1) throw new FileNotFoundException(String.valueOf(uri));
         String n = uri.getLastPathSegment();
-        if (n == null || n.contains("/") || !(n.endsWith(".log") || n.endsWith(DIGEST))) throw new FileNotFoundException(String.valueOf(uri));
+        if (!allowedName(n)) throw new FileNotFoundException(String.valueOf(uri));
         File f = new File(dir(getContext()), n);
         if (!f.isFile()) throw new FileNotFoundException(f.getPath());
         return f;
@@ -56,12 +62,27 @@ public final class LogProvider extends ContentProvider {
     @Override public Cursor query(Uri uri, String[] projection, String selection, String[] args, String sort) {
         File f;
         try { f = file(uri); } catch (FileNotFoundException e) { return null; }
-        MatrixCursor c = new MatrixCursor(new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-        c.addRow(new Object[] {f.getName(), f.length()});
+        String[] cols = (projection == null || projection.length == 0)
+                ? new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}
+                : projection;
+        Object[] row = new Object[cols.length];
+        for (int i = 0; i < cols.length; i++) {
+            if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) row[i] = f.getName();
+            else if (OpenableColumns.SIZE.equals(cols[i])) row[i] = f.length();
+            else if ("mime_type".equals(cols[i])) row[i] = getType(uri);
+            else row[i] = null;
+        }
+        MatrixCursor c = new MatrixCursor(cols, 1);
+        c.addRow(row);
         return c;
     }
 
-    @Override public String getType(Uri uri) { return "text/plain"; }
+    @Override public String getType(Uri uri) {
+        if (uri == null || uri.getPathSegments().size() != 1) return null;
+        String n = uri.getLastPathSegment();
+        if (!allowedName(n)) return null;
+        return n.endsWith(".json") ? "application/json" : "text/plain";
+    }
     @Override public Uri insert(Uri uri, ContentValues v) { throw new UnsupportedOperationException(); }
     @Override public int delete(Uri uri, String s, String[] a) { throw new UnsupportedOperationException(); }
     @Override public int update(Uri uri, ContentValues v, String s, String[] a) { throw new UnsupportedOperationException(); }

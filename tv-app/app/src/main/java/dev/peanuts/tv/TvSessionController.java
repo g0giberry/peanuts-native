@@ -12,6 +12,8 @@ import android.media.MediaFormat;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.TransportInfo;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.SystemClock;
@@ -60,6 +62,7 @@ final class TvSessionController {
         void onVideoLocked();
         void onPausedCountdown(int remainSec, String sender);
         void onHudStats(String hudText);
+        void onPoorQualityHint(String message);
         void onResetToIdle();
     }
 
@@ -83,6 +86,8 @@ final class TvSessionController {
     private volatile long lastPrewarmMs;
     private volatile InetAddress lastSenderAddr;
     private volatile String lastSender = "none";
+    private volatile InetAddress lastDisconnectedSender;
+    private volatile long lastDisconnectMs;
 
     private TvCastBeacon beacon;
     private WifiManager.WifiLock wifiLock;
@@ -96,6 +101,8 @@ final class TvSessionController {
 
     // Dedicated lifecycle lock (never synchronize on Activity.this)
     private final Object resetLock = new Object();
+    // Serializes 1 Hz stats/trace/notice emission between drainLoop and watchdog tick
+    private final Object reportLock = new Object();
 
     // Audio state guarded by audioLock (leaf lock; never acquire statsLock inside)
     private final Object audioLock = new Object();
@@ -111,6 +118,7 @@ final class TvSessionController {
     private final Object codecLock = new Object();
     private MediaCodec codec;
     private int activeCodecId = -1;
+    private byte[] activeConfig;
     private byte[] cachedConfig;
     private int videoW = 1920;
     private int videoH = 1080;
@@ -149,6 +157,7 @@ final class TvSessionController {
     private volatile long totalSuperseded;
     private volatile long totalSlips;
     private volatile long totalAudDrops;
+    private volatile long totalIdrReqs;
     private volatile int lastAudUnderruns;
     private volatile int lastAudPerfMode = -1;
     private volatile String decoderColorSummary = "";
@@ -156,6 +165,44 @@ final class TvSessionController {
     private volatile String displayModeSummary = "";
     private volatile String probedDecoderName;
     private volatile boolean probedDecoderHw;
+
+    private static final class LastSessionSnapshot {
+        final boolean valid;
+        final double fps;
+        final double decodeMs;
+        final double mbps;
+        final long drops;
+        final long sup;
+        final long slips;
+        final int step;
+        final long audDrops;
+        final int audUnderruns;
+        final int audPerfMode;
+        final String color;
+        final long idrReqs;
+
+        LastSessionSnapshot(boolean valid, double fps, double decodeMs, double mbps,
+                            long drops, long sup, long slips, int step,
+                            long audDrops, int audUnderruns, int audPerfMode,
+                            String color, long idrReqs) {
+            this.valid = valid;
+            this.fps = fps;
+            this.decodeMs = decodeMs;
+            this.mbps = mbps;
+            this.drops = drops;
+            this.sup = sup;
+            this.slips = slips;
+            this.step = step;
+            this.audDrops = audDrops;
+            this.audUnderruns = audUnderruns;
+            this.audPerfMode = audPerfMode;
+            this.color = color == null ? "" : color;
+            this.idrReqs = idrReqs;
+        }
+    }
+
+    private LastSessionSnapshot lastSessionSnapshot =
+            new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0, -1, "", 0L);
 
     // Rolling 120s streaming-health trace & discrete events (retained across resetToIdle for post-session Share)
     private static final int TV_TRACE_MAX = 120;
@@ -174,6 +221,8 @@ final class TvSessionController {
             new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
     private int prevReportedStep = -1;
     private int prevReportedUnderruns;
+    private long prevReportedIdrReqs;
+    private final TvReceiverPolicy.QualityMonitor qualityMonitor = new TvReceiverPolicy.QualityMonitor();
     private final Object traceSnapLock = new Object();
     private int traceSnapshotSeq;
     private int traceSnapshotId;
@@ -286,6 +335,9 @@ final class TvSessionController {
             Log.i(TAG, "stream idle timeout; returning to idle");
             recordTraceEvent("watchdog_idle", "idle timeout");
             bgExec.execute(() -> resetToIdle("idle-timeout"));
+        } else if (cur == StreamState.STREAMING && next == StreamState.STREAMING) {
+            // Keep stats, traceRing, and poor-quality toast alive during total video freezes.
+            bgExec.execute(this::maybeReportStats);
         }
     }
 
@@ -302,13 +354,26 @@ final class TvSessionController {
             }
             Log.i(TAG, "resetToIdle (" + reason + ", sender=" + lastSender + ")");
             TvFramePacer.CadenceSnapshot finalCad = framePacer.cadenceSnapshot();
+            int finalStep = framePacer.stepVsyncs();
             synchronized (traceLock) {
                 if (finalCad.samples > 0 || lastCadenceSnapshot.samples == 0) {
                     lastCadenceSnapshot = finalCad;
                 }
+                if (finalCad.samples > 0 || lastWinFps > 0.0 || totalDrops > 0L || totalIdrReqs > 0L) {
+                    lastSessionSnapshot = new LastSessionSnapshot(
+                            true, lastWinFps, lastWinDecodeMs, lastWinMbps,
+                            totalDrops, totalSuperseded, totalSlips, finalStep,
+                            totalAudDrops, lastAudUnderruns, lastAudPerfMode,
+                            decoderColorSummary, totalIdrReqs);
+                }
                 traceActiveForSession = false;
             }
             recordTraceEvent("reset_idle", reason);
+            InetAddress prevSender = lastSenderAddr;
+            if (prevSender != null) {
+                lastDisconnectedSender = prevSender;
+                lastDisconnectMs = SystemClock.elapsedRealtime();
+            }
             sessionEpoch++;
             streamState = StreamState.IDLE;
             activeSessionId = 0L;
@@ -333,9 +398,12 @@ final class TvSessionController {
             totalSuperseded = 0L;
             totalSlips = 0L;
             totalAudDrops = 0L;
+            totalIdrReqs = 0L;
             lastAudUnderruns = 0;
             lastAudPerfMode = -1;
             decoderColorSummary = "";
+            prevReportedIdrReqs = 0L;
+            qualityMonitor.reset();
 
             synchronized (statsLock) {
                 submitTimesNs.clear();
@@ -428,6 +496,8 @@ final class TvSessionController {
             } else {
                 status = TvReceiverPolicy.HELLO_STATUS_OK;
                 if (!probeOnly) {
+                    lastDisconnectMs = 0L;
+                    lastDisconnectedSender = null;
                     beginTraceSession("pnhe");
                     activeSessionId = hello.sessionId;
                     lastSenderAddr = from;
@@ -510,7 +580,11 @@ final class TvSessionController {
             eventCount = 0;
             prevReportedStep = -1;
             prevReportedUnderruns = 0;
+            prevReportedIdrReqs = 0L;
+            totalIdrReqs = 0L;
+            qualityMonitor.reset();
             lastCadenceSnapshot = new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+            lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0, -1, "", 0L);
         }
         recordTraceEvent("session_start", trigger);
     }
@@ -603,21 +677,42 @@ final class TvSessionController {
         String tvBuild = "v" + BuildConfig.VERSION_NAME
                 + " (" + BuildConfig.TV_BRANCH + "@" + BuildConfig.TV_COMMIT + ")";
         TvFramePacer.CadenceSnapshot cad = currentCadenceSnapshot();
+        LastSessionSnapshot snap;
+        synchronized (traceLock) {
+            snap = lastSessionSnapshot;
+        }
+        boolean useSnap = streamState == StreamState.IDLE && snap.valid;
+        String stateStr = useSnap ? "idle(last)" : streamState.name().toLowerCase(Locale.ROOT);
+        double outFps = useSnap ? snap.fps : lastWinFps;
+        double outDecMs = useSnap ? snap.decodeMs : lastWinDecodeMs;
+        double outMbps = useSnap ? snap.mbps : lastWinMbps;
+        long outDrops = Math.max(0L, useSnap ? snap.drops : totalDrops);
+        long outSup = Math.max(0L, useSnap ? snap.sup : totalSuperseded);
+        long outSlips = Math.max(0L, useSnap ? snap.slips : totalSlips);
+        int outStep = useSnap ? snap.step : framePacer.stepVsyncs();
+        long outAudDrops = Math.max(0L, useSnap ? snap.audDrops : totalAudDrops);
+        int outAudUnder = Math.max(0, useSnap ? snap.audUnderruns : lastAudUnderruns);
+        int outAudPerf = useSnap ? snap.audPerfMode : lastAudPerfMode;
+        String outColor = useSnap ? snap.color : decoderColorSummary;
+        long outIdrReqs = Math.max(0L, useSnap ? snap.idrReqs : totalIdrReqs);
+
         String cadPart = cad.samples > 0
-                ? String.format(Locale.ROOT, " cad=%.1f%% p95=%.1fms", cad.onCadencePct, cad.p95Ms)
+                ? String.format(Locale.ROOT, " cad=%.1f%% p95=%.1fms reanch=%d",
+                        cad.onCadencePct, cad.p95Ms, Math.max(0, cad.reanchors))
                 : "";
         String tvPacer = String.format(Locale.ROOT,
-                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f%s",
-                streamState.name().toLowerCase(Locale.ROOT),
+                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f idr=%d%s",
+                stateStr,
                 latencyPreset.key,
-                framePacer.stepVsyncs(),
-                Math.max(0L, totalSuperseded),
-                Math.max(0L, totalSlips),
-                Math.max(0.0, lastWinMbps),
+                outStep,
+                outSup,
+                outSlips,
+                Math.max(0.0, outMbps),
+                outIdrReqs,
                 cadPart);
-        String tvAudio = "perf=" + lastAudPerfMode
-                + " adrop=" + Math.max(0L, totalAudDrops)
-                + " under=" + Math.max(0, lastAudUnderruns);
+        String tvAudio = "perf=" + outAudPerf
+                + " adrop=" + outAudDrops
+                + " under=" + outAudUnder;
         StringBuilder sb = new StringBuilder(512);
         sb.append('{');
         appendJsonStr(sb, "tv_build", tvBuild, true);
@@ -630,12 +725,12 @@ final class TvSessionController {
         sb.append("\"decoder_hw\":").append(decHw ? "true" : "false").append(',');
         sb.append("\"tv_low_latency\":").append(decoderLowLatency ? "true" : "false").append(',');
         sb.append("\"tv_op_rate\":").append(decoderOpRate).append(',');
-        appendJsonStr(sb, "tv_color", decoderColorSummary, true);
-        sb.append("\"tv_fps\":").append(String.format(Locale.ROOT, "%.1f", lastWinFps)).append(',');
-        sb.append("\"decode_ms\":").append(String.format(Locale.ROOT, "%.2f", lastWinDecodeMs)).append(',');
-        sb.append("\"drops\":").append(Math.max(0L, totalDrops)).append(',');
+        appendJsonStr(sb, "tv_color", outColor, true);
+        sb.append("\"tv_fps\":").append(String.format(Locale.ROOT, "%.1f", outFps)).append(',');
+        sb.append("\"decode_ms\":").append(String.format(Locale.ROOT, "%.2f", outDecMs)).append(',');
+        sb.append("\"drops\":").append(outDrops).append(',');
         appendJsonStr(sb, "tv_pacer", tvPacer, true);
-        sb.append("\"audio_underruns\":").append(Math.max(0, lastAudUnderruns)).append(',');
+        sb.append("\"audio_underruns\":").append(outAudUnder).append(',');
         appendJsonStr(sb, "tv_audio", tvAudio, true);
         appendJsonStr(sb, "tv_last_error", lastError, false);
         sb.append('}');
@@ -691,10 +786,38 @@ final class TvSessionController {
             NetworkCapabilities caps = cm.getNetworkCapabilities(net);
             if (caps == null) return "unknown";
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                WifiInfo wi = null;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    TransportInfo ti = caps.getTransportInfo();
+                    if (ti instanceof WifiInfo) wi = (WifiInfo) ti;
+                }
+                if (wi == null) {
+                    wi = readLegacyWifiInfo(c);
+                }
+                int freq = wi != null ? wi.getFrequency() : -1;
+                int link = wi != null ? wi.getLinkSpeed() : -1;
+                int rssi = wi != null ? wi.getRssi() : -127;
+                if ((rssi <= -127 || rssi >= 0) && Build.VERSION.SDK_INT >= 29) {
+                    int sig = caps.getSignalStrength();
+                    if (sig != Integer.MIN_VALUE) rssi = sig;
+                }
+                int std = (wi != null && Build.VERSION.SDK_INT >= 30) ? wi.getWifiStandard() : 0;
+                return TvReceiverPolicy.formatWifiSummary(freq, link, rssi, std);
+            }
             return "other";
         } catch (RuntimeException ignored) {
             return "unknown";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static WifiInfo readLegacyWifiInfo(Context c) {
+        try {
+            WifiManager wm = c.getApplicationContext().getSystemService(WifiManager.class);
+            return wm != null ? wm.getConnectionInfo() : null;
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 
@@ -957,6 +1080,14 @@ final class TvSessionController {
                 int payloadLen = len - HEADER_BYTES;
                 if (fragCnt == 0 || fragIdx >= fragCnt) continue;
 
+                boolean isConfigPkt = frameId == 0 && (flags & FLAG_CONFIG) != 0;
+                if (!isConfigPkt && streamState == StreamState.IDLE
+                        && TvReceiverPolicy.shouldIgnorePostDisconnectVideo(
+                                SystemClock.elapsedRealtime(), lastDisconnectMs,
+                                sender.equals(lastDisconnectedSender))) {
+                    continue;
+                }
+
                 lastSenderAddr = sender;
                 lastSender = sender.getHostAddress();
                 maybeSendRefreshPeriod(sender);
@@ -974,8 +1105,15 @@ final class TvSessionController {
                         System.arraycopy(buf, HEADER_BYTES, cfg, 0, payloadLen);
                         cachedConfig = cfg;
                         Log.i(TAG, "received CODEC_CONFIG (" + cfg.length + "B, codec=" + codecId + ") hex=" + hexHead(cfg, 16));
-                        boolean had = activeCodecId == codecId && codec != null;
-                        if (ensureDecoder(codecId, cfg, localEpoch) && !had) {
+                        boolean sameConfig;
+                        synchronized (codecLock) {
+                            sameConfig = activeCodecId == codecId && codec != null
+                                    && Arrays.equals(activeConfig, cfg);
+                        }
+                        if (ensureDecoder(codecId, cfg, localEpoch) && !sameConfig) {
+                            curFrameId = -1;
+                            lastFedFrameId = -1;
+                            waitingForIdr = true;
                             requestIdr(sender);
                         }
                     }
@@ -995,14 +1133,16 @@ final class TvSessionController {
                     requestIdr(sender);
                 }
 
+                // Ignore stale or duplicate fragments BEFORE incomplete-frame drop/IDR checks.
+                if (TvReceiverPolicy.isStaleOrDuplicateFrame(lastFedFrameId, curFrameId, frameId)) {
+                    continue;
+                }
+
                 if (frameId != curFrameId) {
                     if (curFrameId >= 0 && curRecvCnt < curFragCnt) {
                         synchronized (statsLock) { winDrops++; }
                         waitingForIdr = true;
                         requestIdr(sender);
-                    }
-                    if (curFrameId >= 0 && frameId < curFrameId && (curFrameId - frameId) < 1000) {
-                        continue;
                     }
                     curFrameId = frameId;
                     curFragCnt = fragCnt;
@@ -1056,14 +1196,10 @@ final class TvSessionController {
                             synchronized (statsLock) { winDrops++; }
                             waitingForIdr = true;
                         }
-                        if (waitingForIdr) {
-                            if (isKey) {
-                                waitingForIdr = false;
-                            } else {
-                                requestIdr(sender);
-                                curFrameId = -1;
-                                continue;
-                            }
+                        if (waitingForIdr && !isKey) {
+                            requestIdr(sender);
+                            curFrameId = -1;
+                            continue;
                         }
                         boolean hasDecoder;
                         synchronized (codecLock) {
@@ -1071,10 +1207,14 @@ final class TvSessionController {
                         }
                         byte[] seed = hasDecoder ? null : (isKey ? Arrays.copyOf(assembled, totalLen) : cachedConfig);
                         if (!ensureDecoder(curCodec, seed, localEpoch)) {
+                            waitingForIdr = true;
                             if (!isKey) requestIdr(sender);
-                        } else {
+                        } else if (feedDecoder(assembled, totalLen, curPtsUs, isKey)) {
+                            waitingForIdr = false;
                             lastFedFrameId = curFrameId;
-                            feedDecoder(assembled, totalLen, curPtsUs, isKey);
+                        } else {
+                            waitingForIdr = true;
+                            requestIdr(sender);
                         }
                         curFrameId = -1;
                     }
@@ -1090,7 +1230,10 @@ final class TvSessionController {
         if (s == null || !s.isValid()) return false;
         synchronized (codecLock) {
             if (epoch != sessionEpoch) return false;
-            if (codec != null && activeCodecId == codecId) return true;
+            if (codec != null && activeCodecId == codecId
+                    && (seedData == null || Arrays.equals(activeConfig, seedData))) {
+                return true;
+            }
             if (seedData == null || seedData.length == 0) return false;
             stopDecoderLocked();
             String mime = codecId == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
@@ -1126,9 +1269,17 @@ final class TvSessionController {
                     mc.start();
                     codec = mc;
                     activeCodecId = codecId;
+                    activeConfig = Arrays.copyOf(seedData, seedData.length);
                     decoderName = mc.getName();
                     decoderHw = mc.getCodecInfo().isHardwareAccelerated();
-                    decoderLowLatency = (Build.VERSION.SDK_INT >= 30);
+                    boolean llSupported = false;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            llSupported = mc.getCodecInfo().getCapabilitiesForType(mime)
+                                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+                        } catch (RuntimeException ignored) {}
+                    }
+                    decoderLowLatency = llSupported;
                     decoderOpRate = opRate;
                     lastError = "";
                     MediaFormat outFmt = mc.getOutputFormat();
@@ -1155,20 +1306,21 @@ final class TvSessionController {
         }
     }
 
-    private void feedDecoder(byte[] data, int len, long ptsUs, boolean isKey) {
+    private boolean feedDecoder(byte[] data, int len, long ptsUs, boolean isKey) {
         MediaCodec mc;
         synchronized (codecLock) { mc = codec; }
-        if (mc == null) return;
+        if (mc == null) return false;
         try {
             int inIdx = mc.dequeueInputBuffer(5_000);
             if (inIdx < 0) {
                 synchronized (statsLock) { winDrops++; }
-                return;
+                return false;
             }
             ByteBuffer inBuf = mc.getInputBuffer(inIdx);
             if (inBuf == null || inBuf.capacity() < len) {
                 mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0);
-                return;
+                synchronized (statsLock) { winDrops++; }
+                return false;
             }
             inBuf.clear();
             inBuf.put(data, 0, len);
@@ -1180,8 +1332,11 @@ final class TvSessionController {
             }
             int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
             mc.queueInputBuffer(inIdx, 0, len, localPtsUs, flags);
+            return true;
         } catch (RuntimeException e) {
             if (running) Log.w(TAG, "feedDecoder error: " + e.getMessage());
+            synchronized (statsLock) { winDrops++; }
+            return false;
         }
     }
 
@@ -1243,6 +1398,13 @@ final class TvSessionController {
     }
 
     private void maybeReportStats() {
+        synchronized (reportLock) {
+            if (streamState != StreamState.STREAMING) return;
+            maybeReportStatsLocked();
+        }
+    }
+
+    private void maybeReportStatsLocked() {
         double secs, fps, mbps, avgDecMs, minDecMs, maxDecMs, audMbps;
         long drops, audPkts, audDrops;
         int sup;
@@ -1300,7 +1462,18 @@ final class TvSessionController {
         if (audUnder > prevReportedUnderruns) {
             recordTraceEvent("audio_underrun", "+" + (audUnder - prevReportedUnderruns) + " total=" + audUnder);
         }
+        int audUnderDelta = Math.max(0, audUnder - prevReportedUnderruns);
         prevReportedUnderruns = audUnder;
+        long idrNow = totalIdrReqs;
+        long idrDelta = Math.max(0L, idrNow - prevReportedIdrReqs);
+        prevReportedIdrReqs = idrNow;
+
+        String triggerDetail = qualityMonitor.recordSecond(
+                SystemClock.elapsedRealtime(), traceSessionStartMs, drops, idrDelta, audUnderDelta);
+        if (triggerDetail != null) {
+            recordTraceEvent("poor_quality", triggerDetail);
+            listener.onPoorQualityHint(TvReceiverPolicy.poorQualityHint(latencyPreset));
+        }
 
         String line = String.format(Locale.ROOT,
                 "Peanuts TV  %dx%d  |  %.1f fps (%dx)  |  dec %.1f ms (%.1f-%.1f)  |  sup %d  |  slip %d  |  lead %.1f ms  |  drops %d  |  %.1f Mbps\nAudio: %.2f Mbps (%d pkt/s, drop %d, under %d)  |  %s -> %s:%d\nOK: hide HUD  |  Menu / Down: settings  |  Back x2: disconnect",
@@ -1343,7 +1516,10 @@ final class TvSessionController {
             if (s == null || s.isClosed()) return;
             byte[] req = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_IDR);
             s.send(new DatagramPacket(req, req.length, sender, CONTROL_PORT));
-            recordTraceEvent("idr_req", "gap/recovery");
+            totalIdrReqs++;
+            if (TvReceiverPolicy.shouldRecordIdrEvent(totalIdrReqs)) {
+                recordTraceEvent("idr_req", totalIdrReqs <= 3L ? "gap/recovery" : "gap/recovery #" + totalIdrReqs);
+            }
         } catch (IOException ignored) {}
     }
 
@@ -1380,6 +1556,7 @@ final class TvSessionController {
         MediaCodec mc = codec;
         codec = null;
         activeCodecId = -1;
+        activeConfig = null;
         if (mc != null) {
             try { mc.flush(); } catch (RuntimeException ignored) {}
             try { mc.stop(); } catch (RuntimeException ignored) {}

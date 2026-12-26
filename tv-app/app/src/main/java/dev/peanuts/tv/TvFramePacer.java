@@ -50,6 +50,7 @@ public final class TvFramePacer {
     private long lastNowNs;
     private long cadenceWinStartNs;
     private int cadenceWinFrames;
+    private int cadenceFastFrames;
     private int stepVsyncs = 1;
     private int fastDownCount;
     private int fastDownSuppress;
@@ -93,6 +94,7 @@ public final class TvFramePacer {
         lastNowNs = 0L;
         cadenceWinStartNs = 0L;
         cadenceWinFrames = 0;
+        cadenceFastFrames = 0;
         stepVsyncs = 1;
         fastDownCount = 0;
         fastDownSuppress = 0;
@@ -131,6 +133,7 @@ public final class TvFramePacer {
             lastNowNs = nowNs;
             cadenceWinStartNs = nowNs;
             cadenceWinFrames = 0;
+            cadenceFastFrames = 0;
             fastDownCount = 0;
             if (freshAnchor) {
                 stepVsyncs = 1;
@@ -229,12 +232,20 @@ public final class TvFramePacer {
     }
 
     private void updateSourceCadence(long nowNs, long dtNs, long periodNs) {
+        if (stepVsyncs == 1 && dtNs > (periodNs * 9L) / 2L) {
+            // Wi-Fi or IDR stall gap (>75 ms at 60 Hz): reset window so stalls never fake 30 fps.
+            cadenceWinStartNs = nowNs;
+            cadenceWinFrames = 0;
+            cadenceFastFrames = 0;
+            return;
+        }
         if (stepVsyncs > 1) {
             if (dtNs > stepVsyncs * periodNs * 2L) {
                 fastDownSuppress = FAST_DOWN_STALL_COOLDOWN_FRAMES;
                 fastDownCount = 0;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
+                cadenceFastFrames = 0;
                 return;
             }
             if (fastDownSuppress > 0) {
@@ -242,6 +253,7 @@ public final class TvFramePacer {
                 fastDownCount = 0;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
+                cadenceFastFrames = 0;
                 return;
             }
         }
@@ -253,6 +265,7 @@ public final class TvFramePacer {
                 stepChanges++;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
+                cadenceFastFrames = 0;
                 fastDownCount = 0;
                 emaCooldown = EMA_COOLDOWN_FRAMES;
                 return;
@@ -262,11 +275,16 @@ public final class TvFramePacer {
         }
 
         // Windowed mean interval is immune to symmetric ±15 ms Wi-Fi arrival jitter.
+        if (dtNs > 0L && dtNs <= (periodNs * 14L) / 10L) {
+            cadenceFastFrames++;
+        }
         cadenceWinFrames++;
         if (cadenceWinFrames < CADENCE_WINDOW_FRAMES) return;
         long spanNs = nowNs - cadenceWinStartNs;
+        int fastInWin = cadenceFastFrames;
         cadenceWinStartNs = nowNs;
         cadenceWinFrames = 0;
+        cadenceFastFrames = 0;
         if (spanNs <= 0L) return;
 
         double avgIntervalNs = spanNs / (double) CADENCE_WINDOW_FRAMES;
@@ -280,6 +298,9 @@ public final class TvFramePacer {
             detected = 3;
         } else {
             detected = MAX_STEP_VSYNCS;
+        }
+        if (detected > 1 && fastInWin >= (CADENCE_WINDOW_FRAMES / 2)) {
+            detected = 1;
         }
         if (detected != stepVsyncs) {
             stepVsyncs = detected;

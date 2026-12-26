@@ -139,6 +139,13 @@ public final class TvReceiverPolicyJvmTest {
         check(TvReceiverPolicy.hasFrameGap(10, 12), "skipped frame detected as gap");
         check(TvReceiverPolicy.hasFrameGap(10, 15), "multi-frame jump detected as gap");
 
+        // Wi-Fi RF formatting & poor-quality hints
+        eq(TvReceiverPolicy.formatWifiSummary(2437, 72, -71, 4), "wifi(2.4GHz/72M/-71dBm/n)", "tv 2.4GHz n");
+        eq(TvReceiverPolicy.formatWifiSummary(5180, 433, -60, 5), "wifi(5GHz/433M/-60dBm/ac)", "tv 5GHz ac");
+        eq(TvReceiverPolicy.formatWifiSummary(-1, -1, -127, 0), "wifi", "tv unknown wifi");
+        check(TvReceiverPolicy.poorQualityHint(LatencyPreset.LOW_LATENCY).contains("Wi-Fi Smooth"), "low hint mentions Wi-Fi Smooth");
+        check(TvReceiverPolicy.poorQualityHint(LatencyPreset.WIFI_SMOOTH).contains("Low (720p)"), "smooth hint mentions Low (720p)");
+
         System.out.println("ok");
     }
 
@@ -314,6 +321,24 @@ public final class TvReceiverPolicyJvmTest {
         check(sStall.onCadencePct < 100.0, "stall lowers onCadencePct: " + sStall.onCadencePct);
         check(sStall.maxMs > 40.0, "stall raises maxMs: " + sStall.maxMs);
         check(sStall.p99Ms > 40.0, "stall raises p99Ms: " + sStall.p99Ms);
+
+        // 60 fps stream with periodic 150 ms IDR stalls stays step=1
+        TvFramePacer p60Idr = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long tIdr = t0;
+        for (int i = 0; i < 60; i++) {
+            tIdr += (i > 0 && i % 10 == 0) ? 150_000_000L : period5994;
+            p60Idr.schedule(tIdr, phase, period5994);
+            eq(p60Idr.stepVsyncs(), 1, "60 fps IDR stall stays step=1 at i=" + i);
+        }
+
+        // 60 fps stream with repeated 65 ms Wi-Fi stalls (<75 ms) stays step=1 via fastInWin guard
+        TvFramePacer p60Jitter = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long tJit = t0;
+        for (int i = 0; i < 72; i++) {
+            tJit += (i > 0 && i % 6 == 0) ? 65_000_000L : period5994;
+            p60Jitter.schedule(tJit, phase, period5994);
+            eq(p60Jitter.stepVsyncs(), 1, "60 fps repeated 65ms stall stays step=1 at i=" + i);
+        }
 
         // Reanchor count and reset()
         TvFramePacer.CadenceSnapshot sP30Mixed = p30.cadenceSnapshot();

@@ -28,19 +28,38 @@ public final class CastPolicyJvmTest {
         eq(CastPolicy.nearbyBannerText(Arrays.asList("A", "B", "C")),
                 "3 TVs nearby: Tap to cast", "three TVs");
 
-        // sanitizeBitrate & quality labels
-        eq(CastPolicy.sanitizeBitrate(15), 15, "15 Mbps");
+        // sanitizeBitrate, resolution/CBR policy & quality labels
+        eq(CastPolicy.sanitizeBitrate(8), 8, "8 Mbps");
+        eq(CastPolicy.sanitizeBitrate(15), 8, "legacy 15 -> 8 Mbps");
         eq(CastPolicy.sanitizeBitrate(20), 20, "20 Mbps");
         eq(CastPolicy.sanitizeBitrate(30), 30, "30 Mbps");
         eq(CastPolicy.sanitizeBitrate(40), 40, "40 Mbps");
         eq(CastPolicy.sanitizeBitrate(0), 20, "invalid 0 -> 20");
         eq(CastPolicy.sanitizeBitrate(50), 20, "invalid 50 -> 20");
-        eq(CastPolicy.qualityLabel(15), "Smooth", "label 15");
+        eq(CastPolicy.streamWidth(8), 1280, "Low width 720p");
+        eq(CastPolicy.streamHeight(8), 720, "Low height 720p");
+        eq(CastPolicy.streamWidth(20), 1920, "Balanced width 1080p");
+        eq(CastPolicy.streamHeight(20), 1080, "Balanced height 1080p");
+        check(!CastPolicy.preferCbr(8), "Low prefers VBR to avoid padding quiet scenes");
+        check(!CastPolicy.preferCbr(15), "legacy 15 prefers VBR via migration");
+        check(!CastPolicy.preferCbr(20), "Balanced prefers VBR");
+        eq(CastPolicy.qualityLabel(8), "Low", "label 8");
+        eq(CastPolicy.qualityLabel(15), "Low", "label legacy 15 -> Low");
         eq(CastPolicy.qualityLabel(20), "Balanced", "label 20");
-        eq(CastPolicy.qualityLabel(30), "Crisp", "label 30");
+        eq(CastPolicy.qualityLabel(30), "High", "label 30");
         eq(CastPolicy.qualityLabel(40), "Max", "label 40");
         eq(CastPolicy.qualityLabel(99), "Balanced", "label invalid -> Balanced");
-        eq(CastPolicy.qualitySummary(30), "Crisp (30 Mbps)", "summary 30");
+        eq(CastPolicy.qualityValueLabel(8), "720p, 8 Mbps", "value label 8");
+        eq(CastPolicy.qualityValueLabel(20), "1080p, 20 Mbps", "value label 20");
+        eq(CastPolicy.qualitySummary(8), "Low (720p, 8 Mbps)", "summary 8");
+        eq(CastPolicy.qualitySummary(30), "High (1080p, 30 Mbps)", "summary 30");
+        eq(CastPolicy.nextLowerBitrate(40), 30, "next lower 40 -> 30");
+        eq(CastPolicy.nextLowerBitrate(30), 20, "next lower 30 -> 20");
+        eq(CastPolicy.nextLowerBitrate(20), 8, "next lower 20 -> 8");
+        eq(CastPolicy.nextLowerBitrate(8), -1, "next lower 8 -> none");
+        eq(CastPolicy.poorQualityNotice(8), null, "no drop notice at Low");
+        check(CastPolicy.poorQualityNotice(20).contains("Low (720p, 8 Mbps)"), "Balanced notice suggests Low");
+        check(CastPolicy.poorQualityNotice(30).contains("Balanced (1080p, 20 Mbps)"), "High notice suggests Balanced");
 
         // defaultHandheldMode
         eq(CastPolicy.defaultHandheldMode(true, false, true),

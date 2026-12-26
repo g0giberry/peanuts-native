@@ -73,6 +73,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView pausedDetail;
     private TextView hud;
     private TextView backToast;
+    private TextView qualityToast;
 
     private View settingsOverlay;
     private TextView settingsSubtitle;
@@ -127,9 +128,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     };
 
-    private final Runnable hideBackToastTask = () -> {
-        if (backToast != null) backToast.setVisibility(View.GONE);
-    };
+    private final Runnable hideBackToastTask = () -> { if (backToast != null) backToast.setVisibility(View.GONE); };
+    private final Runnable hideQualityToastTask = () -> { if (qualityToast != null) qualityToast.setVisibility(View.GONE); };
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -183,6 +183,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         btp.bottomMargin = TvLook.dp(this, 32);
         root.addView(backToast, btp);
+
+        qualityToast = buildQualityToast();
+        qualityToast.setVisibility(View.GONE);
+        FrameLayout.LayoutParams qtp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        qtp.topMargin = TvLook.dp(this, 24);
+        root.addView(qualityToast, qtp);
 
         settingsOverlay = buildSettingsOverlay();
         settingsOverlay.setVisibility(View.GONE);
@@ -516,16 +524,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return t;
     }
 
-    private TextView buildBackToast() {
+    private TextView buildToastPill(String text, int strokeColor, int textSp, int padH, int padV) {
         TextView t = new TextView(this);
-        t.setText("Press Back again to disconnect");
+        t.setText(text);
         t.setTextColor(TvLook.TEXT);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        t.setBackground(TvLook.card(TvLook.SHEET, TvLook.YELLOW, Math.max(1, TvLook.dp(this, 1.5f)), TvLook.dp(this, 999)));
-        t.setPadding(TvLook.dp(this, 20), TvLook.dp(this, 10), TvLook.dp(this, 20), TvLook.dp(this, 10));
+        t.setFocusable(false);
+        t.setFocusableInTouchMode(false);
+        t.setBackground(TvLook.card(TvLook.SHEET, strokeColor, Math.max(1, TvLook.dp(this, 1.5f)), TvLook.dp(this, 999)));
+        t.setPadding(TvLook.dp(this, padH), TvLook.dp(this, padV), TvLook.dp(this, padH), TvLook.dp(this, padV));
         return t;
     }
+
+    private TextView buildBackToast() { return buildToastPill("Press Back again to disconnect", TvLook.YELLOW, 14, 20, 10); }
+    private TextView buildQualityToast() { return buildToastPill("", TvLook.PEANUT, 13, 18, 10); }
 
     private View buildSettingsOverlay() {
         FrameLayout scrim = new FrameLayout(this);
@@ -923,16 +936,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         ui.post(() -> { if (hud != null) hud.setText(hudText); });
     }
 
+    @Override public void onPoorQualityHint(String message) {
+        ui.post(() -> {
+            if (qualityToast == null || message == null || message.isEmpty()) return;
+            qualityToast.setText(message);
+            qualityToast.setVisibility(View.VISIBLE);
+            ui.removeCallbacks(hideQualityToastTask);
+            ui.postDelayed(hideQualityToastTask, TvReceiverPolicy.QUALITY_HINT_HIDE_MS);
+        });
+    }
+
     @Override public void onResetToIdle() {
         ui.post(() -> {
             ui.removeCallbacks(autoHideHudTask);
             ui.removeCallbacks(hideBackToastTask);
+            ui.removeCallbacks(hideQualityToastTask);
             abandonAudioFocus();
             setKeepScreenOn(false);
             lockHudShownForEpoch = false;
             hudManualHidden = false;
             lastBackPressMs = 0L;
             if (backToast != null) backToast.setVisibility(View.GONE);
+            if (qualityToast != null) qualityToast.setVisibility(View.GONE);
             if (preparingView != null) preparingView.setVisibility(View.GONE);
             if (pausedOverlay != null) pausedOverlay.setVisibility(View.GONE);
             if (hud != null) hud.setVisibility(View.GONE);

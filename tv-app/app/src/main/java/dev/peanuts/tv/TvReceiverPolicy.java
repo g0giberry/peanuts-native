@@ -64,8 +64,59 @@ public final class TvReceiverPolicy {
     public static final long PREWARM_TIMEOUT_MS = 5000L;
     public static final long BACK_DOUBLE_PRESS_MS = 2000L;
     public static final long HUD_AUTO_HIDE_MS = 4000L;
+    public static final long QUALITY_HINT_HIDE_MS = 6000L;
     public static final long AUDIO_SILENCE_PAUSE_MS = 150L;
     public static final long IDR_RETRY_MS = 150L;
+    public static final long POST_DISCONNECT_GRACE_MS = 600L;
+    public static final long QUALITY_GRACE_MS = 5_000L;
+    public static final int QUALITY_RING_SECS = 10;
+
+    /**
+     * Pure-Java TV-side 10-second rolling monitor for drops, IDR requests, and audio underruns.
+     * Fires once per session after a 5 s startup grace window.
+     */
+    public static final class QualityMonitor {
+        private final long[] recentDrops = new long[QUALITY_RING_SECS];
+        private final long[] recentIdrs = new long[QUALITY_RING_SECS];
+        private final int[] recentAudUnder = new int[QUALITY_RING_SECS];
+        private int pos;
+        private int fill;
+        private boolean notified;
+
+        public void reset() {
+            Arrays.fill(recentDrops, 0L);
+            Arrays.fill(recentIdrs, 0L);
+            Arrays.fill(recentAudUnder, 0);
+            pos = 0;
+            fill = 0;
+            notified = false;
+        }
+
+        /** Records one 1-second stats window; returns a detail string once on trigger, else null. */
+        public String recordSecond(long nowMs, long sessionStartMs, long drops, long idrs, int audUnder) {
+            recentDrops[pos] = Math.max(0L, drops);
+            recentIdrs[pos] = Math.max(0L, idrs);
+            recentAudUnder[pos] = Math.max(0, audUnder);
+            pos = (pos + 1) % QUALITY_RING_SECS;
+            if (fill < QUALITY_RING_SECS) fill++;
+            if (notified || sessionStartMs <= 0L || (nowMs - sessionStartMs) < QUALITY_GRACE_MS) {
+                return null;
+            }
+            long sumDrops = 0L;
+            long sumIdrs = 0L;
+            int sumAudUnder = 0;
+            for (int i = 0; i < fill; i++) {
+                sumDrops += recentDrops[i];
+                sumIdrs += recentIdrs[i];
+                sumAudUnder += recentAudUnder[i];
+            }
+            if (sumDrops >= 4L || sumIdrs >= 4L || sumAudUnder >= 3) {
+                notified = true;
+                return "drops=" + sumDrops + " idr=" + sumIdrs + " aud=" + sumAudUnder;
+            }
+            return null;
+        }
+    }
 
     public enum StreamState {
         IDLE,
@@ -265,6 +316,46 @@ public final class TvReceiverPolicy {
         return p.label;
     }
 
+    /**
+     * Formats non-location Wi-Fi RF link telemetry for {@code PNST} diagnostics
+     * (for example {@code wifi(2.4GHz/72M/-71dBm/n)}), or {@code "wifi"} when unavailable.
+     */
+    public static String formatWifiSummary(int freqMhz, int linkMbps, int rssiDbm, int wifiStandard) {
+        StringBuilder parts = new StringBuilder(32);
+        if (freqMhz >= 2400 && freqMhz <= 2500) appendWifiPart(parts, "2.4GHz");
+        else if (freqMhz >= 4900 && freqMhz < 5925) appendWifiPart(parts, "5GHz");
+        else if (freqMhz >= 5925 && freqMhz <= 7125) appendWifiPart(parts, "6GHz");
+        if (linkMbps > 0) appendWifiPart(parts, linkMbps + "M");
+        if (rssiDbm > -127 && rssiDbm < 0) appendWifiPart(parts, rssiDbm + "dBm");
+        String std = wifiStandardLabel(wifiStandard);
+        if (!std.isEmpty()) appendWifiPart(parts, std);
+        return parts.length() == 0 ? "wifi" : "wifi(" + parts + ")";
+    }
+
+    private static void appendWifiPart(StringBuilder sb, String part) {
+        if (sb.length() > 0) sb.append('/');
+        sb.append(part);
+    }
+
+    private static String wifiStandardLabel(int std) {
+        switch (std) {
+            case 4: return "n";
+            case 5: return "ac";
+            case 6: return "ax";
+            case 7: return "ad";
+            case 8: return "be";
+            default: return "";
+        }
+    }
+
+    /** Returns a one-time poor-Wi-Fi hint tailored to the active TV latency preset. */
+    public static String poorQualityHint(LatencyPreset preset) {
+        if (preset == null || preset == LatencyPreset.LOW_LATENCY) {
+            return "Spotty Wi-Fi: try lowering Stream quality on handheld or Wi-Fi Smooth in TV Settings";
+        }
+        return "Spotty Wi-Fi: try lowering Stream quality to Low (720p) on handheld";
+    }
+
     /** Returns true if {@code buf[0..len)} begins with the big-endian 4-byte control magic. */
     public static boolean isControlMagic(byte[] buf, int len, int expectedMagic) {
         if (buf == null || len < 4 || buf.length < 4) return false;
@@ -281,6 +372,25 @@ public final class TvReceiverPolicy {
     /** Returns true when a non-keyframe skips ahead of the last frame fed to the decoder. */
     public static boolean hasFrameGap(int lastFedFrameId, int nextFrameId) {
         return lastFedFrameId >= 0 && (nextFrameId - lastFedFrameId) != 1;
+    }
+
+    /** Returns true when an incoming frame ID is a stale or duplicate fragment (wrap-safe). */
+    public static boolean isStaleOrDuplicateFrame(int lastFedFrameId, int curFrameId, int incomingFrameId) {
+        if (lastFedFrameId >= 0 && incomingFrameId <= lastFedFrameId && (lastFedFrameId - incomingFrameId) < 1000) {
+            return true;
+        }
+        return curFrameId >= 0 && incomingFrameId < curFrameId && (curFrameId - incomingFrameId) < 1000;
+    }
+
+    /** Returns true when a stray video packet right after disconnect should be ignored. */
+    public static boolean shouldIgnorePostDisconnectVideo(long nowMs, long lastDisconnectMs, boolean sameSender) {
+        return sameSender && lastDisconnectMs > 0L && nowMs >= lastDisconnectMs
+                && (nowMs - lastDisconnectMs) < POST_DISCONNECT_GRACE_MS;
+    }
+
+    /** Rate-limits {@code idr_req} events so IDR storms never evict {@code poor_quality}. */
+    public static boolean shouldRecordIdrEvent(long totalIdrReqs) {
+        return totalIdrReqs <= 3L || (totalIdrReqs % 10L) == 0L;
     }
 
     /** Encodes a 12-byte big-endian refresh-period packet ({@code PNRF} + 8-byte periodNs). */

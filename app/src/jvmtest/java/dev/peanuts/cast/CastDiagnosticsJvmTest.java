@@ -78,11 +78,41 @@ public final class CastDiagnosticsJvmTest {
         in.lossPct = 0.0;
         String targetIp = "192." + "168.1.99";
         in.lastError = "failed to reach " + targetIp + " MyShield";
-        in.sensitiveTokens = new String[] {targetIp, "MyShield"};
+        in.sensitiveTokens = new String[] {targetIp};
+        in.nameTokens = new String[] {"MyShield"};
 
         String json = CastDiagnostics.buildReportJson(in);
         check(!json.contains(targetIp), "report scrubs IP");
         check(!json.contains("MyShield"), "report scrubs TV name");
+
+        // Friendly nameTokens must not redact hardware fields or trace JSON keys
+        CastDiagnostics.ReportInput nameTest = new CastDiagnostics.ReportInput();
+        nameTest.tvSoc = "skyworth 2K_Smart_TV / m7332 (API 30)";
+        nameTest.network = "hh=wifi(5GHz/866M/-54dBm/ax) tv=wifi(2.4GHz/72M/-71dBm/n)";
+        nameTest.negotiated = "1920x1080 20Mbps Max";
+        nameTest.lastError = "disconnected from 2K_Smart_TV at " + targetIp;
+        nameTest.sensitiveTokens = new String[] {targetIp};
+        nameTest.nameTokens = new String[] {"2K_Smart_TV", "TV", "Max", "Wifi"};
+        nameTest.includeTraces = true;
+        nameTest.handheldTraceJson = "{\"session_s\":10.0,\"tv_max\":40}";
+        nameTest.hostTail = new String[] {"[vk] cast target=2K_Smart_TV " + targetIp};
+        String nameJson = CastDiagnostics.buildReportJson(nameTest);
+        check(nameJson.contains("skyworth 2K_Smart_TV / m7332 (API 30)"), "tv_soc not over-scrubbed");
+        check(nameJson.contains("hh=wifi(5GHz/866M/-54dBm/ax)"), "network not over-scrubbed");
+        check(nameJson.contains("1920x1080 20Mbps Max"), "negotiated not over-scrubbed");
+        check(nameJson.contains("\"tv_max\":40"), "trace key not over-scrubbed");
+        check(!nameJson.contains("disconnected from 2K_Smart_TV"), "last_error scrubs nameToken");
+        check(!nameJson.contains("target=2K_Smart_TV"), "host_tail scrubs nameToken");
+        check(!nameJson.contains(targetIp), "IP scrubbed everywhere");
+
+        // Wi-Fi RF formatting & 2.4 GHz detection
+        check(CastDiagnostics.isWifi24Ghz(2437), "2437 MHz is 2.4 GHz");
+        check(!CastDiagnostics.isWifi24Ghz(5180), "5180 MHz is not 2.4 GHz");
+        check(!CastDiagnostics.isWifi24Ghz(-1), "invalid freq is not 2.4 GHz");
+        eq(CastDiagnostics.formatWifiSummary(2437, 72, -71, 4), "wifi(2.4GHz/72M/-71dBm/n)", "2.4GHz n");
+        eq(CastDiagnostics.formatWifiSummary(5180, 866, -54, 6), "wifi(5GHz/866M/-54dBm/ax)", "5GHz ax");
+        eq(CastDiagnostics.formatWifiSummary(6115, 1200, -48, 8), "wifi(6GHz/1200M/-48dBm/be)", "6GHz be");
+        eq(CastDiagnostics.formatWifiSummary(-1, -1, -127, 0), "wifi", "unknown wifi RF");
         Map<String, String> parsed = CastDiagnostics.parseFlatJson(json);
         eq(parsed.get("protocol_v"), "1", "parsed protocol_v");
         eq(parsed.get("game"), "Metroid Dread", "parsed game");

@@ -115,6 +115,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean castAudioOnTv;
     private String castLastError = "";
     private volatile String lastCastHandheldTraceJson = "";
+    private volatile dev.peanuts.cast.TvCastSpike.EncoderInfo lastCastEncoderInfo;
     private dev.peanuts.cast.TvCastSpike.ConnectionTestResult lastCastTest;
     private String lastCastTestHost;
     private boolean castConnecting;
@@ -2283,8 +2284,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         dev.peanuts.cast.CastPrefs.setBitrateMbps(this, br);
         dev.peanuts.cast.TvCastSpike c = tvCast;
         if (c != null) {
-            c.setBitrateMbps(br);
-            dev.peanuts.cast.CastPrefs.saveLastTarget(this, castTargetHost, castTargetVideoPort, castTargetControlPort, castTargetAudioPort, castTargetName, castTargetService, br);
+            int wantW = dev.peanuts.cast.CastPolicy.streamWidth(br);
+            int wantH = dev.peanuts.cast.CastPolicy.streamHeight(br);
+            boolean wantCbr = dev.peanuts.cast.CastPolicy.preferCbr(br);
+            if (c.width() != wantW || c.height() != wantH || c.preferCbr() != wantCbr) {
+                String h = castTargetHost, n = castTargetName, s = castTargetService;
+                int vp = castTargetVideoPort, cp = castTargetControlPort, ap = castTargetAudioPort;
+                boolean hevc = castHevc;
+                stopTvCast(false, false);
+                startTvCast(h, vp, cp, ap, n, s, hevc, br);
+            } else {
+                c.setBitrateMbps(br);
+                dev.peanuts.cast.CastPrefs.saveLastTarget(this, castTargetHost, castTargetVideoPort, castTargetControlPort, castTargetAudioPort, castTargetName, castTargetService, br);
+            }
         }
     }
     void setCastPanelListener(Runnable listener) { castPanelListener = listener; }
@@ -2392,8 +2404,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         boolean freshTvStats = cached != null && sameHost && (now - cached.completedAtMs) < 10_000L;
         boolean usableProbe = cached != null && sameHost && (now - cached.completedAtMs) < 300_000L;
         Thread t = new Thread(() -> {
+            dev.peanuts.cast.TvCastSpike.ConnectionTestResult probeToUse = usableProbe ? cached : null;
             String tvJson = freshTvStats ? cached.tvStatsJson : "";
-            if (!freshTvStats && host != null && !host.isEmpty()) {
+            if (!usableProbe && host != null && !host.isEmpty()) {
+                dev.peanuts.cast.TvCastSpike.ConnectionTestResult quick =
+                        dev.peanuts.cast.TvCastSpike.runQuickProbe(host, cp, castHevc);
+                if (quick.reachable) {
+                    probeToUse = quick;
+                    if (!quick.tvStatsJson.isEmpty()) tvJson = quick.tvStatsJson;
+                }
+            }
+            if (tvJson.isEmpty() && host != null && !host.isEmpty()) {
                 tvJson = dev.peanuts.cast.TvCastSpike.fetchTvStats(host, cp, 600L);
             }
             String hhTrace = "";
@@ -2407,7 +2428,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 hostTail = dev.peanuts.cast.CastDiagnostics.extractHostTail(readLogTailLines(log, 65536), 12);
             }
-            String json = buildCastDiagnosticsJson(usableProbe ? cached : null, tvJson, host, targetName,
+            String json = buildCastDiagnosticsJson(probeToUse, tvJson, host, targetName,
                     share, hhTrace, tvTrace, hostTail);
             File jsonFile = null;
             if (share) {
@@ -2483,10 +2504,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private String handheldGpuDriverSummary() {
         try {
             GpuDriver.Info picked = GpuDriver.selected(this, titleId());
-            String choice = picked == null ? Recommend.SYSTEM : picked.dir.getName();
-            java.util.Map<String, String> facts = Prefs.facts(this, choice);
-            if (!facts.containsKey("gpu.name") && !Recommend.SYSTEM.equals(choice)) {
-                facts = Prefs.facts(this, Recommend.SYSTEM);
+            Map<String, String> live = rFacts;
+            java.util.Map<String, String> facts;
+            if (live != null && live.containsKey("gpu.name")) {
+                facts = live;
+            } else {
+                String choice = picked == null ? Recommend.SYSTEM : picked.dir.getName();
+                facts = Prefs.facts(this, choice);
+                if (!facts.containsKey("gpu.name") && !Recommend.SYSTEM.equals(choice)) {
+                    facts = Prefs.facts(this, Recommend.SYSTEM);
+                }
             }
             String gpu = Readiness.gpu(facts);
             if (picked != null && !gpu.contains(picked.label())) {
@@ -2495,6 +2522,36 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return gpu;
         } catch (RuntimeException ignored) {
             return "unknown";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private android.net.wifi.WifiInfo currentWifiInfo(android.net.NetworkCapabilities caps) {
+        if (caps != null && android.os.Build.VERSION.SDK_INT >= 29) {
+            android.net.TransportInfo ti = caps.getTransportInfo();
+            if (ti instanceof android.net.wifi.WifiInfo) {
+                return (android.net.wifi.WifiInfo) ti;
+            }
+        }
+        try {
+            android.net.wifi.WifiManager wm = getApplicationContext().getSystemService(android.net.wifi.WifiManager.class);
+            if (wm != null) return wm.getConnectionInfo();
+        } catch (RuntimeException ignored) {}
+        return null;
+    }
+
+    boolean isCastOn24GhzWifi() {
+        try {
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return false;
+            android.net.Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return false;
+            android.net.wifi.WifiInfo wi = currentWifiInfo(caps);
+            return wi != null && dev.peanuts.cast.CastDiagnostics.isWifi24Ghz(wi.getFrequency());
+        } catch (RuntimeException ignored) {
+            return false;
         }
     }
 
@@ -2507,7 +2564,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
             if (caps == null) return "unknown";
             if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
-            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+            if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                android.net.wifi.WifiInfo wi = currentWifiInfo(caps);
+                int freq = wi != null ? wi.getFrequency() : -1;
+                int link = wi != null ? wi.getLinkSpeed() : -1;
+                int rssi = wi != null ? wi.getRssi() : -127;
+                if ((rssi <= -127 || rssi >= 0) && android.os.Build.VERSION.SDK_INT >= 29) {
+                    int sig = caps.getSignalStrength();
+                    if (sig != Integer.MIN_VALUE) rssi = sig;
+                }
+                int std = (wi != null && android.os.Build.VERSION.SDK_INT >= 30) ? wi.getWifiStandard() : 0;
+                return dev.peanuts.cast.CastDiagnostics.formatWifiSummary(freq, link, rssi, std);
+            }
             if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
             return "other";
         } catch (RuntimeException ignored) {
@@ -2531,7 +2599,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         dev.peanuts.cast.TvCastSpike c = tvCast;
         dev.peanuts.cast.TvCastSpike.EncoderInfo enc = c != null
                 ? c.encoderInfo()
-                : dev.peanuts.cast.TvCastSpike.probeDefaultEncoder(castHevc);
+                : (lastCastEncoderInfo != null
+                        ? lastCastEncoderInfo
+                        : dev.peanuts.cast.TvCastSpike.probeDefaultEncoder(castHevc));
 
         dev.peanuts.cast.CastDiagnostics.ReportInput in = new dev.peanuts.cast.CastDiagnostics.ReportInput();
         in.handheldBuild = handheldBuildTag();
@@ -2543,6 +2613,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         boolean hasFps = started && safeNativeFps(fpsOut);
         if (hasFps) {
             in.gameFps = fpsOut[0];
+        } else {
+            float avgFps = dev.peanuts.ingame.Session.fpsAverage();
+            if (Float.isFinite(avgFps) && avgFps > 0f) {
+                in.gameFps = avgFps;
+            }
         }
         try {
             int cap = controlsHost != null ? controlsHost.capRate(controlsHost.capRunning()) : 0;
@@ -2563,12 +2638,22 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         in.decoderHw = "true".equals(tv.get("decoder_hw"));
 
         StringBuilder neg = new StringBuilder();
-        if (enc.profile >= 0) neg.append("profile=").append(enc.profile).append(' ');
-        if (enc.bitrateMode >= 0) neg.append("brMode=").append(enc.bitrateMode).append(' ');
-        if (enc.bitrateMbps > 0) neg.append(enc.bitrateMbps).append("Mbps ");
-        neg.append("lat0=").append(enc.latency0);
-        if (enc.qtiLowLatency) neg.append(" qtiLL=true");
+        if (enc.configured) {
+            if (enc.width > 0 && enc.height > 0) neg.append(enc.width).append('x').append(enc.height).append(' ');
+            if (enc.profile >= 0) neg.append("profile=").append(enc.profile).append(' ');
+            if (enc.bitrateMode >= 0) neg.append("brMode=").append(enc.bitrateMode).append(' ');
+            if (enc.bitrateMbps > 0) neg.append(enc.bitrateMbps).append("Mbps ");
+            neg.append("lat0=").append(enc.latency0);
+            if (enc.qtiLowLatency) neg.append(" qtiLL=true");
+        } else {
+            int cfgBr = dev.peanuts.cast.CastPrefs.bitrateMbps(this);
+            neg.append("cfg=").append(dev.peanuts.cast.CastPolicy.streamWidth(cfgBr))
+                    .append('x').append(dev.peanuts.cast.CastPolicy.streamHeight(cfgBr))
+                    .append('@').append(cfgBr).append("Mbps");
+        }
         if (tv.containsKey("tv_low_latency")) neg.append(" tvLL=").append(tv.get("tv_low_latency"));
+        String tvOp = tv.getOrDefault("tv_op_rate", "");
+        if (!tvOp.isEmpty()) neg.append(" op=").append(tvOp);
         String tvDisp = tv.getOrDefault("tv_display", "");
         if (!tvDisp.isEmpty()) neg.append(" disp=").append(tvDisp);
         in.negotiated = neg.toString().trim();
@@ -2595,7 +2680,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!hhErr.isEmpty() && !tvErr.isEmpty()) in.lastError = hhErr + " | tv: " + tvErr;
         else if (!hhErr.isEmpty()) in.lastError = hhErr;
         else in.lastError = tvErr;
-        in.sensitiveTokens = new String[] {targetHost, targetName, castTargetHost, castTargetName};
+        in.sensitiveTokens = new String[] {targetHost, castTargetHost};
+        in.nameTokens = new String[] {targetName, castTargetName};
         in.includeTraces = includeTraces;
         in.handheldTraceJson = hhTraceJson == null ? "" : hhTraceJson;
         in.tvTraceJson = tvTraceJson == null ? "" : tvTraceJson;
@@ -2721,8 +2807,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                                       String label, String svc, boolean hevc, int br,
                                       long sessionId, long tvRefreshNs) {
         final dev.peanuts.cast.TvCastSpike[] castRef = new dev.peanuts.cast.TvCastSpike[1];
+        int streamW = dev.peanuts.cast.CastPolicy.streamWidth(br);
+        int streamH = dev.peanuts.cast.CastPolicy.streamHeight(br);
         dev.peanuts.cast.TvCastSpike cast = new dev.peanuts.cast.TvCastSpike(
-                this, host, videoPort, controlPort, sessionId, hevc, 1920, 1080, br,
+                this, host, videoPort, controlPort, sessionId, hevc, streamW, streamH, br,
                 new dev.peanuts.cast.TvCastSpike.Listener() {
                     @Override public void onStats(String summary) {
                         castStatsSummary = summary;
@@ -2751,6 +2839,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         if (tvCast != castRef[0]) return;
                         Native.setCastRefreshNs(periodNs);
                     }
+                    @Override public void onPoorQuality() {
+                        if (tvCast != castRef[0]) return;
+                        if (castHandheldMode() == dev.peanuts.cast.CastHandheldOverlay.Mode.OLED) return;
+                        String msg = dev.peanuts.cast.CastPolicy.poorQualityNotice(castBitrateMbps);
+                        if (msg != null) showCastNotice(msg);
+                    }
                 });
         castRef[0] = cast;
         try {
@@ -2764,6 +2858,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         castLastError = "";
         lastCastHandheldTraceJson = "";
+        lastCastEncoderInfo = null;
         tvCast = cast;
         castTargetHost = host;
         castTargetVideoPort = videoPort;
@@ -2839,8 +2934,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (!destroying) Native.audioRouteChanged();
             // Detach Vulkan from encoder inputSurface BEFORE releasing MediaCodec.
             Native.setSurface(destroying ? null : holderSurface);
-            lastCastHandheldTraceJson = old.buildTraceJson();
             old.stop(sendDisconnect);
+            lastCastHandheldTraceJson = old.buildTraceJson();
+            lastCastEncoderInfo = old.encoderInfo();
         }
         notifyCastPanel();
     }
