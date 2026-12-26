@@ -53,7 +53,7 @@ class Hooks(unittest.TestCase):
         plain = p[p.index('static void back(Activity a)'):]
         plain = plain[:plain.index('\n    }\n')]
         self.assertIn('padAttached()', plain, "Android's own Back (a key tool handed it on) with the selection while a controller is attached")
-        self.assertIn('menu.at(quickRow);', p, 'B from the quick menu: back on the Quick menu row')
+        self.assertIn('GameMenu.Item restore = fromRow != null ? fromRow : quickRow;', p, 'B from the quick menu: back on the row that opened it')
 
     def test_save_store(self):
         s = (LAUNCHER / 'SaveStore.java').read_text(encoding='utf-8')
@@ -102,7 +102,7 @@ class Menus(unittest.TestCase):
         b = (LAUNCHER / 'InGamePanel.java').read_text(encoding='utf-8')
         rows = re.findall(r'new GameMenu\.Item\("([\w-]+)", "([^"]+)"', b)
         # Companion only on a device without a second screen of its own, for a game with one (#1013)
-        self.assertEqual([t for _, t in rows], ['Back to the game', 'Pause the game', 'Companion', 'Arrange screens', 'Quick menu', 'Back up the save', 'Controllers', 'Share log', 'Stop the game'])
+        self.assertEqual([t for _, t in rows], ['Back to the game', 'Pause the game', 'Companion', 'Arrange screens', 'Cast to TV', 'Quick menu', 'Back up the save', 'Controllers', 'Share log', 'Stop the game'])
         self.assertIn('if (dev.peanuts.companion.Companion.inMenu(a)) {', b)
         for icon, _ in rows:
             self.assertTrue((RES / 'drawable' / f'pis_{icon.replace("-", "_")}.xml').is_file(), f'the solid icon {icon}')

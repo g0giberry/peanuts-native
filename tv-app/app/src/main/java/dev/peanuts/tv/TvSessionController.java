@@ -157,6 +157,29 @@ final class TvSessionController {
     private volatile String probedDecoderName;
     private volatile boolean probedDecoderHw;
 
+    // Rolling 120s streaming-health trace & discrete events (retained across resetToIdle for post-session Share)
+    private static final int TV_TRACE_MAX = 120;
+    private static final int TV_EVENT_MAX = 32;
+    private static final long TRACE_SNAPSHOT_TTL_MS = 10_000L;
+    private final Object traceLock = new Object();
+    private final String[] traceRing = new String[TV_TRACE_MAX];
+    private int tracePos;
+    private int traceCount;
+    private final String[] eventRing = new String[TV_EVENT_MAX];
+    private int eventPos;
+    private int eventCount;
+    private long traceSessionStartMs;
+    private boolean traceActiveForSession;
+    private TvFramePacer.CadenceSnapshot lastCadenceSnapshot =
+            new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+    private int prevReportedStep = -1;
+    private int prevReportedUnderruns;
+    private final Object traceSnapLock = new Object();
+    private int traceSnapshotSeq;
+    private int traceSnapshotId;
+    private byte[][] tracePages;
+    private long traceSnapshotMs;
+
     TvSessionController(Context context, LatencyPreset initialPreset, Listener listener) {
         this.app = context.getApplicationContext();
         this.latencyPreset = initialPreset;
@@ -254,12 +277,14 @@ final class TvSessionController {
         StreamState next = TvReceiverPolicy.evaluateWatchdog(cur, nowMs, lastMs);
         if (next == StreamState.PAUSED_WAIT) {
             if (cur != StreamState.PAUSED_WAIT) {
+                recordTraceEvent("watchdog_pause", "no video >=2s");
                 setState(StreamState.PAUSED_WAIT);
             }
             long remainMs = Math.max(0L, TvReceiverPolicy.STREAM_IDLE_TIMEOUT_MS - (nowMs - lastMs));
             listener.onPausedCountdown((int) Math.ceil(remainMs / 1000.0), lastSender);
         } else if (next == StreamState.IDLE) {
             Log.i(TAG, "stream idle timeout; returning to idle");
+            recordTraceEvent("watchdog_idle", "idle timeout");
             bgExec.execute(() -> resetToIdle("idle-timeout"));
         }
     }
@@ -276,6 +301,14 @@ final class TvSessionController {
                 return;
             }
             Log.i(TAG, "resetToIdle (" + reason + ", sender=" + lastSender + ")");
+            TvFramePacer.CadenceSnapshot finalCad = framePacer.cadenceSnapshot();
+            synchronized (traceLock) {
+                if (finalCad.samples > 0 || lastCadenceSnapshot.samples == 0) {
+                    lastCadenceSnapshot = finalCad;
+                }
+                traceActiveForSession = false;
+            }
+            recordTraceEvent("reset_idle", reason);
             sessionEpoch++;
             streamState = StreamState.IDLE;
             activeSessionId = 0L;
@@ -352,11 +385,18 @@ final class TvSessionController {
                     continue;
                 }
 
+                TvReceiverPolicy.StatsTraceReq traceReq = TvReceiverPolicy.decodeStatsTraceRequest(buf, len);
+                if (traceReq != null) {
+                    handleStatsTraceRequest(from, pkt.getPort(), traceReq);
+                    continue;
+                }
+
                 if (TvReceiverPolicy.isControlMagic(buf, len, TvReceiverPolicy.MAGIC_DISCONNECT)) {
                     InetAddress expected = lastSenderAddr;
                     if (streamState != StreamState.IDLE
                             && (expected == null || from.equals(expected))) {
                         Log.i(TAG, "received PNDC disconnect from " + from.getHostAddress());
+                        recordTraceEvent("disconnect", "handheld-disconnect");
                         resetToIdle("handheld-disconnect");
                     }
                 }
@@ -388,6 +428,7 @@ final class TvSessionController {
             } else {
                 status = TvReceiverPolicy.HELLO_STATUS_OK;
                 if (!probeOnly) {
+                    beginTraceSession("pnhe");
                     activeSessionId = hello.sessionId;
                     lastSenderAddr = from;
                     lastSender = from.getHostAddress();
@@ -420,6 +461,137 @@ final class TvSessionController {
         } catch (IOException ignored) {}
     }
 
+    private void handleStatsTraceRequest(InetAddress from, int fromPort, TvReceiverPolicy.StatsTraceReq req) {
+        byte[] chunk = null;
+        int snapId = 0;
+        int pageCount = 0;
+        int pageIdx = req.pageIdx;
+        long nowMs = SystemClock.elapsedRealtime();
+        synchronized (traceSnapLock) {
+            if (pageIdx == 0) {
+                String json = buildTraceJson();
+                byte[] gz = TvReceiverPolicy.gzipUtf8(json);
+                byte[][] pages = TvReceiverPolicy.splitTracePages(gz);
+                traceSnapshotSeq++;
+                if (traceSnapshotSeq == 0) traceSnapshotSeq = 1;
+                traceSnapshotId = traceSnapshotSeq;
+                tracePages = pages;
+                traceSnapshotMs = nowMs;
+                snapId = traceSnapshotId;
+                pageCount = pages.length;
+                if (pageCount > 0) chunk = pages[0];
+            } else if (req.snapshotId == traceSnapshotId
+                    && tracePages != null
+                    && (nowMs - traceSnapshotMs) < TRACE_SNAPSHOT_TTL_MS
+                    && pageIdx < tracePages.length) {
+                snapId = traceSnapshotId;
+                pageCount = tracePages.length;
+                chunk = tracePages[pageIdx];
+            }
+        }
+        if (pageCount == 0) pageIdx = 0;
+        byte[] reply = TvReceiverPolicy.encodeStatsTracePage(req.nonce, snapId, pageIdx, pageCount, chunk);
+        try {
+            DatagramSocket s = ctlSocket;
+            if (s != null && !s.isClosed()) {
+                s.send(new DatagramPacket(reply, reply.length, from, fromPort));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void beginTraceSession(String trigger) {
+        synchronized (traceLock) {
+            if (traceActiveForSession) return;
+            traceActiveForSession = true;
+            traceSessionStartMs = SystemClock.elapsedRealtime();
+            tracePos = 0;
+            traceCount = 0;
+            eventPos = 0;
+            eventCount = 0;
+            prevReportedStep = -1;
+            prevReportedUnderruns = 0;
+            lastCadenceSnapshot = new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+        }
+        recordTraceEvent("session_start", trigger);
+    }
+
+    private void recordTraceEvent(String kind, String detail) {
+        String safeKind = kind == null ? "" : kind;
+        String safeDetail = detail == null ? "" : detail;
+        if (safeDetail.length() > 64) safeDetail = safeDetail.substring(0, 64);
+        synchronized (traceLock) {
+            long start = traceSessionStartMs;
+            double tSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            String entry = String.format(Locale.ROOT, "[%.1f,\"%s\",\"%s\"]",
+                    tSec, escapeJson(safeKind), escapeJson(safeDetail));
+            eventRing[eventPos] = entry;
+            eventPos = (eventPos + 1) % TV_EVENT_MAX;
+            if (eventCount < TV_EVENT_MAX) eventCount++;
+        }
+    }
+
+    private void recordTraceSample(double fps, int step, double decAvgMs, double decMaxMs, double leadMs,
+                                   int sup, int slips, long drops, double mbps, double audMbps,
+                                   long audDrops, int audUnder) {
+        synchronized (traceLock) {
+            long start = traceSessionStartMs;
+            double tSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            String entry = String.format(Locale.ROOT,
+                    "[%.1f,%.1f,%d,%.2f,%.2f,%.1f,%d,%d,%d,%.2f,%.2f,%d,%d]",
+                    tSec, fps, step, decAvgMs, decMaxMs, leadMs, sup, slips, drops, mbps, audMbps, audDrops, audUnder);
+            traceRing[tracePos] = entry;
+            tracePos = (tracePos + 1) % TV_TRACE_MAX;
+            if (traceCount < TV_TRACE_MAX) traceCount++;
+        }
+    }
+
+    private TvFramePacer.CadenceSnapshot currentCadenceSnapshot() {
+        TvFramePacer.CadenceSnapshot live = framePacer.cadenceSnapshot();
+        synchronized (traceLock) {
+            if (live.samples > 0) {
+                lastCadenceSnapshot = live;
+                return live;
+            }
+            return lastCadenceSnapshot;
+        }
+    }
+
+    private String buildTraceJson() {
+        TvFramePacer.CadenceSnapshot cad = currentCadenceSnapshot();
+        StringBuilder sb = new StringBuilder(2048);
+        synchronized (traceLock) {
+            long start = traceSessionStartMs;
+            double sessionSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            sb.append('{');
+            sb.append("\"session_s\":").append(String.format(Locale.ROOT, "%.1f", sessionSec)).append(',');
+            sb.append("\"cadence\":{");
+            sb.append("\"samples\":").append(cad.samples).append(',');
+            sb.append("\"on_cadence_pct\":").append(String.format(Locale.ROOT, "%.1f", cad.onCadencePct)).append(',');
+            sb.append("\"iv_p50_ms\":").append(String.format(Locale.ROOT, "%.2f", cad.p50Ms)).append(',');
+            sb.append("\"iv_p95_ms\":").append(String.format(Locale.ROOT, "%.2f", cad.p95Ms)).append(',');
+            sb.append("\"iv_p99_ms\":").append(String.format(Locale.ROOT, "%.2f", cad.p99Ms)).append(',');
+            sb.append("\"iv_max_ms\":").append(String.format(Locale.ROOT, "%.2f", cad.maxMs)).append(',');
+            sb.append("\"step_changes\":").append(cad.stepChanges).append(',');
+            sb.append("\"reanchors\":").append(cad.reanchors);
+            sb.append("},");
+            sb.append("\"fields\":[\"t_s\",\"fps\",\"step\",\"dec_avg\",\"dec_max\",\"lead_ms\",\"sup\",\"slip\",\"drops\",\"mbps\",\"aud_mbps\",\"adrop\",\"under\"],");
+            sb.append("\"samples\":[");
+            appendRing(sb, traceRing, tracePos, traceCount, TV_TRACE_MAX);
+            sb.append("],\"events\":[");
+            appendRing(sb, eventRing, eventPos, eventCount, TV_EVENT_MAX);
+            sb.append("]}");
+        }
+        return sb.toString();
+    }
+
+    private static void appendRing(StringBuilder sb, String[] ring, int pos, int count, int cap) {
+        int start = count < cap ? 0 : pos;
+        for (int i = 0; i < count; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ring[(start + i) % cap]);
+        }
+    }
+
     private String buildStatsJson() {
         String decName = decoderName;
         boolean decHw = decoderHw;
@@ -430,14 +602,19 @@ final class TvSessionController {
         }
         String tvBuild = "v" + BuildConfig.VERSION_NAME
                 + " (" + BuildConfig.TV_BRANCH + "@" + BuildConfig.TV_COMMIT + ")";
+        TvFramePacer.CadenceSnapshot cad = currentCadenceSnapshot();
+        String cadPart = cad.samples > 0
+                ? String.format(Locale.ROOT, " cad=%.1f%% p95=%.1fms", cad.onCadencePct, cad.p95Ms)
+                : "";
         String tvPacer = String.format(Locale.ROOT,
-                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f",
+                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f%s",
                 streamState.name().toLowerCase(Locale.ROOT),
                 latencyPreset.key,
                 framePacer.stepVsyncs(),
                 Math.max(0L, totalSuperseded),
                 Math.max(0L, totalSlips),
-                Math.max(0.0, lastWinMbps));
+                Math.max(0.0, lastWinMbps),
+                cadPart);
         String tvAudio = "perf=" + lastAudPerfMode
                 + " adrop=" + Math.max(0L, totalAudDrops)
                 + " under=" + Math.max(0, lastAudUnderruns);
@@ -558,6 +735,7 @@ final class TvSessionController {
         acquireWifiLock();
         if (beacon != null) beacon.setBusy(true);
         if (streamState != StreamState.PREPARING) {
+            beginTraceSession("prewarm");
             presentedInEpoch = false;
             setState(StreamState.PREPARING);
         }
@@ -690,12 +868,14 @@ final class TvSessionController {
             audioPrefillPkts = 0;
             audioFadeInNeeded = true;
             lastAudPerfMode = at.getPerformanceMode();
+            recordTraceEvent("audio_start", rate + "Hz " + preset.key + " buf=" + targetBuf + "B");
             Log.i(TAG, "AudioTrack ready (" + preset.label + ", prefill " + (preset.prefillPkts * 5) + "ms): "
                     + rate + "Hz stereo, buf=" + targetBuf + "B (" + (targetBuf * 1000 / (rate * 4))
                     + "ms), perf=" + at.getPerformanceMode());
             return at;
         } catch (RuntimeException e) {
             lastError = "AudioTrack init failed";
+            recordTraceEvent("error", lastError);
             Log.e(TAG, "AudioTrack init failed: " + e.getMessage(), e);
             return null;
         }
@@ -805,6 +985,7 @@ final class TvSessionController {
                 lastVideoPacketMs = SystemClock.elapsedRealtime();
                 boolean wasPaused = streamState == StreamState.PAUSED_WAIT;
                 if (streamState != StreamState.STREAMING) {
+                    beginTraceSession("video");
                     acquireWifiLock();
                     if (beacon != null) beacon.setBusy(true);
                     setState(StreamState.STREAMING);
@@ -955,6 +1136,7 @@ final class TvSessionController {
                     presentedInEpoch = false;
                     framePacer.reset();
                     final int myEpoch = epoch;
+                    recordTraceEvent("decoder_start", mc.getName() + " hw=" + decoderHw + " op=" + opRate);
                     Log.i(TAG, "decoder started: " + mc.getName() + " mime=" + mime
                             + " hw=" + decoderHw + " opRate=" + opRate + " outFmt=" + outFmt);
                     drainThread = new Thread(() -> drainLoop(myEpoch), "pn-tv-drain");
@@ -962,6 +1144,7 @@ final class TvSessionController {
                     return true;
                 } catch (IOException | RuntimeException e) {
                     lastError = "decoder init failed (opRate=" + opRate + ")";
+                    recordTraceEvent("error", lastError);
                     Log.w(TAG, "decoder init attempt failed (mime=" + mime + ", opRate=" + opRate + "): " + e.getMessage());
                     if (mc != null) {
                         try { mc.release(); } catch (RuntimeException ignored) {}
@@ -1036,6 +1219,7 @@ final class TvSessionController {
                     videoH = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
                     String color = formatColorSummary(outFmt);
                     if (!color.isEmpty()) decoderColorSummary = color;
+                    recordTraceEvent("format_change", videoW + "x" + videoH + " " + color);
                     Log.i(TAG, "output format: " + videoW + "x" + videoH + " " + outFmt);
                 }
             } catch (RuntimeException e) {
@@ -1108,6 +1292,15 @@ final class TvSessionController {
         totalSlips += slips;
         totalAudDrops += audDrops;
         lastAudUnderruns = audUnder;
+        recordTraceSample(fps, step, avgDecMs, maxDecMs, leadMs, sup, slips, drops, mbps, audMbps, audDrops, audUnder);
+        if (prevReportedStep >= 0 && step != prevReportedStep) {
+            recordTraceEvent("step_change", prevReportedStep + "->" + step);
+        }
+        prevReportedStep = step;
+        if (audUnder > prevReportedUnderruns) {
+            recordTraceEvent("audio_underrun", "+" + (audUnder - prevReportedUnderruns) + " total=" + audUnder);
+        }
+        prevReportedUnderruns = audUnder;
 
         String line = String.format(Locale.ROOT,
                 "Peanuts TV  %dx%d  |  %.1f fps (%dx)  |  dec %.1f ms (%.1f-%.1f)  |  sup %d  |  slip %d  |  lead %.1f ms  |  drops %d  |  %.1f Mbps\nAudio: %.2f Mbps (%d pkt/s, drop %d, under %d)  |  %s -> %s:%d\nOK: hide HUD  |  Menu / Down: settings  |  Back x2: disconnect",
@@ -1150,6 +1343,7 @@ final class TvSessionController {
             if (s == null || s.isClosed()) return;
             byte[] req = TvReceiverPolicy.encodeControlPacket(TvReceiverPolicy.MAGIC_IDR);
             s.send(new DatagramPacket(req, req.length, sender, CONTROL_PORT));
+            recordTraceEvent("idr_req", "gap/recovery");
         } catch (IOException ignored) {}
     }
 

@@ -114,6 +114,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean castForcedDocked;
     private boolean castAudioOnTv;
     private String castLastError = "";
+    private volatile String lastCastHandheldTraceJson = "";
     private dev.peanuts.cast.TvCastSpike.ConnectionTestResult lastCastTest;
     private String lastCastTestHost;
     private boolean castConnecting;
@@ -2236,7 +2237,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 if (modeArg != null && !modeArg.isEmpty() && castOverlay != null) {
                     if ("companion".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.COMPANION);
                     else if ("touch".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.TOUCH);
-                    else if ("oled".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.OLED);
+                    else if ("oled".equalsIgnoreCase(modeArg)
+                            || "blackout".equalsIgnoreCase(modeArg)
+                            || "dim".equalsIgnoreCase(modeArg)) setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode.OLED);
                 }
                 String audioRouteArg = i.getStringExtra("audio_route");
                 if (audioRouteArg != null && !audioRouteArg.isEmpty()) {
@@ -2265,6 +2268,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     void setCastHandheldMode(dev.peanuts.cast.CastHandheldOverlay.Mode mode) {
         if (castOverlay != null) castOverlay.setMode(mode);
+        dev.peanuts.cast.TvCastSpike c = tvCast;
+        if (c != null && mode != null) {
+            c.recordEvent("handheld_mode", mode.name().toLowerCase(java.util.Locale.ROOT));
+        }
     }
     void requestCastIdr() {
         dev.peanuts.cast.TvCastSpike c = tvCast;
@@ -2333,6 +2340,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         boolean changed = (wantTv != castAudioOnTv);
         if (changed) {
             castAudioOnTv = wantTv;
+            tvCast.recordEvent("audio_route", wantTv ? "tv" : "handheld");
             Native.setCastAudio(wantTv ? castTargetHost : null, wantTv ? castTargetAudioPort : 0);
             Native.audioRouteChanged();
             if (notifyUser && pref == dev.peanuts.cast.CastPolicy.AudioRoute.AUTO) {
@@ -2352,7 +2360,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Thread t = new Thread(() -> {
             dev.peanuts.cast.TvCastSpike.ConnectionTestResult res =
                     dev.peanuts.cast.TvCastSpike.runConnectionTest(host, cp, castHevc);
-            String json = buildCastDiagnosticsJson(res, res.tvStatsJson, host, targetName);
+            String json = buildCastDiagnosticsJson(res, res.tvStatsJson, host, targetName, false, "", "", new String[0]);
             String summary;
             if (!res.reachable) {
                 summary = "Unreachable (" + res.detail + "). " + res.sent + " probes sent, 100% loss.";
@@ -2388,7 +2396,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (!freshTvStats && host != null && !host.isEmpty()) {
                 tvJson = dev.peanuts.cast.TvCastSpike.fetchTvStats(host, cp, 600L);
             }
-            String json = buildCastDiagnosticsJson(usableProbe ? cached : null, tvJson, host, targetName);
+            String hhTrace = "";
+            String tvTrace = "";
+            String[] hostTail = new String[0];
+            if (share) {
+                dev.peanuts.cast.TvCastSpike active = tvCast;
+                hhTrace = active != null ? active.buildTraceJson() : lastCastHandheldTraceJson;
+                if (host != null && !host.isEmpty()) {
+                    tvTrace = dev.peanuts.cast.TvCastSpike.fetchTvTrace(host, cp, 1200L);
+                }
+                hostTail = dev.peanuts.cast.CastDiagnostics.extractHostTail(readLogTailLines(log, 65536), 12);
+            }
+            String json = buildCastDiagnosticsJson(usableProbe ? cached : null, tvJson, host, targetName,
+                    share, hhTrace, tvTrace, hostTail);
             File jsonFile = null;
             if (share) {
                 File out = new File(LogProvider.dir(this), "tv-cast-diagnostics.json");
@@ -2504,7 +2524,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private String buildCastDiagnosticsJson(dev.peanuts.cast.TvCastSpike.ConnectionTestResult test,
-                                            String tvStatsJson, String targetHost, String targetName) {
+                                            String tvStatsJson, String targetHost, String targetName,
+                                            boolean includeTraces, String hhTraceJson, String tvTraceJson,
+                                            String[] hostTail) {
         java.util.Map<String, String> tv = dev.peanuts.cast.CastDiagnostics.parseFlatJson(tvStatsJson);
         dev.peanuts.cast.TvCastSpike c = tvCast;
         dev.peanuts.cast.TvCastSpike.EncoderInfo enc = c != null
@@ -2574,7 +2596,31 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         else if (!hhErr.isEmpty()) in.lastError = hhErr;
         else in.lastError = tvErr;
         in.sensitiveTokens = new String[] {targetHost, targetName, castTargetHost, castTargetName};
+        in.includeTraces = includeTraces;
+        in.handheldTraceJson = hhTraceJson == null ? "" : hhTraceJson;
+        in.tvTraceJson = tvTraceJson == null ? "" : tvTraceJson;
+        in.hostTail = hostTail == null ? new String[0] : hostTail;
         return dev.peanuts.cast.CastDiagnostics.buildReportJson(in);
+    }
+
+    private static java.util.List<String> readLogTailLines(File file, int maxBytes) {
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        if (file == null || !file.isFile() || maxBytes <= 0) return lines;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            long len = raf.length();
+            if (len <= 0L) return lines;
+            long start = Math.max(0L, len - maxBytes);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (len - start)];
+            raf.readFully(buf);
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] parts = text.split("\\r?\\n");
+            int first = start > 0L && parts.length > 1 ? 1 : 0;
+            for (int i = first; i < parts.length; i++) {
+                lines.add(parts[i]);
+            }
+        } catch (java.io.IOException | RuntimeException ignored) {}
+        return lines;
     }
 
     private static double parseDoubleOr(String s, double def) {
@@ -2717,6 +2763,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         castLastError = "";
+        lastCastHandheldTraceJson = "";
         tvCast = cast;
         castTargetHost = host;
         castTargetVideoPort = videoPort;
@@ -2792,6 +2839,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (!destroying) Native.audioRouteChanged();
             // Detach Vulkan from encoder inputSurface BEFORE releasing MediaCodec.
             Native.setSurface(destroying ? null : holderSurface);
+            lastCastHandheldTraceJson = old.buildTraceJson();
             old.stop(sendDisconnect);
         }
         notifyCastPanel();

@@ -309,7 +309,7 @@ public final class CastPanelView extends LinearLayout {
         boolean hasComp = host.companionAvailable();
         CastHandheldOverlay.Mode current = host.handheldMode();
         if (hasComp) {
-            String[] modes = {"Companion", "Touch", "OLED"};
+            String[] modes = {"Companion", "Touch", "Blackout"};
             int at = current == CastHandheldOverlay.Mode.COMPANION ? 0
                     : current == CastHandheldOverlay.Mode.TOUCH ? 1 : 2;
             Row modeRow = cards.choice(0, "tv_companion", "Handheld screen",
@@ -320,7 +320,7 @@ public final class CastPanelView extends LinearLayout {
                             : CastHandheldOverlay.Mode.OLED));
             registerFocus(modeRow, "mode");
         } else {
-            String[] modes = {"Touch", "OLED"};
+            String[] modes = {"Touch", "Blackout"};
             int at = current == CastHandheldOverlay.Mode.TOUCH ? 0 : 1;
             Row modeRow = cards.choice(0, "tv_companion", "Handheld screen",
                     "What shows on the handheld while casting.",
@@ -491,7 +491,7 @@ public final class CastPanelView extends LinearLayout {
                 () -> host.exportDiagnostics(dt.host, dt.controlPort, dt.name, false)).leads(false);
 
         optCards.open(0, "share", "Share diagnostics JSON",
-                "Share a scrubbed report for testing threads.",
+                "Share a scrubbed report with 120s frame-timing timeline.",
                 "Share",
                 () -> host.exportDiagnostics(dt.host, dt.controlPort, dt.name, true)).leads(false);
 

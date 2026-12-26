@@ -272,5 +272,55 @@ public final class TvReceiverPolicyJvmTest {
             p30.schedule(now30, phase, period5994);
         }
         eq(p30.stepVsyncs(), 1, "30->60 transition returns to step=1 within 6 frames");
+
+        // CadenceSnapshot checks: steady 60 fps -> 100% on-cadence, ~16.68 ms p50/p95/p99
+        TvFramePacer.CadenceSnapshot s60 = p.cadenceSnapshot();
+        eq(s60.samples, 299, "60 fps cadence sample count");
+        check(s60.onCadencePct == 100.0, "60 fps 100% on-cadence: " + s60.onCadencePct);
+        check(Math.abs(s60.p50Ms - 16.68) < 0.05, "60 fps p50 ~16.68ms: " + s60.p50Ms);
+        check(Math.abs(s60.p99Ms - 16.68) < 0.05, "60 fps p99 ~16.68ms: " + s60.p99Ms);
+        eq(s60.stepChanges, 0, "60 fps zero step changes");
+        eq(s60.reanchors, 0, "60 fps zero reanchors");
+
+        // Steady 30 fps step=2 snapshot
+        TvFramePacer p30Clean = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long t30 = t0;
+        for (int i = 0; i < 30; i++) {
+            t30 += (i == 0 ? 0 : 2 * period5994);
+            p30Clean.schedule(t30, phase, period5994);
+        }
+        for (int i = 0; i < 60; i++) {
+            t30 += 2 * period5994;
+            p30Clean.schedule(t30, phase, period5994);
+        }
+        TvFramePacer.CadenceSnapshot s30 = p30Clean.cadenceSnapshot();
+        check(Math.abs(s30.p50Ms - 33.37) < 0.05, "30 fps p50 ~33.37ms: " + s30.p50Ms);
+        check(s30.stepChanges >= 1, "30 fps records step change");
+
+        // Injected stall/slip lowers onCadencePct and raises p99/maxMs
+        TvFramePacer pStall = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long tsBase = t0;
+        for (int i = 0; i < 40; i++) {
+            tsBase += period5994;
+            pStall.schedule(tsBase, phase, period5994);
+        }
+        tsBase += 80_000_000L; // late frame triggers slip without exceeding REANCHOR_GAP_NS
+        pStall.schedule(tsBase, phase, period5994);
+        for (int i = 0; i < 10; i++) {
+            tsBase += period5994;
+            pStall.schedule(tsBase, phase, period5994);
+        }
+        TvFramePacer.CadenceSnapshot sStall = pStall.cadenceSnapshot();
+        check(sStall.onCadencePct < 100.0, "stall lowers onCadencePct: " + sStall.onCadencePct);
+        check(sStall.maxMs > 40.0, "stall raises maxMs: " + sStall.maxMs);
+        check(sStall.p99Ms > 40.0, "stall raises p99Ms: " + sStall.p99Ms);
+
+        // Reanchor count and reset()
+        TvFramePacer.CadenceSnapshot sP30Mixed = p30.cadenceSnapshot();
+        check(sP30Mixed.reanchors >= 1, "reanchor incremented after >250ms gap");
+        p30.reset();
+        eq(p30.cadenceSnapshot().samples, 0, "reset clears cadence samples");
+        eq(p30.cadenceSnapshot().stepChanges, 0, "reset clears stepChanges");
+        eq(p30.cadenceSnapshot().reanchors, 0, "reset clears reanchors");
     }
 }

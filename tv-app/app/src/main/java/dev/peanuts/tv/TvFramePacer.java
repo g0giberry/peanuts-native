@@ -19,6 +19,30 @@ public final class TvFramePacer {
     private static final int CADENCE_WINDOW_FRAMES = 12;
     private static final int STEP_DOWN_FAST_FRAMES = 6;
     private static final int FAST_DOWN_STALL_COOLDOWN_FRAMES = 8;
+    private static final int INTERVAL_RING_SIZE = 300;
+
+    public static final class CadenceSnapshot {
+        public final int samples;
+        public final double onCadencePct;
+        public final double p50Ms;
+        public final double p95Ms;
+        public final double p99Ms;
+        public final double maxMs;
+        public final int stepChanges;
+        public final int reanchors;
+
+        public CadenceSnapshot(int samples, double onCadencePct, double p50Ms, double p95Ms,
+                               double p99Ms, double maxMs, int stepChanges, int reanchors) {
+            this.samples = samples;
+            this.onCadencePct = onCadencePct;
+            this.p50Ms = p50Ms;
+            this.p95Ms = p95Ms;
+            this.p99Ms = p99Ms;
+            this.maxMs = maxMs;
+            this.stepChanges = stepChanges;
+            this.reanchors = reanchors;
+        }
+    }
 
     private long cushionNs;
     private boolean anchored;
@@ -34,6 +58,15 @@ public final class TvFramePacer {
     private long lastLeadNs;
     private int winSlips;
     private int winDrops;
+
+    private final long[] ivRingNs = new long[INTERVAL_RING_SIZE];
+    private int ivRingPos;
+    private int ivRingCount;
+    private long lastPresentedTsNs;
+    private long cadenceOnCount;
+    private long cadenceTotalCount;
+    private int stepChanges;
+    private int reanchors;
 
     public TvFramePacer(int cushionMs) {
         this.cushionNs = clampCushionNs(cushionMs);
@@ -66,6 +99,13 @@ public final class TvFramePacer {
         emaMarginNs = 0L;
         emaCooldown = 0;
         lastLeadNs = 0L;
+        ivRingPos = 0;
+        ivRingCount = 0;
+        lastPresentedTsNs = 0L;
+        cadenceOnCount = 0L;
+        cadenceTotalCount = 0L;
+        stepChanges = 0;
+        reanchors = 0;
     }
 
     /**
@@ -97,11 +137,15 @@ public final class TvFramePacer {
                 fastDownSuppress = 0;
             } else {
                 fastDownSuppress = stepVsyncs > 1 ? FAST_DOWN_STALL_COOLDOWN_FRAMES : 0;
+                reanchors++;
             }
+            lastPresentedTsNs = 0L;
             emaMarginNs = target - nowNs;
             emaCooldown = 0;
             lastLeadNs = target - nowNs;
-            return target - (periodNs / 4L);
+            long renderTsNs = target - (periodNs / 4L);
+            lastPresentedTsNs = renderTsNs;
+            return renderTsNs;
         }
 
         long dtNs = nowNs - lastNowNs;
@@ -166,7 +210,22 @@ public final class TvFramePacer {
         lastScheduledVsyncNs = cand;
         lastNowNs = nowNs;
         lastLeadNs = cand - nowNs;
-        return cand - (periodNs / 4L);
+        long renderTsNs = cand - (periodNs / 4L);
+        if (lastPresentedTsNs > 0L) {
+            long ivNs = renderTsNs - lastPresentedTsNs;
+            if (ivNs > 0L) {
+                ivRingNs[ivRingPos] = ivNs;
+                ivRingPos = (ivRingPos + 1) % INTERVAL_RING_SIZE;
+                if (ivRingCount < INTERVAL_RING_SIZE) ivRingCount++;
+                cadenceTotalCount++;
+                long expectedNs = stepVsyncs * periodNs;
+                if (Math.abs(ivNs - expectedNs) <= (periodNs / 4L)) {
+                    cadenceOnCount++;
+                }
+            }
+        }
+        lastPresentedTsNs = renderTsNs;
+        return renderTsNs;
     }
 
     private void updateSourceCadence(long nowNs, long dtNs, long periodNs) {
@@ -191,6 +250,7 @@ public final class TvFramePacer {
             fastDownCount++;
             if (fastDownCount >= STEP_DOWN_FAST_FRAMES) {
                 stepVsyncs = 1;
+                stepChanges++;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
                 fastDownCount = 0;
@@ -223,8 +283,45 @@ public final class TvFramePacer {
         }
         if (detected != stepVsyncs) {
             stepVsyncs = detected;
+            stepChanges++;
             emaCooldown = EMA_COOLDOWN_FRAMES;
         }
+    }
+
+    /** Returns a snapshot of recent frame-to-frame scheduled intervals and cadence lock rate. */
+    public synchronized CadenceSnapshot cadenceSnapshot() {
+        int n = ivRingCount;
+        double pct = cadenceTotalCount > 0L ? (cadenceOnCount * 100.0) / cadenceTotalCount : 0.0;
+        if (n == 0) {
+            return new CadenceSnapshot(0, pct, 0.0, 0.0, 0.0, 0.0, stepChanges, reanchors);
+        }
+        long[] copy = new long[n];
+        if (n < INTERVAL_RING_SIZE) {
+            System.arraycopy(ivRingNs, 0, copy, 0, n);
+        } else {
+            System.arraycopy(ivRingNs, ivRingPos, copy, 0, INTERVAL_RING_SIZE - ivRingPos);
+            if (ivRingPos > 0) {
+                System.arraycopy(ivRingNs, 0, copy, INTERVAL_RING_SIZE - ivRingPos, ivRingPos);
+            }
+        }
+        java.util.Arrays.sort(copy);
+        return new CadenceSnapshot(
+                n,
+                pct,
+                percentileMs(copy, 0.50),
+                percentileMs(copy, 0.95),
+                percentileMs(copy, 0.99),
+                copy[n - 1] / 1e6,
+                stepChanges,
+                reanchors);
+    }
+
+    private static double percentileMs(long[] sorted, double p) {
+        int n = sorted.length;
+        int idx = (int) Math.ceil(n * p) - 1;
+        if (idx < 0) idx = 0;
+        else if (idx >= n) idx = n - 1;
+        return sorted[idx] / 1e6;
     }
 
     /** Snaps {@code targetNs} to the nearest VSYNC tick aligned with {@code vsyncPhaseNs}. */

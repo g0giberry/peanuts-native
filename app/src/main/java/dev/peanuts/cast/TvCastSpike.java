@@ -207,6 +207,18 @@ public final class TvCastSpike {
     private volatile double lastEncMs;
     private volatile String lastError = "";
 
+    // Rolling 120s sender telemetry trace & discrete events
+    private static final int HH_TRACE_MAX = 120;
+    private static final int HH_EVENT_MAX = 32;
+    private final Object traceLock = new Object();
+    private final String[] traceRing = new String[HH_TRACE_MAX];
+    private int tracePos;
+    private int traceCount;
+    private final String[] eventRing = new String[HH_EVENT_MAX];
+    private int eventPos;
+    private int eventCount;
+    private long traceStartMs;
+
     public TvCastSpike(Context context, String host, int port, int controlPort, long sessionId,
                        boolean hevc, int width, int height, int bitrateMbps, Listener listener) {
         this.appContext = context != null ? context.getApplicationContext() : null;
@@ -410,6 +422,119 @@ public final class TvCastSpike {
         return "";
     }
 
+    /** Fetches and reassembles the TV receiver's gzipped rolling trace over paged {@code PNST}. */
+    public static String fetchTvTrace(String host, int controlPort, long timeoutMs) {
+        if (host == null || host.isEmpty()) return "";
+        int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
+        long deadline = SystemClock.elapsedRealtime() + Math.max(250L, timeoutMs);
+        int page0Timeout = (int) Math.max(120L, Math.min(200L, timeoutMs / 3));
+        int pageTimeout = 120;
+        byte[] rxBuf = new byte[CastProtocol.STATS_TRACE_RESP_HEADER_BYTES
+                + CastProtocol.STATS_TRACE_CHUNK_MAX_BYTES + 32];
+        try (DatagramSocket sock = new DatagramSocket()) {
+            try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}
+            InetAddress addr = InetAddress.getByName(host);
+            DatagramPacket in = new DatagramPacket(rxBuf, rxBuf.length);
+
+            // Page 0 triggers snapshot creation on the TV (or times out fast on 0.1.0 TVs).
+            CastProtocol.StatsTracePage p0 = requestTracePage(sock, addr, cp, in, rxBuf, 0, 0, 2, page0Timeout);
+            if (p0 == null || p0.pageCount == 0) return "";
+            byte[][] pages = new byte[p0.pageCount][];
+            pages[0] = p0.data;
+            int snapId = p0.snapshotId;
+
+            for (int idx = 1; idx < p0.pageCount; idx++) {
+                if (SystemClock.elapsedRealtime() >= deadline) return "";
+                CastProtocol.StatsTracePage p = requestTracePage(
+                        sock, addr, cp, in, rxBuf, snapId, idx, 2, pageTimeout);
+                if (p == null || p.snapshotId != snapId || p.pageCount != p0.pageCount || p.pageIdx != idx) {
+                    return "";
+                }
+                pages[idx] = p.data;
+            }
+            byte[] gz = CastProtocol.reassembleTracePages(pages);
+            return gz == null ? "" : CastProtocol.gunzipUtf8(gz, CastProtocol.STATS_TRACE_MAX_RAW_BYTES);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static CastProtocol.StatsTracePage requestTracePage(DatagramSocket sock, InetAddress addr, int cp,
+                                                                DatagramPacket in, byte[] rxBuf,
+                                                                int snapshotId, int pageIdx,
+                                                                int attempts, int timeoutMs) {
+        try { sock.setSoTimeout(timeoutMs); } catch (SocketException ignored) {}
+        for (int i = 0; i < attempts; i++) {
+            long nonce = SystemClock.elapsedRealtimeNanos() ^ (0x545241434500L + (pageIdx * 16L) + i);
+            byte[] req = CastProtocol.encodeStatsTraceRequest(nonce, snapshotId, pageIdx);
+            try {
+                sock.send(new DatagramPacket(req, req.length, addr, cp));
+                sock.receive(in);
+                CastProtocol.StatsTracePage resp = CastProtocol.decodeStatsTracePage(rxBuf, in.getLength());
+                if (resp != null && resp.nonce == nonce) {
+                    return resp;
+                }
+            } catch (IOException ignored) {}
+        }
+        return null;
+    }
+
+    /** Records a discrete session event into the rolling handheld diagnostics ring. */
+    public void recordEvent(String kind, String detail) {
+        String safeKind = kind == null ? "" : kind;
+        String safeDetail = detail == null ? "" : detail;
+        if (safeDetail.length() > 64) safeDetail = safeDetail.substring(0, 64);
+        synchronized (traceLock) {
+            long start = traceStartMs;
+            double tSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            String entry = String.format(java.util.Locale.ROOT, "[%.1f,\"%s\",\"%s\"]",
+                    tSec, CastDiagnostics.jsonEscape(safeKind), CastDiagnostics.jsonEscape(safeDetail));
+            eventRing[eventPos] = entry;
+            eventPos = (eventPos + 1) % HH_EVENT_MAX;
+            if (eventCount < HH_EVENT_MAX) eventCount++;
+        }
+    }
+
+    private void recordTraceSample(double fps, double encAvgMs, double encMaxMs, double kbps,
+                                   double dMinMs, double dMaxMs, int idr) {
+        synchronized (traceLock) {
+            long start = traceStartMs;
+            double tSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            String entry = String.format(java.util.Locale.ROOT,
+                    "[%.1f,%.1f,%.2f,%.2f,%.0f,%.1f,%.1f,%d]",
+                    tSec, fps, encAvgMs, encMaxMs, kbps, dMinMs, dMaxMs, idr);
+            traceRing[tracePos] = entry;
+            tracePos = (tracePos + 1) % HH_TRACE_MAX;
+            if (traceCount < HH_TRACE_MAX) traceCount++;
+        }
+    }
+
+    /** Returns the rolling 120s handheld encoder trace and discrete events as compact JSON. */
+    public String buildTraceJson() {
+        StringBuilder sb = new StringBuilder(2048);
+        synchronized (traceLock) {
+            long start = traceStartMs;
+            double sessionSec = start > 0L ? Math.max(0.0, (SystemClock.elapsedRealtime() - start) / 1000.0) : 0.0;
+            sb.append('{');
+            sb.append("\"session_s\":").append(String.format(java.util.Locale.ROOT, "%.1f", sessionSec)).append(',');
+            sb.append("\"fields\":[\"t_s\",\"enc_fps\",\"enc_avg\",\"enc_max\",\"kbps\",\"d_min\",\"d_max\",\"idr\"],");
+            sb.append("\"samples\":[");
+            appendRing(sb, traceRing, tracePos, traceCount, HH_TRACE_MAX);
+            sb.append("],\"events\":[");
+            appendRing(sb, eventRing, eventPos, eventCount, HH_EVENT_MAX);
+            sb.append("]}");
+        }
+        return sb.toString();
+    }
+
+    private static void appendRing(StringBuilder sb, String[] ring, int pos, int count, int cap) {
+        int start = count < cap ? 0 : pos;
+        for (int i = 0; i < count; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ring[(start + i) % cap]);
+        }
+    }
+
     public String targetLabel() {
         return host + ":" + port + " (" + (hevc ? "HEVC" : "H264") + " " + width + "x" + height + " " + (bitrateBps / 1_000_000) + " Mbps)";
     }
@@ -451,6 +576,7 @@ public final class TvCastSpike {
                 String info = e.getDiagnosticInfo();
                 boolean recoverable = e.isRecoverable() || e.isTransient();
                 lastError = e.getMessage() == null ? "encoder error" : e.getMessage();
+                recordEvent("error", lastError);
                 Log.e(TAG, "[RED] encoder error (recoverable=" + recoverable + "): " + info, e);
                 postStats("Encoder error: " + e.getMessage());
                 if (listener != null) {
@@ -470,6 +596,7 @@ public final class TvCastSpike {
                     if (csd1 != null) csd1.duplicate().get(cfg, s0, s1);
                     if (!hevc) {
                         cfg = patchSpsAndLog(cfg, "format");
+                        recordEvent("sps_patch", "format " + cfg.length + "B");
                     }
                     codecConfig = cfg;
                     Log.i(TAG, "cached csd config from format change: " + cfg.length + " bytes hex=" + hexHead(cfg, 16));
@@ -480,9 +607,17 @@ public final class TvCastSpike {
 
         inputSurface = codec.createInputSurface();
         statWindowStartNs = SystemClock.elapsedRealtimeNanos();
+        synchronized (traceLock) {
+            traceStartMs = SystemClock.elapsedRealtime();
+            tracePos = 0;
+            traceCount = 0;
+            eventPos = 0;
+            eventCount = 0;
+        }
         codec.start();
 
         startControlListener();
+        recordEvent("start", (hevc ? "HEVC " : "H264 ") + width + "x" + height + " " + (bitrateBps / 1_000_000) + "Mbps");
         Log.i(TAG, "started casting to " + targetLabel() + " surface=" + inputSurface);
         postStats("Started -> " + targetLabel() + "\nWaiting for first encoded frame...");
     }
@@ -593,6 +728,7 @@ public final class TvCastSpike {
                         } else if (magic == MAGIC_DISCONNECT) {
                             InetAddress expected = targetAddr;
                             if (expected == null || pkt.getAddress().equals(expected)) {
+                                recordEvent("remote_disconnect", "PNDC from TV");
                                 Log.i(TAG, "received PNDC disconnect from TV " + pkt.getAddress().getHostAddress());
                                 if (listener != null) {
                                     mainHandler.post(() -> { if (!stopped) listener.onRemoteDisconnect(); });
@@ -610,6 +746,7 @@ public final class TvCastSpike {
                                         : NOMINAL_60HZ_NS;
                                 if (effNs != lastRemoteRefreshNs) {
                                     lastRemoteRefreshNs = effNs;
+                                    recordEvent("pnrf", String.format(java.util.Locale.ROOT, "%.2fHz", 1e9 / effNs));
                                     Log.i(TAG, String.format(java.util.Locale.ROOT,
                                             "received PNRF refresh %.3f ms (%.2f Hz) from TV %s (raw=%.3f ms)",
                                             effNs / 1e6, 1e9 / effNs, pkt.getAddress().getHostAddress(), rawNs / 1e6));
@@ -642,6 +779,7 @@ public final class TvCastSpike {
             Bundle b = new Bundle();
             b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBps);
             mc.setParameters(b);
+            recordEvent("bitrate", br + "Mbps");
             Log.i(TAG, "updated encoder bitrate live to " + br + " Mbps");
             if (steppingUp) requestSyncFrame("bitrate-up");
         } catch (RuntimeException e) {
@@ -656,6 +794,7 @@ public final class TvCastSpike {
             Bundle b = new Bundle();
             b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
             mc.setParameters(b);
+            recordEvent("idr_req", reason);
             Log.i(TAG, "requested IDR sync frame (" + reason + ")");
         } catch (RuntimeException e) {
             Log.w(TAG, "requestSyncFrame failed: " + e.getMessage());
@@ -675,6 +814,7 @@ public final class TvCastSpike {
         if (isConfig) {
             if (!hevc) {
                 payload = patchSpsAndLog(payload, "frame");
+                recordEvent("sps_patch", "frame " + payload.length + "B");
             }
             codecConfig = payload;
             Log.i(TAG, "received CODEC_CONFIG frame: " + payload.length + " bytes hex=" + hexHead(payload, 16));
@@ -733,6 +873,7 @@ public final class TvCastSpike {
         totalFrames++;
         if (!firstFrameNotified) {
             firstFrameNotified = true;
+            recordEvent("first_frame", sendBuf.length + "B");
             if (listener != null) {
                 mainHandler.post(() -> { if (!stopped) listener.onFirstFrameSent(); });
             }
@@ -755,8 +896,10 @@ public final class TvCastSpike {
             double maxMs = winMaxDeltaNs / 1e6;
             int avgBytes = winFrames > 0 ? (int) (winBytes / winFrames) : 0;
             double avgEncMs = winEncCount > 0 ? (winEncSumUs / (double) winEncCount) / 1000.0 : 0.0;
+            double maxEncMs = winEncCount > 0 ? winEncMaxUs / 1000.0 : 0.0;
             lastFps = fps;
             lastEncMs = avgEncMs;
+            recordTraceSample(fps, avgEncMs, maxEncMs, kbps, minMs, maxMs, idrCount);
             String encPart = winEncCount > 0
                     ? String.format(java.util.Locale.ROOT, "  enc=%.2fms (%.2f-%.2f)",
                             avgEncMs, winEncMinUs / 1000.0, winEncMaxUs / 1000.0)
@@ -907,6 +1050,7 @@ public final class TvCastSpike {
     public void stop(boolean sendDisconnect) {
         if (stopped) return;
         stopped = true;
+        recordEvent("stop", "frames=" + totalFrames + " idr=" + idrCount);
         InetAddress dcAddr = sendDisconnect ? targetAddr : null;
         int dcPort = controlPort;
         Log.i(TAG, "stopping cast (totalFrames=" + totalFrames + ", idrCount=" + idrCount + ", sendDc=" + (dcAddr != null) + ")");

@@ -177,6 +177,21 @@ int main(void) {
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(r.stdout.strip(), 'ok')
 
+            r_full = subprocess.run(
+                ['java', '-cp', t, 'dev.peanuts.cast.CastDiagnosticsJvmTest', '--dump-full'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_full.returncode, 0, r_full.stdout + r_full.stderr)
+            import json
+            parsed = json.loads(r_full.stdout)
+            self.assertIn('handheld_trace', parsed)
+            self.assertEqual(parsed['handheld_trace']['session_s'], 12.5)
+            self.assertIsNone(parsed['tv_trace'])
+            self.assertEqual(len(parsed['host_tail']), 2)
+            self.assertNotIn('192.' + '168.1.99', r_full.stdout)
+            self.assertNotIn('MyShield', r_full.stdout)
+            self.assertNotIn('/' + 'Users/alice', r_full.stdout)
+
     def test_tv_cast_beta_release_script(self):
         script = REPO / 'scripts/tv_cast_beta_release.py'
         r = subprocess.run(['python3', str(script), '--dry-run'], capture_output=True, text=True)
@@ -199,6 +214,8 @@ int main(void) {
         self.assertIn('Downloader code: `<add go.aftvnews.com code after upload>`', notes_default)
         notes_code = mod.render_release_notes('t', '0.2.2.1', 'feat/tv-cast', 'abc', 1, 'hh.apk', 'hsha', 'tv.apk', 'tsha', None, downloader_code='654321')
         self.assertIn('Downloader code: `654321`', notes_code)
+        self.assertIn('peanuts-tv.apk', notes_code)
+        self.assertIn('/releases/latest/download/peanuts-tv.apk', notes_code)
 
         # Refuse a keystore path inside the git repository.
         with tempfile.NamedTemporaryFile(dir=REPO, suffix='.jks') as tf:

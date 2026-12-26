@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.peanuts.cast;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -72,6 +74,10 @@ public final class CastDiagnostics {
         public double lossPct = -1.0;
         public String lastError = "";
         public String[] sensitiveTokens = new String[0];
+        public boolean includeTraces;
+        public String handheldTraceJson = "";
+        public String tvTraceJson = "";
+        public String[] hostTail = new String[0];
     }
 
     private CastDiagnostics() {}
@@ -144,9 +150,54 @@ public final class CastDiagnostics {
         appendNullableNumber(sb, "rtt_ms", r.rttMs, 2, true);
         appendNullableNumber(sb, "rtt_p95_ms", r.rttP95Ms, 2, true);
         appendNullableNumber(sb, "loss_pct", r.lossPct, 1, true);
-        appendString(sb, "last_error", scrubPii(r.lastError, tokens), false);
+        appendString(sb, "last_error", scrubPii(r.lastError, tokens), r.includeTraces);
+        if (r.includeTraces) {
+            appendRawJsonOrNull(sb, "handheld_trace", r.handheldTraceJson, tokens, true);
+            appendRawJsonOrNull(sb, "tv_trace", r.tvTraceJson, tokens, true);
+            appendStringArray(sb, "host_tail", r.hostTail, tokens, false);
+        }
         sb.append("}\n");
         return sb.toString();
+    }
+
+    private static final String[] HOST_TAIL_MARKERS = {
+            "[vk] pace",
+            "[vk] panel",
+            "[vk] cast",
+            "[vk] swapchain",
+            "[dm] audio",
+            "cast_audio",
+            "TvCastSpike",
+            "[RED]"
+    };
+    private static final int HOST_TAIL_MAX_LINE_LEN = 220;
+
+    /**
+     * Filters relevant streaming/pacing/audio lines from a game host log tail, keeping the last
+     * {@code maxLines} matches trimmed to {@link #HOST_TAIL_MAX_LINE_LEN} characters.
+     */
+    public static String[] extractHostTail(List<String> lines, int maxLines) {
+        if (lines == null || lines.isEmpty() || maxLines <= 0) return new String[0];
+        List<String> matched = new ArrayList<>();
+        for (String line : lines) {
+            if (line == null || line.isEmpty()) continue;
+            boolean hit = false;
+            for (String m : HOST_TAIL_MARKERS) {
+                if (line.contains(m)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            String trimmed = line.replace('\r', ' ').replace('\n', ' ').trim();
+            if (trimmed.length() > HOST_TAIL_MAX_LINE_LEN) {
+                trimmed = trimmed.substring(0, HOST_TAIL_MAX_LINE_LEN);
+            }
+            matched.add(trimmed);
+        }
+        if (matched.isEmpty()) return new String[0];
+        int start = Math.max(0, matched.size() - maxLines);
+        return matched.subList(start, matched.size()).toArray(new String[0]);
     }
 
     /** Escapes a string safely for embedding inside JSON double quotes. */
@@ -304,5 +355,29 @@ public final class CastDiagnostics {
             sb.append("  \"").append(key).append("\": ").append(String.format(Locale.ROOT, fmt, value));
         }
         sb.append(comma ? ",\n" : "\n");
+    }
+
+    private static void appendRawJsonOrNull(StringBuilder sb, String key, String rawJson,
+                                            String[] tokens, boolean comma) {
+        String trimmed = rawJson == null ? "" : rawJson.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            String clean = scrubPii(trimmed, tokens);
+            sb.append("  \"").append(key).append("\": ").append(clean);
+        } else {
+            sb.append("  \"").append(key).append("\": null");
+        }
+        sb.append(comma ? ",\n" : "\n");
+    }
+
+    private static void appendStringArray(StringBuilder sb, String key, String[] items,
+                                          String[] tokens, boolean comma) {
+        sb.append("  \"").append(key).append("\": [");
+        if (items != null && items.length > 0) {
+            for (int i = 0; i < items.length; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append('"').append(jsonEscape(scrubPii(items[i], tokens))).append('"');
+            }
+        }
+        sb.append(']').append(comma ? ",\n" : "\n");
     }
 }

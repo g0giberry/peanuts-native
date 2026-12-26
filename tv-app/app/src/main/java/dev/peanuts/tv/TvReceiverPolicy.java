@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.peanuts.tv;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Pure Java state, protocol, preset, and audio-fade helpers for the Peanuts TV receiver.
@@ -39,7 +44,14 @@ public final class TvReceiverPolicy {
     public static final int STATS_HEADER_BYTES = 16;
     public static final int STATS_FLAG_REQUEST = 0;
     public static final int STATS_FLAG_RESPONSE = 1;
+    public static final int STATS_FLAG_TRACE_REQ = 2;
+    public static final int STATS_FLAG_TRACE_RESP = 3;
     public static final int STATS_MAX_PAYLOAD_BYTES = 1100;
+    public static final int STATS_TRACE_REQ_BYTES = 20;
+    public static final int STATS_TRACE_RESP_HEADER_BYTES = 24;
+    public static final int STATS_TRACE_CHUNK_MAX_BYTES = 1080;
+    public static final int STATS_TRACE_MAX_PAGES = 32;
+    public static final int STATS_TRACE_MAX_RAW_BYTES = 131072;
 
     /** WMM AC_VI / DSCP CS5 traffic class hint for low-latency UDP sockets. */
     public static final int IP_TOS_AC_VI = 0xA0;
@@ -95,6 +107,34 @@ public final class TvReceiverPolicy {
             this.flags = flags;
             this.nonce = nonce;
             this.jsonPayload = jsonPayload;
+        }
+    }
+
+    public static final class StatsTraceReq {
+        public final long nonce;
+        public final int snapshotId;
+        public final int pageIdx;
+
+        public StatsTraceReq(long nonce, int snapshotId, int pageIdx) {
+            this.nonce = nonce;
+            this.snapshotId = snapshotId;
+            this.pageIdx = pageIdx;
+        }
+    }
+
+    public static final class StatsTracePage {
+        public final long nonce;
+        public final int snapshotId;
+        public final int pageIdx;
+        public final int pageCount;
+        public final byte[] data;
+
+        public StatsTracePage(long nonce, int snapshotId, int pageIdx, int pageCount, byte[] data) {
+            this.nonce = nonce;
+            this.snapshotId = snapshotId;
+            this.pageIdx = pageIdx;
+            this.pageCount = pageCount;
+            this.data = data == null ? new byte[0] : data;
         }
     }
 
@@ -343,6 +383,134 @@ public final class TvReceiverPolicy {
                         StandardCharsets.UTF_8)
                 : "";
         return new StatsPacket(flags, getLong(buf, 8), json);
+    }
+
+    /** Encodes a 20-byte {@code PNST} paged trace request packet. */
+    public static byte[] encodeStatsTraceRequest(long nonce, int snapshotId, int pageIdx) {
+        byte[] b = new byte[STATS_TRACE_REQ_BYTES];
+        putInt(b, 0, MAGIC_STATS);
+        putShort(b, 4, STATS_FLAG_TRACE_REQ);
+        putShort(b, 6, pageIdx & 0xFFFF);
+        putLong(b, 8, nonce);
+        putInt(b, 16, snapshotId);
+        return b;
+    }
+
+    /** Decodes a {@code PNST} paged trace request packet, or null if malformed. */
+    public static StatsTraceReq decodeStatsTraceRequest(byte[] buf, int len) {
+        if (buf == null || len < STATS_TRACE_REQ_BYTES || buf.length < STATS_TRACE_REQ_BYTES) return null;
+        if (!isControlMagic(buf, len, MAGIC_STATS)) return null;
+        int flags = getShort(buf, 4) & 0xFFFF;
+        if (flags != STATS_FLAG_TRACE_REQ) return null;
+        int pageIdx = getShort(buf, 6) & 0xFFFF;
+        if (pageIdx >= STATS_TRACE_MAX_PAGES) return null;
+        return new StatsTraceReq(getLong(buf, 8), getInt(buf, 16), pageIdx);
+    }
+
+    /** Encodes a {@code PNST} paged trace response chunk packet. */
+    public static byte[] encodeStatsTracePage(long nonce, int snapshotId, int pageIdx, int pageCount, byte[] chunk) {
+        int n = chunk == null ? 0 : Math.min(chunk.length, STATS_TRACE_CHUNK_MAX_BYTES);
+        byte[] b = new byte[STATS_TRACE_RESP_HEADER_BYTES + n];
+        putInt(b, 0, MAGIC_STATS);
+        putShort(b, 4, STATS_FLAG_TRACE_RESP);
+        putShort(b, 6, n);
+        putLong(b, 8, nonce);
+        putInt(b, 16, snapshotId);
+        putShort(b, 20, pageIdx & 0xFFFF);
+        putShort(b, 22, pageCount & 0xFFFF);
+        if (n > 0) {
+            System.arraycopy(chunk, 0, b, STATS_TRACE_RESP_HEADER_BYTES, n);
+        }
+        return b;
+    }
+
+    /** Decodes a {@code PNST} paged trace response packet, or null if malformed. */
+    public static StatsTracePage decodeStatsTracePage(byte[] buf, int len) {
+        if (buf == null || len < STATS_TRACE_RESP_HEADER_BYTES || buf.length < STATS_TRACE_RESP_HEADER_BYTES) {
+            return null;
+        }
+        if (!isControlMagic(buf, len, MAGIC_STATS)) return null;
+        int flags = getShort(buf, 4) & 0xFFFF;
+        if (flags != STATS_FLAG_TRACE_RESP) return null;
+        int bodyLen = getShort(buf, 6) & 0xFFFF;
+        if (bodyLen > STATS_TRACE_CHUNK_MAX_BYTES
+                || STATS_TRACE_RESP_HEADER_BYTES + bodyLen > len
+                || STATS_TRACE_RESP_HEADER_BYTES + bodyLen > buf.length) {
+            return null;
+        }
+        int snapshotId = getInt(buf, 16);
+        int pageIdx = getShort(buf, 20) & 0xFFFF;
+        int pageCount = getShort(buf, 22) & 0xFFFF;
+        if (pageCount > STATS_TRACE_MAX_PAGES) return null;
+        if (pageCount > 0 && pageIdx >= pageCount) return null;
+        if (pageCount == 0 && (pageIdx != 0 || bodyLen != 0)) return null;
+        byte[] data = bodyLen > 0
+                ? Arrays.copyOfRange(buf, STATS_TRACE_RESP_HEADER_BYTES, STATS_TRACE_RESP_HEADER_BYTES + bodyLen)
+                : new byte[0];
+        return new StatsTracePage(getLong(buf, 8), snapshotId, pageIdx, pageCount, data);
+    }
+
+    /** GZIP-compresses a UTF-8 string; returns empty array on empty input or error. */
+    public static byte[] gzipUtf8(String text) {
+        if (text == null || text.isEmpty()) return new byte[0];
+        byte[] raw = text.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(raw.length, 4096));
+        try (GZIPOutputStream gz = new GZIPOutputStream(baos)) {
+            gz.write(raw);
+        } catch (IOException e) {
+            return new byte[0];
+        }
+        return baos.toByteArray();
+    }
+
+    /** GZIP-decompresses a UTF-8 string with a strict output cap; returns "" on corrupt/oversized data. */
+    public static String gunzipUtf8(byte[] gzBytes, int maxRawBytes) {
+        if (gzBytes == null || gzBytes.length == 0 || maxRawBytes <= 0) return "";
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(gzBytes.length * 4, maxRawBytes));
+        byte[] tmp = new byte[1024];
+        int total = 0;
+        try (GZIPInputStream gzi = new GZIPInputStream(new ByteArrayInputStream(gzBytes))) {
+            int n;
+            while ((n = gzi.read(tmp)) != -1) {
+                total += n;
+                if (total > maxRawBytes) return "";
+                out.write(tmp, 0, n);
+            }
+        } catch (IOException | RuntimeException e) {
+            return "";
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** Splits compressed bytes into fixed chunks of at most {@link #STATS_TRACE_CHUNK_MAX_BYTES}. */
+    public static byte[][] splitTracePages(byte[] compressed) {
+        if (compressed == null || compressed.length == 0) return new byte[0][];
+        int count = (compressed.length + STATS_TRACE_CHUNK_MAX_BYTES - 1) / STATS_TRACE_CHUNK_MAX_BYTES;
+        if (count > STATS_TRACE_MAX_PAGES) return new byte[0][];
+        byte[][] pages = new byte[count][];
+        for (int i = 0; i < count; i++) {
+            int off = i * STATS_TRACE_CHUNK_MAX_BYTES;
+            int n = Math.min(STATS_TRACE_CHUNK_MAX_BYTES, compressed.length - off);
+            pages[i] = Arrays.copyOfRange(compressed, off, off + n);
+        }
+        return pages;
+    }
+
+    /** Concatenates ordered trace chunks, or returns null if any page is missing. */
+    public static byte[] reassembleTracePages(byte[][] pages) {
+        if (pages == null || pages.length == 0) return null;
+        int total = 0;
+        for (byte[] p : pages) {
+            if (p == null) return null;
+            total += p.length;
+        }
+        byte[] out = new byte[total];
+        int off = 0;
+        for (byte[] p : pages) {
+            System.arraycopy(p, 0, out, off, p.length);
+            off += p.length;
+        }
+        return out;
     }
 
     private static String truncateUtf8(String s, int maxBytes) {

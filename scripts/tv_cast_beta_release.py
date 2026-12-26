@@ -31,6 +31,7 @@ HANDHELD_ID = 'dev.nxnative.android.peanutsdev'
 HANDHELD_LABEL = 'Peanuts TV Cast'
 TV_ID = 'dev.peanuts.tv'
 TV_LABEL = 'Peanuts TV'
+TV_LATEST_ALIAS = 'peanuts-tv.apk'
 
 
 def read_protocol_versions(repo: Path) -> tuple[int, int, int]:
@@ -171,15 +172,16 @@ def render_release_notes(tag: str, version: str, branch: str, commit: str, proto
         f'| Target | Package | APK | SHA-256 |\n'
         f'|---|---|---|---|\n'
         f'| Handheld (`arm64-v8a`) | `{HANDHELD_ID}` (`{HANDHELD_LABEL}`) | `{hh_name}` | `{hh_sha}` |\n'
-        f'| Android TV | `{TV_ID}` (`{TV_LABEL}`) | `{tv_name}` | `{tv_sha}` |\n\n'
+        f'| Android TV | `{TV_ID}` (`{TV_LABEL}`) | `{tv_name}` | `{tv_sha}` |\n'
+        f'| Android TV (latest alias) | `{TV_ID}` (`{TV_LABEL}`) | `{TV_LATEST_ALIAS}` | `{tv_sha}` |\n\n'
         f'## Install and upgrade\n\n'
         f'Always install or update both APKs together so `protocol_v` matches.\n\n'
-        f'- Handheld (Obtainium): track pre-releases matching tag `tv-cast-beta-*` and APK regex `peanuts-handheld-.*\\.apk$`.\n'
-        f'- Android TV (Downloader / sideload): download `{tv_name}` and install over the existing `{TV_ID}` app. `tv-app` performs zero outbound GitHub HTTP polling.\n'
+        f'- Handheld (Obtainium): track releases on this fork matching tag `tv-cast-beta-*` and APK regex `peanuts-handheld-.*\\.apk$`.\n'
+        f'- Android TV (Downloader / sideload): use the permanent Downloader code (pointing to `/releases/latest/download/{TV_LATEST_ALIAS}` on non-prerelease fork releases) or sideload `{tv_name}` over the existing `{TV_ID}` app. `tv-app` performs zero outbound GitHub HTTP polling.\n'
         f'- Downloader code: `{dl_code}`\n\n'
         f'## Diagnostics and feedback\n\n'
         f'Open the in-game menu, select **Display -> Cast to TV -> Cast options**, run **Test connection** (2-second probe), '
-        f'and tap **Copy diagnostics JSON** or **Share diagnostics JSON**. '
+        f'and tap **Copy diagnostics JSON** (compact ~1 KB summary) or **Share diagnostics JSON** (full scrubbed report with the rolling 120 s streaming-health and frame-presentation timeline). '
         f'The exported JSON scrubs LAN IPs, SSID/BSSID, serials, custom TV names, usernames, local paths, saves, and keys.\n'
     )
 
@@ -276,14 +278,16 @@ def main(argv: list[str] | None = None) -> int:
     tv_name = f'peanuts-tv-{version}.apk'
     hh_dst = out_dir / hh_name
     tv_dst = out_dir / tv_name
+    tv_alias_dst = out_dir / TV_LATEST_ALIAS
     shutil.copy2(hh_src, hh_dst)
     shutil.copy2(tv_src, tv_dst)
+    shutil.copy2(tv_src, tv_alias_dst)
 
     hh_sha = sha256_file(hh_dst)
     tv_sha = sha256_file(tv_dst)
 
     (out_dir / 'SHA256SUMS.txt').write_text(
-        f'{hh_sha}  {hh_name}\n{tv_sha}  {tv_name}\n',
+        f'{hh_sha}  {hh_name}\n{tv_sha}  {tv_name}\n{tv_sha}  {TV_LATEST_ALIAS}\n',
         encoding='utf-8',
     )
     notes = render_release_notes(tag, version, branch, commit, v_cast,
@@ -293,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f'ok: wrote paired beta artifacts to {out_dir}')
     print(f'  {hh_name} ({hh_sha[:12]})')
     print(f'  {tv_name} ({tv_sha[:12]})')
+    print(f'  {TV_LATEST_ALIAS} ({tv_sha[:12]})')
     return 0
 
 

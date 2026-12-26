@@ -38,7 +38,7 @@ public final class CastHandheldOverlay {
     public enum Mode {
         COMPANION("Companion"),
         TOUCH("Touch"),
-        OLED("OLED Black");
+        OLED("Blackout");
 
         public final String label;
         Mode(String label) { this.label = label; }
@@ -347,7 +347,7 @@ public final class CastHandheldOverlay {
 
         btnCompanion = pillButton("Companion", () -> setMode(Mode.COMPANION));
         btnTouch = pillButton("Touch", () -> setMode(Mode.TOUCH));
-        btnOled = pillButton("OLED Black", () -> setMode(Mode.OLED));
+        btnOled = pillButton("Blackout", () -> setMode(Mode.OLED));
         TextView btnStop = pillButton("Stop", () -> { if (host != null) host.onStopCast(); });
         btnStop.setTextColor(Look.BAD);
 

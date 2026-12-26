@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.peanuts.cast;
 
+import java.util.Arrays;
 import java.util.Map;
 
 public final class CastDiagnosticsJvmTest {
@@ -122,6 +123,46 @@ public final class CastDiagnosticsJvmTest {
         check(CastDiagnostics.parseFlatJson(null).isEmpty(), "null json");
         check(CastDiagnostics.parseFlatJson("{bad").isEmpty(), "bad json");
 
-        System.out.println("ok");
+        // extractHostTail filters markers, truncates lines, keeps last N
+        StringBuilder veryLong = new StringBuilder("[vk] pace ");
+        for (int i = 0; i < 300; i++) veryLong.append('x');
+        String[] tail = CastDiagnostics.extractHostTail(Arrays.asList(
+                "boring line 1",
+                "[vk] pace step=1 ok",
+                "[dm] audio started 48000Hz",
+                "other noise",
+                "[vk] panel refresh=60Hz",
+                veryLong.toString()
+        ), 2);
+        eq(tail.length, 2, "extractHostTail keeps last 2");
+        eq(tail[0], "[vk] panel refresh=60Hz", "extractHostTail first kept");
+        eq(tail[1].length(), 220, "extractHostTail trims to 220 chars");
+
+        // includeTraces=false omits trace fields
+        check(!json.contains("\"handheld_trace\""), "compact report omits handheld_trace");
+        check(!json.contains("\"tv_trace\""), "compact report omits tv_trace");
+        check(!json.contains("\"host_tail\""), "compact report omits host_tail");
+
+        // includeTraces=true appends scrubbed traces + host_tail (and null when tvTrace missing)
+        in.includeTraces = true;
+        in.handheldTraceJson = "{\"session_s\":12.5,\"samples\":[[1.0,60.0]],\"events\":[[0.0,\"start\",\"" + targetIp + "\"]]}";
+        in.tvTraceJson = "";
+        in.hostTail = new String[] {
+                "[vk] pace step=1 " + targetIp + " MyShield",
+                "[dm] audio path=" + unixPath + "/save.sav"
+        };
+        String fullJson = CastDiagnostics.buildReportJson(in);
+        check(fullJson.contains("\"handheld_trace\":"), "full report has handheld_trace");
+        check(fullJson.contains("\"tv_trace\": null"), "full report sets missing tv_trace to null");
+        check(fullJson.contains("\"host_tail\":"), "full report has host_tail");
+        check(!fullJson.contains(targetIp), "full report scrubs IP in trace/tail");
+        check(!fullJson.contains("MyShield"), "full report scrubs token in host_tail");
+        check(!fullJson.contains(unixPath), "full report scrubs unix path in host_tail");
+
+        if (args.length > 0 && "--dump-full".equals(args[0])) {
+            System.out.print(fullJson);
+        } else {
+            System.out.println("ok");
+        }
     }
 }

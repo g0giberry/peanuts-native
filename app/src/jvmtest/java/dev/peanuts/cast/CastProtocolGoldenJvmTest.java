@@ -44,6 +44,13 @@ public final class CastProtocolGoldenJvmTest {
         eq(CastProtocol.HELLO_FLAG_PROBE, TvReceiverPolicy.HELLO_FLAG_PROBE, "PNHE probe flag");
         eq(CastProtocol.MAGIC_STATS, TvReceiverPolicy.MAGIC_STATS, "PNST magic");
         eq(CastProtocol.STATS_HEADER_BYTES, TvReceiverPolicy.STATS_HEADER_BYTES, "PNST header bytes");
+        eq(CastProtocol.STATS_FLAG_REQUEST, TvReceiverPolicy.STATS_FLAG_REQUEST, "PNST req flag");
+        eq(CastProtocol.STATS_FLAG_RESPONSE, TvReceiverPolicy.STATS_FLAG_RESPONSE, "PNST resp flag");
+        eq(CastProtocol.STATS_FLAG_TRACE_REQ, TvReceiverPolicy.STATS_FLAG_TRACE_REQ, "PNST trace req flag");
+        eq(CastProtocol.STATS_FLAG_TRACE_RESP, TvReceiverPolicy.STATS_FLAG_TRACE_RESP, "PNST trace resp flag");
+        eq(CastProtocol.STATS_TRACE_REQ_BYTES, TvReceiverPolicy.STATS_TRACE_REQ_BYTES, "PNST trace req bytes");
+        eq(CastProtocol.STATS_TRACE_RESP_HEADER_BYTES, TvReceiverPolicy.STATS_TRACE_RESP_HEADER_BYTES, "PNST trace resp hdr");
+        eq(CastProtocol.STATS_TRACE_CHUNK_MAX_BYTES, TvReceiverPolicy.STATS_TRACE_CHUNK_MAX_BYTES, "PNST trace chunk max");
         eq(CastProtocol.STATS_MAX_PAYLOAD_BYTES, TvReceiverPolicy.STATS_MAX_PAYLOAD_BYTES, "PNST max payload");
 
         // PNHE handheld -> TV
@@ -140,6 +147,59 @@ public final class CastProtocolGoldenJvmTest {
         int hugeBytes = hhHuge.jsonPayload.getBytes(StandardCharsets.UTF_8).length;
         check(hugeBytes <= CastProtocol.STATS_MAX_PAYLOAD_BYTES, "PNST payload truncated <= max");
         eq(hugeBytes % 2, 0, "PNST UTF-8 boundary preserved");
+
+        // PNST paged trace cross-side round-trip (gzip -> multi-page split -> encode/decode -> reassemble -> gunzip)
+        long tNonce = 0x123456789ABCDEF0L;
+        byte[] trReq = CastProtocol.encodeStatsTraceRequest(tNonce, 42, 3);
+        eq(trReq.length, TvReceiverPolicy.STATS_TRACE_REQ_BYTES, "PNST trace req length");
+        TvReceiverPolicy.StatsTraceReq tvTrReq = TvReceiverPolicy.decodeStatsTraceRequest(trReq, trReq.length);
+        check(tvTrReq != null, "TV decodes PNST trace req");
+        eq(tvTrReq.nonce, tNonce, "PNST trace req nonce");
+        eq(tvTrReq.snapshotId, 42, "PNST trace req snapshotId");
+        eq(tvTrReq.pageIdx, 3, "PNST trace req pageIdx");
+        eq(TvReceiverPolicy.decodeStatsTraceRequest(stReq, stReq.length), null, "plain PNST req rejected as trace req");
+        eq(TvReceiverPolicy.decodeStatsRequest(trReq, trReq.length), null, "trace req rejected as plain PNST req");
+
+        // Build high-entropy pseudo-random text so gzip produces multiple chunks (> 1080 B)
+        StringBuilder traceSb = new StringBuilder("{\"samples\":[");
+        long prng = 0x9E3779B97F4A7C15L;
+        for (int i = 0; i < 320; i++) {
+            prng ^= (prng << 13);
+            prng ^= (prng >>> 7);
+            prng ^= (prng << 17);
+            if (i > 0) traceSb.append(',');
+            traceSb.append('[').append(i).append(',').append(Long.toHexString(prng)).append(']');
+        }
+        traceSb.append("]}");
+        String rawTrace = traceSb.toString();
+        byte[] gzTrace = TvReceiverPolicy.gzipUtf8(rawTrace);
+        byte[][] tvPages = TvReceiverPolicy.splitTracePages(gzTrace);
+        check(tvPages.length >= 2, "trace spans >= 2 pages: got " + tvPages.length);
+        byte[][] hhPages = new byte[tvPages.length][];
+        for (int i = 0; i < tvPages.length; i++) {
+            byte[] pkt = TvReceiverPolicy.encodeStatsTracePage(tNonce + i, 42, i, tvPages.length, tvPages[i]);
+            CastProtocol.StatsTracePage dec = CastProtocol.decodeStatsTracePage(pkt, pkt.length);
+            check(dec != null, "handheld decodes trace page " + i);
+            eq(dec.nonce, tNonce + i, "trace page nonce " + i);
+            eq(dec.snapshotId, 42, "trace page snapshotId " + i);
+            eq(dec.pageIdx, i, "trace page idx " + i);
+            eq(dec.pageCount, tvPages.length, "trace page count " + i);
+            hhPages[i] = dec.data;
+        }
+        byte[] reassembled = CastProtocol.reassembleTracePages(hhPages);
+        check(reassembled != null, "trace reassembled");
+        eq(CastProtocol.gunzipUtf8(reassembled, CastProtocol.STATS_TRACE_MAX_RAW_BYTES), rawTrace, "trace gzip round-trip");
+
+        // Empty pageCount=0 response & malformed rejections
+        byte[] emptyResp = TvReceiverPolicy.encodeStatsTracePage(tNonce, 0, 0, 0, null);
+        CastProtocol.StatsTracePage decEmpty = CastProtocol.decodeStatsTracePage(emptyResp, emptyResp.length);
+        check(decEmpty != null && decEmpty.pageCount == 0 && decEmpty.data.length == 0, "empty trace resp decoded");
+        byte[] badIdx = Arrays.copyOf(emptyResp, emptyResp.length);
+        badIdx[21] = 1; // pageIdx=1 with pageCount=0
+        eq(CastProtocol.decodeStatsTracePage(badIdx, badIdx.length), null, "pageIdx>=pageCount rejected");
+        eq(CastProtocol.reassembleTracePages(new byte[][] { new byte[] {1}, null }), null, "missing page returns null");
+        eq(CastProtocol.gunzipUtf8(gzTrace, 64), "", "oversized gunzip rejected");
+        eq(CastProtocol.gunzipUtf8(new byte[] {1, 2, 3, 4}, 1024), "", "corrupt gzip rejected");
 
         // H264SpsPatcher + TvH264Csd tests
         testSpsPatcherAndCsd();
