@@ -775,7 +775,7 @@ final class TvSessionController {
                 if (info.isEncoder()) continue;
                 for (String t : info.getSupportedTypes()) {
                     if (MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(t)) {
-                        boolean isHw = info.isHardwareAccelerated();
+                        boolean isHw = isDecoderHardwareAccelerated(info);
                         if (found.isEmpty() || (isHw && !hw)) {
                             found = info.getName();
                             hw = isHw;
@@ -1597,6 +1597,14 @@ final class TvSessionController {
         }
     }
 
+    private static boolean isDecoderHardwareAccelerated(MediaCodecInfo info) {
+        if (info == null) return false;
+        if (Build.VERSION.SDK_INT >= 29) {
+            return info.isHardwareAccelerated();
+        }
+        return TvReceiverPolicy.isLikelyHardwareDecoder(info.getName());
+    }
+
     private boolean ensureDecoder(int codecId, byte[] seedData, int epoch) {
         Surface s = surface;
         if (s == null || !s.isValid()) return false;
@@ -1609,11 +1617,19 @@ final class TvSessionController {
             if (seedData == null || seedData.length == 0) return false;
             stopDecoderLocked();
             String mime = codecId == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-            int[] operatingRates = {Short.MAX_VALUE, 120, 0};
-            for (int opRate : operatingRates) {
+            int[][] attempts = {
+                    {Short.MAX_VALUE, 1},
+                    {120, 1},
+                    {0, 1},
+                    {0, 0}
+            };
+            for (int[] attempt : attempts) {
+                int opRate = attempt[0];
+                boolean useVendorHints = attempt[1] != 0;
                 MediaCodec mc = null;
                 try {
                     mc = MediaCodec.createDecoderByType(mime);
+                    String mcName = mc.getName();
                     MediaFormat fmt = MediaFormat.createVideoFormat(mime, 1920, 1080);
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
                     fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1920 * 1080);
@@ -1635,15 +1651,18 @@ final class TvSessionController {
                     if (opRate > 0) {
                         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, opRate);
                     }
-                    try { fmt.setInteger("vendor.low-latency.enable", 1); } catch (RuntimeException ignored) {}
-                    try { fmt.setInteger("nv-low-latency", 1); } catch (RuntimeException ignored) {}
+                    if (useVendorHints) {
+                        for (TvReceiverPolicy.DecoderHint hint : TvReceiverPolicy.vendorLowLatencyHints(mcName)) {
+                            try { fmt.setInteger(hint.key, hint.value); } catch (RuntimeException ignored) {}
+                        }
+                    }
                     mc.configure(fmt, s, null, 0);
                     mc.start();
                     codec = mc;
                     activeCodecId = codecId;
                     activeConfig = Arrays.copyOf(seedData, seedData.length);
-                    decoderName = mc.getName();
-                    decoderHw = mc.getCodecInfo().isHardwareAccelerated();
+                    decoderName = mcName;
+                    decoderHw = isDecoderHardwareAccelerated(mc.getCodecInfo());
                     boolean llSupported = false;
                     if (Build.VERSION.SDK_INT >= 30) {
                         try {
@@ -1659,16 +1678,18 @@ final class TvSessionController {
                     presentedInEpoch = false;
                     framePacer.reset();
                     final int myEpoch = epoch;
-                    recordTraceEvent("decoder_start", mc.getName() + " hw=" + decoderHw + " op=" + opRate);
-                    Log.i(TAG, "decoder started: " + mc.getName() + " mime=" + mime
-                            + " hw=" + decoderHw + " opRate=" + opRate + " outFmt=" + outFmt);
+                    recordTraceEvent("decoder_start", mcName + " hw=" + decoderHw + " op=" + opRate);
+                    Log.i(TAG, "decoder started: " + mcName + " mime=" + mime
+                            + " hw=" + decoderHw + " opRate=" + opRate
+                            + " vendorHints=" + useVendorHints + " outFmt=" + outFmt);
                     drainThread = new Thread(() -> drainLoop(myEpoch), "pn-tv-drain");
                     drainThread.start();
                     return true;
                 } catch (IOException | RuntimeException e) {
                     lastError = "decoder init failed (opRate=" + opRate + ")";
                     recordTraceEvent("error", lastError);
-                    Log.w(TAG, "decoder init attempt failed (mime=" + mime + ", opRate=" + opRate + "): " + e.getMessage());
+                    Log.w(TAG, "decoder init attempt failed (mime=" + mime + ", opRate=" + opRate
+                            + ", vendorHints=" + useVendorHints + "): " + e.getMessage());
                     if (mc != null) {
                         try { mc.release(); } catch (RuntimeException ignored) {}
                     }
@@ -1895,12 +1916,16 @@ final class TvSessionController {
         } catch (IOException ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
     private void acquireWifiLock() {
         if (wifiLock != null) return;
         try {
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm == null) return;
-            WifiManager.WifiLock lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, TAG);
+            int mode = Build.VERSION.SDK_INT >= 29
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            WifiManager.WifiLock lock = wm.createWifiLock(mode, TAG);
             lock.setReferenceCounted(false);
             lock.acquire();
             wifiLock = lock;

@@ -5,7 +5,7 @@ import java.util.Arrays;
 
 /**
  * Pure-Java Annex-B SPS/PPS splitter for explicit {@code csd-0} / {@code csd-1} configuration
- * on Amlogic, MediaTek, Rockchip, and API 29 Android TV H.264 hardware decoders.
+ * on Amlogic, MediaTek, Rockchip, and API 26+ Android TV H.264 hardware decoders.
  */
 public final class TvH264Csd {
     public final byte[] csd0;

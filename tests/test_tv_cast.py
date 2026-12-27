@@ -269,9 +269,14 @@ int main(void) {
         gradle = (REPO / 'tv-app/app/build.gradle').read_text(encoding='utf-8')
         manifest = (REPO / 'tv-app/app/src/main/AndroidManifest.xml').read_text(encoding='utf-8')
         self.assertIn("applicationId 'dev.peanuts.tv'", gradle)
+        self.assertIn('minSdk 26', gradle)
         self.assertIn('buildConfig true', gradle)
         self.assertIn('android.permission.WAKE_LOCK', manifest)
         self.assertFalse((REPO / 'tv-app/app/src/main/java/dev/peanuts/tv/spike').exists())
+
+        controller_java = (TV_DIR / 'TvSessionController.java').read_text(encoding='utf-8')
+        self.assertIn('Build.VERSION.SDK_INT >= 29', controller_java)
+        self.assertIn('WIFI_MODE_FULL_HIGH_PERF', controller_java)
 
         # No binary files checked into tv-app/app/src.
         bad_exts = {'.so', '.apk', '.jar', '.dex', '.bin', '.png', '.jpg', '.webp'}

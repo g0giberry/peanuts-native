@@ -746,6 +746,62 @@ public final class TvReceiverPolicy {
         return mode == HudMode.AUTO;
     }
 
+    /** Integer MediaFormat hint applied before MediaCodec.configure(). */
+    public static final class DecoderHint {
+        public final String key;
+        public final int value;
+
+        public DecoderHint(String key, int value) {
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+    /** Heuristic hardware-decoder check for API 26-28 devices lacking {@code isHardwareAccelerated()}. */
+    public static boolean isLikelyHardwareDecoder(String codecName) {
+        if (codecName == null || codecName.isEmpty()) return false;
+        String lower = codecName.toLowerCase(Locale.ROOT);
+        return !lower.startsWith("omx.google.")
+                && !lower.startsWith("c2.android.")
+                && !lower.startsWith("omx.ffmpeg.")
+                && !lower.contains(".sw.")
+                && !lower.contains(".software.");
+    }
+
+    /** Returns vendor-specific low-latency MediaFormat keys gated by decoder component name. */
+    public static DecoderHint[] vendorLowLatencyHints(String codecName) {
+        if (!isLikelyHardwareDecoder(codecName)) return new DecoderHint[0];
+        String lower = codecName.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("omx.nvidia.") || lower.startsWith("c2.nvidia.")) {
+            return new DecoderHint[] {new DecoderHint("nv-low-latency", 1)};
+        }
+        if (lower.startsWith("omx.mtk.")) {
+            return new DecoderHint[] {new DecoderHint("vdec-lowlatency", 1)};
+        }
+        if (lower.startsWith("c2.mtk.")) {
+            return new DecoderHint[] {
+                    new DecoderHint("vendor.mtk.ext.vdec.low-latency", 1),
+                    new DecoderHint("vdec-lowlatency", 1)
+            };
+        }
+        if (lower.startsWith("omx.qcom.") || lower.startsWith("c2.qti.")) {
+            return new DecoderHint[] {
+                    new DecoderHint("vendor.qti-ext-dec-low-latency.enable", 1),
+                    new DecoderHint("vendor.qti-ext-dec-picture-order.enable", 1)
+            };
+        }
+        if (lower.startsWith("omx.exynos.") || lower.startsWith("c2.exynos.")) {
+            return new DecoderHint[] {new DecoderHint("vendor.rtc-ext-dec-low-latency.enable", 1)};
+        }
+        if (lower.startsWith("omx.hisi.") || lower.startsWith("c2.hisi.")) {
+            return new DecoderHint[] {
+                    new DecoderHint("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1),
+                    new DecoderHint("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1)
+            };
+        }
+        return new DecoderHint[] {new DecoderHint("vendor.low-latency.enable", 1)};
+    }
+
     public static int getShort(byte[] b, int o) {
         return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF);
     }

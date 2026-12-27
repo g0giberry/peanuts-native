@@ -45,7 +45,7 @@ android {
 
     defaultConfig {
         applicationId 'dev.peanuts.tv'
-        minSdk 29
+        minSdk 26
         targetSdk 35
         versionCode tvVersionCode
         versionName tvVersion

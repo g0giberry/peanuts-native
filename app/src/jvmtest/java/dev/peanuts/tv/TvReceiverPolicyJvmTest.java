@@ -393,5 +393,51 @@ public final class TvReceiverPolicyJvmTest {
         eq(p30.cadenceSnapshot().samples, 0, "reset clears cadence samples");
         eq(p30.cadenceSnapshot().stepChanges, 0, "reset clears stepChanges");
         eq(p30.cadenceSnapshot().reanchors, 0, "reset clears reanchors");
+
+        // Hardware-decoder heuristic (API 26-28 fallback) and vendor-gated low-latency hints
+        check(!TvReceiverPolicy.isLikelyHardwareDecoder(null), "null decoder is not hw");
+        check(!TvReceiverPolicy.isLikelyHardwareDecoder(""), "empty decoder is not hw");
+        check(!TvReceiverPolicy.isLikelyHardwareDecoder("OMX.google.h264.decoder"), "omx.google is sw");
+        check(!TvReceiverPolicy.isLikelyHardwareDecoder("c2.android.avc.decoder"), "c2.android is sw");
+        check(!TvReceiverPolicy.isLikelyHardwareDecoder("OMX.ffmpeg.h264.decoder"), "omx.ffmpeg is sw");
+        check(TvReceiverPolicy.isLikelyHardwareDecoder("OMX.MTK.VIDEO.DECODER.AVC"), "mtk omx is hw");
+        check(TvReceiverPolicy.isLikelyHardwareDecoder("OMX.Nvidia.h264.decode"), "nvidia omx is hw");
+        check(TvReceiverPolicy.isLikelyHardwareDecoder("c2.qti.avc.decoder"), "qti c2 is hw");
+        check(TvReceiverPolicy.isLikelyHardwareDecoder("OMX.amlogic.avc.decoder.awesome"), "amlogic omx is hw");
+
+        eq(TvReceiverPolicy.vendorLowLatencyHints(null).length, 0, "null hints empty");
+        eq(TvReceiverPolicy.vendorLowLatencyHints("OMX.google.h264.decoder").length, 0, "sw hints empty");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.Nvidia.h264.decode"),
+                new String[] {"nv-low-latency"}, new int[] {1}, "nvidia omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.MTK.VIDEO.DECODER.AVC"),
+                new String[] {"vdec-lowlatency"}, new int[] {1}, "mtk omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("c2.mtk.avc.decoder"),
+                new String[] {"vendor.mtk.ext.vdec.low-latency", "vdec-lowlatency"}, new int[] {1, 1}, "mtk c2 hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("c2.qti.avc.decoder"),
+                new String[] {"vendor.qti-ext-dec-low-latency.enable", "vendor.qti-ext-dec-picture-order.enable"},
+                new int[] {1, 1}, "qti c2 hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.qcom.video.decoder.avc"),
+                new String[] {"vendor.qti-ext-dec-low-latency.enable", "vendor.qti-ext-dec-picture-order.enable"},
+                new int[] {1, 1}, "qcom omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.Exynos.avc.dec"),
+                new String[] {"vendor.rtc-ext-dec-low-latency.enable"}, new int[] {1}, "exynos omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.hisi.video.decoder.avc"),
+                new String[] {
+                        "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
+                        "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy"
+                },
+                new int[] {1, -1}, "hisi omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.amlogic.avc.decoder.awesome"),
+                new String[] {"vendor.low-latency.enable"}, new int[] {1}, "amlogic omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.rk.video_decoder.avc"),
+                new String[] {"vendor.low-latency.enable"}, new int[] {1}, "generic hw hints");
+    }
+
+    private static void checkHints(TvReceiverPolicy.DecoderHint[] got, String[] keys, int[] vals, String msg) {
+        eq(got.length, keys.length, msg + " count");
+        for (int i = 0; i < keys.length; i++) {
+            eq(got[i].key, keys[i], msg + " key[" + i + "]");
+            eq(got[i].value, vals[i], msg + " val[" + i + "]");
+        }
     }
 }
