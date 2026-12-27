@@ -226,12 +226,77 @@ public final class CastPoorNetworkJvmTest {
         eq(p30.stepVsyncs(), 2, "healthy 30 fps locks step=2");
     }
 
+    private static void testMultiWakeupAudioBurstRecovery() {
+        // Simulate 180 ms Wi-Fi stall draining 36 audio packets across 8 wakeups (4-5 pkts each, 2 ms apart).
+        int prefill = LatencyPreset.LOW_LATENCY.prefillPkts; // 6 pkts = 30 ms
+        int[][] wakeups = {
+            {1, 2, 3, 4},
+            {5, 6, 7, 8, 9},
+            {10, 11, 12, 13},
+            {14, 15, 16, 17, 18},
+            {19, 20, 21, 22},
+            {23, 24, 25, 26, 27},
+            {28, 29, 30, 31},
+            {32, 33, 34, 35, 36}
+        };
+        int[] ring = new int[prefill];
+        int head = 0;
+        int count = 0;
+        int trimmed = 0;
+        boolean committed = false;
+        long tMs = 0L;
+        for (int w = 0; w < wakeups.length; w++) {
+            tMs += 2L;
+            for (int seq : wakeups[w]) {
+                if (count < prefill) {
+                    ring[(head + count) % prefill] = seq;
+                    count++;
+                } else {
+                    ring[head] = seq;
+                    head = (head + 1) % prefill;
+                    trimmed++;
+                }
+            }
+            if (TvReceiverPolicy.shouldCommitAudioRecovery(count, prefill, false, tMs)) {
+                committed = true;
+            }
+        }
+        check(!committed, "burst did not commit prematurely during 16 ms drain");
+        check(TvReceiverPolicy.shouldCommitAudioRecovery(count, prefill, true, tMs + 3L),
+                "burst commits on 3 ms quiet timeout");
+        eq(trimmed, 30, "trimmed oldest 30 stale packets across 8 wakeups");
+        eq(count, prefill, "kept exactly prefillPkts newest packets");
+        eq(ring[head], 31, "oldest kept packet is seq 31");
+        eq(ring[(head + prefill - 1) % prefill], 36, "newest kept packet is seq 36");
+
+        // Intra-burst reorder [10, 12, 11] heals cleanly via wrap-safe insertion sort.
+        int[] batch = {10, 12, 11};
+        for (int i = 1; i < batch.length; i++) {
+            int val = batch[i];
+            int j = i - 1;
+            while (j >= 0 && TvReceiverPolicy.compareAudioSeq(batch[j], val) > 0) {
+                batch[j + 1] = batch[j];
+                j--;
+            }
+            batch[j + 1] = val;
+        }
+        eq(batch[0], 10, "sorted[0]");
+        eq(batch[1], 11, "sorted[1]");
+        eq(batch[2], 12, "sorted[2]");
+
+        // Game switch seq reset: 120000 -> 0 accepted immediately even without epoch reset;
+        // quick switch 40 -> 0 accepted when hasLast is cleared by audioSessionEpoch reset.
+        check(!TvReceiverPolicy.isStaleAudioSeq(true, 120_000, 0), "long session seq reset accepted");
+        check(!TvReceiverPolicy.isStaleAudioSeq(false, 40, 0), "epoch-cleared quick switch accepted");
+    }
+
     public static void main(String[] args) {
         testDelayedDuplicateImmunity();
         testHotelWifiStormAndFreezeAlerting();
         testPostDisconnectGrace();
         testStartupGraceImmunity();
         testHealthyJitterWifi();
+        testMultiWakeupAudioBurstRecovery();
         System.out.println("ok");
     }
 }

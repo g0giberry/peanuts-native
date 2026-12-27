@@ -95,7 +95,7 @@ public final class SettingsSections {
                             r("Graphics driver notice", "driver"), r("Play with other apps' sound", "audio"))),
             new Section("help", "Help", "info", "Checks for this device, the log, and answers to common questions.",
                     new Group("Checks", r("Readiness check", "check"), r("Graphics self-test", "self-test")),
-                    new Group("Questions and logs", r("Questions and answers", "question"), r("Share log", "share"), r("Send log", "share")),
+                    new Group("Questions and logs", r("Questions and answers", "question"), r("Share log", "share"), r("Share Cast diagnostics", "share"), r("Send log", "share")),
                     new Group("Account", r("peanuts-native.dev", "user"), r("My reports", "list"), r("Report updates", "update"))),
             new Section("developer", "Developer", "developer", "For testing and for adb. Leave these as they are unless you were asked to change one.",
                     new Group("Testing", r("Advanced", "settings"), r("Tester settings", "flask"), r("ADB control (debug)", "usb"), r("Developer view", "terminal"))),

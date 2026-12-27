@@ -510,7 +510,7 @@ public final class CastPanelView extends LinearLayout {
                 () -> host.exportDiagnostics(dt.host, dt.controlPort, dt.name, false)).leads(false);
 
         optCards.open(0, "share", "Share diagnostics JSON",
-                "Share a scrubbed report with 120s frame-timing timeline.",
+                "Share active or last cast session with 120s timeline.",
                 "Share",
                 () -> host.exportDiagnostics(dt.host, dt.controlPort, dt.name, true)).leads(false);
 

@@ -154,6 +154,121 @@ public final class CastPolicyJvmTest {
         check(CastPolicy.audioRouteSubtitle(CastPolicy.AudioRoute.TV, true).contains("TV"), "tv subtitle");
         check(CastPolicy.audioRouteSubtitle(CastPolicy.AudioRoute.HANDHELD, false).contains("handheld"), "hh subtitle");
 
+        // BitrateGovernor: MK8D-style 75 Mbps spike on 40 Mbps Max preset -> fast attack, 50% floor
+        CastPolicy.BitrateGovernor gov = new CastPolicy.BitrateGovernor(40_000_000);
+        long tNs = 1_000_000_000L;
+        int frameBytes75M = 156_250; // ~75 Mbps at 60 fps
+        int firstCut = -1;
+        for (int i = 0; i < 40; i++) {
+            tNs += 16_666_667L;
+            int out = gov.onFrame(tNs, frameBytes75M, false, false);
+            if (firstCut < 0 && out > 0) firstCut = out;
+        }
+        check(firstCut > 0 && firstCut < 40_000_000, "governor attacks 75 Mbps spike: " + firstCut);
+        check(gov.appliedBps() >= 20_000_000 && gov.appliedBps() < 40_000_000,
+                "governor respects 50% floor (20 Mbps): " + gov.appliedBps());
+        check(gov.isThrottled(), "governor reports throttled");
+
+        // Slow release: hold below 0.85x target for 1.5s+ -> steps back up toward 40 Mbps
+        int lowBytes = 20_000; // ~9.6 Mbps at 60 fps
+        int prevApplied = gov.appliedBps();
+        boolean steppedUp = false;
+        for (int i = 0; i < 240; i++) { // 4 s
+            tNs += 16_666_667L;
+            int out = gov.onFrame(tNs, lowBytes, false, false);
+            if (out > prevApplied) {
+                steppedUp = true;
+                prevApplied = out;
+            }
+        }
+        check(steppedUp, "governor releases upward after sustained low motion");
+        check(gov.appliedBps() <= 40_000_000, "governor never exceeds target");
+
+        // Quiet scene never triggers attack
+        CastPolicy.BitrateGovernor govQuiet = new CastPolicy.BitrateGovernor(8_000_000);
+        long qtNs = 1_000_000_000L;
+        for (int i = 0; i < 120; i++) {
+            qtNs += 16_666_667L;
+            eq(govQuiet.onFrame(qtNs, 6_000, false, false), -1, "quiet 2.9 Mbps never attacks");
+        }
+        eq(govQuiet.appliedBps(), 8_000_000, "quiet scene stays at target");
+
+        // Sparse/paused 2-frame burst must NOT trigger false attack (window denominator + MIN_FRAMES)
+        CastPolicy.BitrateGovernor govSparse = new CastPolicy.BitrateGovernor(20_000_000);
+        eq(govSparse.onFrame(1_000_000_000L, 200_000, false, false), -1, "sparse frame 1");
+        eq(govSparse.onFrame(1_002_000_000L, 200_000, false, false), -1, "sparse frame 2");
+        eq(govSparse.appliedBps(), 20_000_000, "sparse burst does not throttle");
+
+        // Reset restores target and clears state on live preset change
+        gov.reset(30_000_000);
+        eq(gov.targetBps(), 30_000_000, "reset sets targetBps");
+        eq(gov.appliedBps(), 30_000_000, "reset sets appliedBps");
+        check(!gov.isDisabled(), "reset clears disabled");
+
+        // Implicit-IDR self-disable guard: 2 unexpected IDRs within 3 frames of governor updates
+        CastPolicy.BitrateGovernor govIdr = new CastPolicy.BitrateGovernor(30_000_000);
+        long idrNs = 1_000_000_000L;
+        int govUpdates = 0;
+        int restored = -1;
+        for (int i = 0; i < 120 && !govIdr.isDisabled(); i++) {
+            idrNs += 16_666_667L;
+            int out = govIdr.onFrame(idrNs, 130_000, false, false);
+            if (out > 0) {
+                govUpdates++;
+                // Simulate HAL emitting an unsolicited IDR on the very next frame
+                idrNs += 16_666_667L;
+                int guardOut = govIdr.onFrame(idrNs, 130_000, true, false);
+                if (guardOut > 0) restored = guardOut;
+            }
+        }
+        check(govUpdates >= 2, "governor issued updates before disabling: " + govUpdates);
+        check(govIdr.isDisabled(), "governor auto-disables after 2 unexpected IDRs");
+        eq(restored, 30_000_000, "governor restores target bps when disabling");
+        eq(govIdr.appliedBps(), 30_000_000, "disabled governor stays at target");
+
+        // All-presets contract: every preset in QUALITY_MBPS must stay VBR, have valid geometry/labels,
+        // stay untouched on quiet scenes, attack 1.8x spikes within [50%, 100%), and release upward.
+        for (int mbps : CastPolicy.QUALITY_MBPS) {
+            eq(CastPolicy.sanitizeBitrate(mbps), mbps, "sanitize identity for " + mbps);
+            int expW = mbps <= 8 ? 1280 : 1920;
+            int expH = mbps <= 8 ? 720 : 1080;
+            eq(CastPolicy.streamWidth(mbps), expW, "width for " + mbps);
+            eq(CastPolicy.streamHeight(mbps), expH, "height for " + mbps);
+            check(!CastPolicy.preferCbr(mbps), "VBR-first for " + mbps);
+            check(!CastPolicy.qualityLabel(mbps).isEmpty(), "label for " + mbps);
+            check(!CastPolicy.qualityValueLabel(mbps).isEmpty(), "value label for " + mbps);
+            check(!CastPolicy.qualitySummary(mbps).isEmpty(), "summary for " + mbps);
+
+            int targetBps = mbps * 1_000_000;
+            CastPolicy.BitrateGovernor g = new CastPolicy.BitrateGovernor(targetBps);
+            long gNs = 1_000_000_000L;
+            int quietBytes = (int) Math.round((targetBps * 0.30) / 8.0 / 60.0);
+            for (int i = 0; i < 60; i++) {
+                gNs += 16_666_667L;
+                eq(g.onFrame(gNs, quietBytes, false, false), -1, "quiet untouched for " + mbps);
+            }
+            int spikeBytes = (int) Math.round((targetBps * 1.80) / 8.0 / 60.0);
+            int cut = -1;
+            for (int i = 0; i < 40; i++) {
+                gNs += 16_666_667L;
+                int out = g.onFrame(gNs, spikeBytes, false, false);
+                if (cut < 0 && out > 0) cut = out;
+            }
+            int floorBps = Math.max(2_000_000, (int) Math.round(targetBps * 0.50));
+            check(cut > 0 && cut < targetBps, "spike attack for " + mbps + ": " + cut);
+            check(g.appliedBps() >= floorBps && g.appliedBps() < targetBps,
+                    "floor bound for " + mbps + ": " + g.appliedBps());
+            int prev = g.appliedBps();
+            boolean released = false;
+            for (int i = 0; i < 210; i++) { // 3.5 s < 0.85x
+                gNs += 16_666_667L;
+                int out = g.onFrame(gNs, quietBytes, false, false);
+                if (out > prev) { released = true; prev = out; }
+            }
+            check(released, "slow release for " + mbps);
+            check(g.appliedBps() <= targetBps, "never exceeds target for " + mbps);
+        }
+
         System.out.println("ok");
     }
 }

@@ -114,6 +114,7 @@ public final class SettingsHelp {
         put(m, "Graphics self-test", "Draws a test picture for a few seconds, with no game, and says whether the GPU and its driver passed.", null);
         put(m, "Questions and answers", "Answers to common questions, and what to try when something fails. Opens the browser.", null);
         put(m, "Share log", "Sends the newest log of a game run or of a build, for a bug report.", null);
+        put(m, "Share Cast diagnostics", "Shares the scrubbed JSON report from your last TV Cast session (no IPs, SSIDs, serials, or paths).", null);
         put(m, "Send log", "Sends a report with the newest log of a game run to peanuts-native.dev, after you say how the game runs. A user not linked yet links first, with one sign-in.", null);
         put(m, "My reports", "Your reports on peanuts-native.dev with their review, replies and the versions that fix them. A fix in the version you have asks you to try again. Shows only in builds with the site link.", null);
         put(m, "Report updates", "Checks your reports once a day and shows a notice when one gets a reply, a review or a fix. Asks to show notifications when you turn it on.", "Off");

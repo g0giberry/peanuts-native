@@ -256,6 +256,15 @@ int main(void) {
         self.assertIn('OpenableColumns.DISPLAY_NAME', lp)
         self.assertIn('OpenableColumns.SIZE', lp)
 
+    def test_prerelease_all_presets_checklist(self):
+        doc = (REPO / 'peanuts-docs/development/tv-cast.md').read_text(encoding='utf-8')
+        self.assertIn('## Pre-release verification checklist', doc)
+        for preset in ('`Low` (`720p, 8 Mbps`)', '`Balanced` (`1080p, 20 Mbps`)',
+                       '`High` (`1080p, 30 Mbps`)', '`Max` (`1080p, 40 Mbps`)'):
+            self.assertIn(preset, doc, f'missing preset {preset} in pre-release checklist')
+        policy_test = (CAST_TESTS / 'CastPolicyJvmTest.java').read_text(encoding='utf-8')
+        self.assertIn('for (int mbps : CastPolicy.QUALITY_MBPS)', policy_test)
+
     def test_tv_app_hygiene_and_build(self):
         gradle = (REPO / 'tv-app/app/build.gradle').read_text(encoding='utf-8')
         manifest = (REPO / 'tv-app/app/src/main/AndroidManifest.xml').read_text(encoding='utf-8')

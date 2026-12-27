@@ -78,6 +78,154 @@ public final class CastPolicy {
         }
     }
 
+    /**
+     * Pure-Java closed-loop VBR overshoot governor. Monitors rolling 500 ms sustained and
+     * 200 ms burst bitrates (always divided by the fixed window duration so sparse/paused
+     * frames never produce bogus spikes), applies fast multiplicative attack down to a 50%
+     * floor and slow additive release, and auto-disables if the encoder emits unsolicited
+     * keyframes right after governor updates.
+     */
+    public static final class BitrateGovernor {
+        public static final long LONG_WINDOW_NS = 500_000_000L;
+        public static final long SHORT_WINDOW_NS = 200_000_000L;
+        public static final int MIN_FRAMES_IN_WINDOW = 6;
+        public static final int MIN_BURST_FRAMES = 4;
+        public static final double ATTACK_LONG_RATIO = 1.15;
+        public static final double ATTACK_SHORT_RATIO = 1.45;
+        public static final double RELEASE_RATIO = 0.85;
+        public static final long ATTACK_COOLDOWN_NS = 300_000_000L;
+        public static final long RELEASE_HOLD_NS = 1_500_000_000L;
+        public static final long RELEASE_STEP_INTERVAL_NS = 1_000_000_000L;
+        public static final double MIN_FLOOR_RATIO = 0.50;
+        public static final int MIN_DELTA_BPS = 500_000;
+        private static final int RING_CAP = 64;
+
+        private final long[] tsNs = new long[RING_CAP];
+        private final int[] bytes = new int[RING_CAP];
+        private int pos;
+        private int count;
+
+        private int targetBps;
+        private int appliedBps;
+        private long lastAdjustNs;
+        private long belowSinceNs;
+        private int framesSinceGovUpdate;
+        private int unexpectedIdrs;
+        private boolean disabled;
+
+        public BitrateGovernor(int targetBps) {
+            reset(targetBps);
+        }
+
+        public void reset(int nextTargetBps) {
+            int safe = Math.max(2_000_000, nextTargetBps);
+            this.targetBps = safe;
+            this.appliedBps = safe;
+            this.pos = 0;
+            this.count = 0;
+            this.lastAdjustNs = 0L;
+            this.belowSinceNs = 0L;
+            this.framesSinceGovUpdate = 0;
+            this.unexpectedIdrs = 0;
+            this.disabled = false;
+        }
+
+        public int targetBps() { return targetBps; }
+        public int appliedBps() { return appliedBps; }
+        public boolean isDisabled() { return disabled; }
+        public boolean isThrottled() { return appliedBps < targetBps; }
+
+        /**
+         * Records one encoded non-config frame and returns the new target bitrate in bps
+         * when {@code MediaCodec.PARAMETER_KEY_VIDEO_BITRATE} should be updated, or {@code -1}.
+         */
+        public int onFrame(long nowNs, int frameBytes, boolean isKeyFrame, boolean expectedKeyFrame) {
+            if (isKeyFrame && !expectedKeyFrame && framesSinceGovUpdate > 0 && framesSinceGovUpdate <= 3) {
+                unexpectedIdrs++;
+                if (unexpectedIdrs >= 2 && !disabled) {
+                    disabled = true;
+                    framesSinceGovUpdate = 0;
+                    if (appliedBps != targetBps) {
+                        appliedBps = targetBps;
+                        return targetBps;
+                    }
+                    return -1;
+                }
+            }
+            if (framesSinceGovUpdate > 0) {
+                framesSinceGovUpdate++;
+            }
+            if (disabled) return -1;
+
+            tsNs[pos] = nowNs;
+            bytes[pos] = Math.max(0, frameBytes);
+            pos = (pos + 1) % RING_CAP;
+            if (count < RING_CAP) count++;
+
+            long longBytes = 0L;
+            int longCount = 0;
+            long shortBytes = 0L;
+            int shortCount = 0;
+            long longCutoff = nowNs - LONG_WINDOW_NS;
+            long shortCutoff = nowNs - SHORT_WINDOW_NS;
+            for (int i = 0; i < count; i++) {
+                int idx = (pos - 1 - i + RING_CAP) % RING_CAP;
+                long t = tsNs[idx];
+                if (t < longCutoff) break;
+                int b = bytes[idx];
+                longBytes += b;
+                longCount++;
+                if (t >= shortCutoff) {
+                    shortBytes += b;
+                    shortCount++;
+                }
+            }
+
+            double longBps = (longBytes * 8.0 * 1e9) / LONG_WINDOW_NS;
+            double shortBps = (shortBytes * 8.0 * 1e9) / SHORT_WINDOW_NS;
+            boolean longOver = longCount >= MIN_FRAMES_IN_WINDOW && longBps > targetBps * ATTACK_LONG_RATIO;
+            boolean shortOver = longCount >= MIN_FRAMES_IN_WINDOW && shortCount >= MIN_BURST_FRAMES
+                    && shortBps > targetBps * ATTACK_SHORT_RATIO;
+
+            if ((longOver || shortOver)
+                    && (lastAdjustNs == 0L || nowNs - lastAdjustNs >= ATTACK_COOLDOWN_NS)) {
+                double worstBps = Math.max(longBps, shortCount >= MIN_BURST_FRAMES ? shortBps : 0.0);
+                int floorBps = Math.max(2_000_000, (int) Math.round(targetBps * MIN_FLOOR_RATIO));
+                int desired = (int) Math.round(appliedBps * (targetBps / worstBps));
+                desired = Math.max(floorBps, Math.min(targetBps, desired));
+                desired = ((desired + 125_000) / 250_000) * 250_000;
+                desired = Math.max(floorBps, Math.min(targetBps, desired));
+                belowSinceNs = 0L;
+                if (desired < appliedBps && (appliedBps - desired) >= MIN_DELTA_BPS) {
+                    appliedBps = desired;
+                    lastAdjustNs = nowNs;
+                    framesSinceGovUpdate = 1;
+                    return appliedBps;
+                }
+                return -1;
+            }
+
+            if (appliedBps < targetBps && longBps < targetBps * RELEASE_RATIO) {
+                if (belowSinceNs == 0L) {
+                    belowSinceNs = nowNs;
+                } else if ((nowNs - belowSinceNs) >= RELEASE_HOLD_NS
+                        && (lastAdjustNs == 0L || nowNs - lastAdjustNs >= RELEASE_STEP_INTERVAL_NS)) {
+                    int step = Math.max(500_000, (int) Math.round(targetBps * 0.10));
+                    int next = Math.min(targetBps, appliedBps + step);
+                    if (next > appliedBps) {
+                        appliedBps = next;
+                        lastAdjustNs = nowNs;
+                        framesSinceGovUpdate = 1;
+                        return appliedBps;
+                    }
+                }
+            } else if (longBps >= targetBps * RELEASE_RATIO) {
+                belowSinceNs = 0L;
+            }
+            return -1;
+        }
+    }
+
     public enum DefaultHandheldMode {
         COMPANION,
         TOUCH,

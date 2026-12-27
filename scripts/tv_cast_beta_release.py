@@ -298,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f'  {hh_name} ({hh_sha[:12]})')
     print(f'  {tv_name} ({tv_sha[:12]})')
     print(f'  {TV_LATEST_ALIAS} ({tv_sha[:12]})')
+    print('Pre-release check: verify all presets (Low 720p/8M, Balanced 1080p/20M, High 1080p/30M, Max 1080p/40M) live before publishing.')
     return 0
 
 

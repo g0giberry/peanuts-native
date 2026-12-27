@@ -472,6 +472,23 @@ public final class MainActivity extends Activity {
                 .value("Can this phone run your games?").chevron(this).view);   // (ReadinessActivity.java)
         help.addView(new Ui.Setting(this, "🧪", "Graphics self-test", v -> startActivity(new Intent(this, SelftestActivity.class))).value("Needs no game").chevron(this).view);
         help.addView(new Ui.Setting(this, "📨", "Share log", v -> dev.peanuts.ui.BuildLogUi.shareLog(this, this::shareLog)).value("The newest log").chevron(this).view);   // the newest build instead, when a build log changed after the newest run (Share build log)
+        File lastCastDiag = new File(LogProvider.dir(this), GameActivity.LAST_CAST_DIAG_FILE);
+        if (lastCastDiag.isFile() && lastCastDiag.length() > 0L) {
+            help.addView(new Ui.Setting(this, "📺", "Share Cast diagnostics", v -> {
+                android.net.Uri uri = LogProvider.uri(lastCastDiag);
+                Intent send = new Intent(Intent.ACTION_SEND)
+                        .setType("application/json")
+                        .putExtra(Intent.EXTRA_STREAM, uri)
+                        .putExtra(Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                send.setClipData(android.content.ClipData.newRawUri(lastCastDiag.getName(), uri));
+                try {
+                    startActivity(Intent.createChooser(send, "Share " + lastCastDiag.getName()));
+                } catch (RuntimeException e) {
+                    dev.peanuts.ui.Toasts.makeText(this, "No app available to share the JSON file.", Toast.LENGTH_SHORT).show();
+                }
+            }).value("Last TV Cast session (scrubbed JSON)").chevron(this).view);
+        }
         if (SiteLink.on()) {   // the peanuts-native.dev link and reports (BuildConfig.NX_SITE_LINK, SiteLink): the default user's link, and Send log for it
             String uid = dev.peanuts.users.UsersPort.defaultUid(this);
             Ui.Setting site = new Ui.Setting(this, "🔗", "peanuts-native.dev", null).chevron(this);

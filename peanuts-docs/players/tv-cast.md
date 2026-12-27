@@ -35,6 +35,7 @@ Checked on an AYN Odin 3 (Android 15, Snapdragon 8 Elite, Wi-Fi) casting Metroid
 ## Network and display tips
 
 - **Wired Ethernet on the TV** and **5 GHz or 6 GHz Wi-Fi on the handheld** keep packet jitter low.
+- **Clockwork ~20-second Wi-Fi hitches or audio drops** (even with strong signal) are commonly caused by router **EasyMesh**, **Smart Connect / band-steering**, or **wireless mesh backhaul** background scans. Disabling Smart Connect / EasyMesh or pinning the handheld to a dedicated 5 GHz or 6 GHz SSID on the main router usually resolves them.
 - **Enable Game Mode or Low Latency Mode** on your TV or projector, and turn off motion smoothing and keystone correction. Projectors and TVs can add 40 to 100 ms of display lag outside the streaming pipeline.
 - **Keep the handheld screen awake** while casting so Android keeps the game process and controller input at foreground priority.
 

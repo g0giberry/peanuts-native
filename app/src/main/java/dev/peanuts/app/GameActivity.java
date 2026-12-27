@@ -2361,7 +2361,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         : "Headphones connected: audio moved to handheld");
             }
             notifyCastPanel();
-        } else if (forceAudioRouteChanged) {
+        } else if (forceAudioRouteChanged && !castAudioOnTv) {
             Native.audioRouteChanged();
         }
     }
@@ -2372,7 +2372,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Thread t = new Thread(() -> {
             dev.peanuts.cast.TvCastSpike.ConnectionTestResult res =
                     dev.peanuts.cast.TvCastSpike.runConnectionTest(host, cp, castHevc);
-            String json = buildCastDiagnosticsJson(res, res.tvStatsJson, host, targetName, false, "", "", new String[0]);
+            String json = buildCastDiagnosticsJson(res, res.tvStatsJson, host, targetName, false, "", "", new String[0], null);
             String summary;
             if (!res.reachable) {
                 summary = "Unreachable (" + res.detail + "). " + res.sent + " probes sent, 100% loss.";
@@ -2396,7 +2396,66 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         t.start();
     }
 
+    static final String LAST_CAST_DIAG_FILE = "last-cast-diagnostics.json";
+
+    private void writeLastCastDiagnosticsAtomic(String json) {
+        if (json == null || json.isEmpty()) return;
+        File dir = LogProvider.dir(this);
+        File tmp = new File(dir, ".last-cast-diagnostics.tmp");
+        File out = new File(dir, LAST_CAST_DIAG_FILE);
+        try {
+            java.nio.file.Files.write(tmp.toPath(), json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!tmp.renameTo(out)) {
+                java.nio.file.Files.copy(tmp.toPath(), out.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                tmp.delete();
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            tmp.delete();
+            android.util.Log.w(dev.peanuts.cast.TvCastSpike.TAG,
+                    "could not persist " + LAST_CAST_DIAG_FILE + ": " + e.getMessage());
+        }
+    }
+
+    private void shareJsonFileOrText(File shareFile, String json, boolean fallbackCopy) {
+        android.content.Intent send;
+        String chooserTitle;
+        if (shareFile != null && shareFile.isFile()) {
+            android.net.Uri uri = LogProvider.uri(shareFile);
+            send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                    .setType("application/json")
+                    .putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
+                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            send.setClipData(android.content.ClipData.newRawUri(shareFile.getName(), uri));
+            chooserTitle = "Share " + shareFile.getName();
+        } else {
+            send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
+                    .putExtra(android.content.Intent.EXTRA_TEXT, json);
+            chooserTitle = "Share Cast diagnostics";
+        }
+        try {
+            startActivity(android.content.Intent.createChooser(send, chooserTitle));
+        } catch (RuntimeException e) {
+            if (fallbackCopy && json != null && !json.isEmpty()) {
+                copyTextToClipboard("Peanuts TV Cast diagnostics", json);
+                showCastNotice("Copied scrubbed diagnostics JSON");
+            }
+        }
+    }
+
     void exportCastDiagnostics(String host, int controlPort, String targetName, boolean share) {
+        // If this GameActivity has not cast yet and a previous session was persisted on disk,
+        // share that saved report instead of overwriting it with an empty all-zeros JSON.
+        if (share && tvCast == null && lastCastEncoderInfo == null && lastCastHandheldTraceJson.isEmpty()) {
+            File saved = new File(LogProvider.dir(this), LAST_CAST_DIAG_FILE);
+            if (saved.isFile() && saved.length() > 0L) {
+                shareJsonFileOrText(saved, "", false);
+                return;
+            }
+        }
         int cp = controlPort > 0 ? controlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
         long now = android.os.SystemClock.elapsedRealtime();
         dev.peanuts.cast.TvCastSpike.ConnectionTestResult cached = lastCastTest;
@@ -2429,7 +2488,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 hostTail = dev.peanuts.cast.CastDiagnostics.extractHostTail(readLogTailLines(log, 65536), 12);
             }
             String json = buildCastDiagnosticsJson(probeToUse, tvJson, host, targetName,
-                    share, hhTrace, tvTrace, hostTail);
+                    share, hhTrace, tvTrace, hostTail, null);
             File jsonFile = null;
             if (share) {
                 File out = new File(LogProvider.dir(this), "tv-cast-diagnostics.json");
@@ -2445,30 +2504,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             ui.post(() -> {
                 if (isFinishing()) return;
                 if (share) {
-                    android.content.Intent send;
-                    String chooserTitle;
-                    if (shareFile != null && shareFile.isFile()) {
-                        android.net.Uri uri = LogProvider.uri(shareFile);
-                        send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                                .setType("application/json")
-                                .putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
-                                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                        send.setClipData(android.content.ClipData.newRawUri(shareFile.getName(), uri));
-                        chooserTitle = "Share " + shareFile.getName();
-                    } else {
-                        send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                                .setType("text/plain")
-                                .putExtra(android.content.Intent.EXTRA_SUBJECT, "Peanuts TV Cast diagnostics")
-                                .putExtra(android.content.Intent.EXTRA_TEXT, json);
-                        chooserTitle = "Share Cast diagnostics";
-                    }
-                    try {
-                        startActivity(android.content.Intent.createChooser(send, chooserTitle));
-                    } catch (RuntimeException e) {
-                        copyTextToClipboard("Peanuts TV Cast diagnostics", json);
-                        showCastNotice("Copied scrubbed diagnostics JSON");
-                    }
+                    shareJsonFileOrText(shareFile, json, true);
                 } else {
                     copyTextToClipboard("Peanuts TV Cast diagnostics", json);
                     showCastNotice("Copied scrubbed diagnostics JSON");
@@ -2594,14 +2630,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private String buildCastDiagnosticsJson(dev.peanuts.cast.TvCastSpike.ConnectionTestResult test,
                                             String tvStatsJson, String targetHost, String targetName,
                                             boolean includeTraces, String hhTraceJson, String tvTraceJson,
-                                            String[] hostTail) {
+                                            String[] hostTail,
+                                            dev.peanuts.cast.TvCastSpike.EncoderInfo encOverride) {
         java.util.Map<String, String> tv = dev.peanuts.cast.CastDiagnostics.parseFlatJson(tvStatsJson);
         dev.peanuts.cast.TvCastSpike c = tvCast;
-        dev.peanuts.cast.TvCastSpike.EncoderInfo enc = c != null
-                ? c.encoderInfo()
-                : (lastCastEncoderInfo != null
-                        ? lastCastEncoderInfo
-                        : dev.peanuts.cast.TvCastSpike.probeDefaultEncoder(castHevc));
+        dev.peanuts.cast.TvCastSpike.EncoderInfo enc = encOverride != null
+                ? encOverride
+                : (c != null
+                        ? c.encoderInfo()
+                        : (lastCastEncoderInfo != null
+                                ? lastCastEncoderInfo
+                                : dev.peanuts.cast.TvCastSpike.probeDefaultEncoder(castHevc)));
 
         dev.peanuts.cast.CastDiagnostics.ReportInput in = new dev.peanuts.cast.CastDiagnostics.ReportInput();
         in.handheldBuild = handheldBuildTag();
@@ -2910,6 +2949,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         ui.removeCallbacks(resumeIdrFollowup);
         cancelCastProbe();
         dismissCastWakeDialog();
+        final String prevHost = castTargetHost;
+        final int prevCp = castTargetControlPort > 0 ? castTargetControlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
+        final String prevName = castTargetName;
         dev.peanuts.cast.TvCastSpike old = tvCast;
         tvCast = null;
         castTargetName = "";
@@ -2935,8 +2977,34 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             // Detach Vulkan from encoder inputSurface BEFORE releasing MediaCodec.
             Native.setSurface(destroying ? null : holderSurface);
             old.stop(sendDisconnect);
-            lastCastHandheldTraceJson = old.buildTraceJson();
-            lastCastEncoderInfo = old.encoderInfo();
+            final String hhTrace = old.buildTraceJson();
+            final dev.peanuts.cast.TvCastSpike.EncoderInfo encInfo = old.encoderInfo();
+            lastCastHandheldTraceJson = hhTrace;
+            lastCastEncoderInfo = encInfo;
+            if (encInfo.configured || !hhTrace.isEmpty()) {
+                final String[] hostTail = dev.peanuts.cast.CastDiagnostics.extractHostTail(readLogTailLines(log, 65536), 12);
+                final dev.peanuts.cast.TvCastSpike.ConnectionTestResult cachedProbe =
+                        (lastCastTest != null && prevHost.equals(lastCastTestHost)) ? lastCastTest : null;
+                String localJson = buildCastDiagnosticsJson(cachedProbe, "", prevHost, prevName,
+                        true, hhTrace, "", hostTail, encInfo);
+                writeLastCastDiagnosticsAtomic(localJson);
+                if (!prevHost.isEmpty()) {
+                    Thread saveThread = new Thread(() -> {
+                        if (sendDisconnect) {
+                            try { Thread.sleep(120L); } catch (InterruptedException ignored) { return; }
+                        }
+                        String tvJson = dev.peanuts.cast.TvCastSpike.fetchTvStats(prevHost, prevCp, 500L);
+                        String tvTrace = dev.peanuts.cast.TvCastSpike.fetchTvTrace(prevHost, prevCp, 900L);
+                        if (!tvJson.isEmpty() || !tvTrace.isEmpty()) {
+                            String fullJson = buildCastDiagnosticsJson(cachedProbe, tvJson, prevHost, prevName,
+                                    true, hhTrace, tvTrace, hostTail, encInfo);
+                            writeLastCastDiagnosticsAtomic(fullJson);
+                        }
+                    }, "pn-cast-save");
+                    saveThread.setDaemon(true);
+                    saveThread.start();
+                }
+            }
         }
         notifyCastPanel();
     }

@@ -146,6 +146,52 @@ public final class TvReceiverPolicyJvmTest {
         check(TvReceiverPolicy.poorQualityHint(LatencyPreset.LOW_LATENCY).contains("Wi-Fi Smooth"), "low hint mentions Wi-Fi Smooth");
         check(TvReceiverPolicy.poorQualityHint(LatencyPreset.WIFI_SMOOTH).contains("Low (720p)"), "smooth hint mentions Low (720p)");
 
+        // Bounded PNAU seq staleness, wrap-safe comparison, burst planning, recovery commit, trim rate-limit
+        check(!TvReceiverPolicy.isStaleAudioSeq(false, 100, 100), "first packet never stale");
+        check(TvReceiverPolicy.isStaleAudioSeq(true, 100, 100), "duplicate seq is stale");
+        check(TvReceiverPolicy.isStaleAudioSeq(true, 100, 99), "seq -1 is stale");
+        check(TvReceiverPolicy.isStaleAudioSeq(true, 100, 37), "seq -63 is stale");
+        check(!TvReceiverPolicy.isStaleAudioSeq(true, 100, 36), "seq -64 treated as restart");
+        check(!TvReceiverPolicy.isStaleAudioSeq(true, 120_000, 0), "game switch 120k->0 accepted");
+        check(!TvReceiverPolicy.isStaleAudioSeq(true, Integer.MAX_VALUE, Integer.MIN_VALUE), "32-bit wrap accepted");
+        check(TvReceiverPolicy.isStaleAudioSeq(true, Integer.MIN_VALUE, Integer.MAX_VALUE), "32-bit wrap duplicate/back stale");
+        check(TvReceiverPolicy.compareAudioSeq(11, 12) < 0, "compare 11 < 12");
+        check(TvReceiverPolicy.compareAudioSeq(Integer.MAX_VALUE, Integer.MIN_VALUE) < 0, "compare wrap-safe");
+
+        TvReceiverPolicy.AudioBurstPlan pClean = TvReceiverPolicy.planSteadyAudioWrite(1, 6);
+        eq(pClean.dropOldest, 0, "steady 1 pkt drops 0");
+        eq(pClean.writeCount, 1, "steady 1 pkt writes 1");
+        check(!pClean.fadeFirst, "steady 1 pkt no fade");
+
+        TvReceiverPolicy.AudioBurstPlan pTrim = TvReceiverPolicy.planSteadyAudioWrite(10, 4);
+        eq(pTrim.dropOldest, 6, "overflow batch trims 6 oldest");
+        eq(pTrim.writeCount, 4, "overflow batch writes 4 newest");
+        check(pTrim.fadeFirst, "trimmed burst triggers fade-in");
+
+        TvReceiverPolicy.AudioBurstPlan pZero = TvReceiverPolicy.planSteadyAudioWrite(5, 0);
+        eq(pZero.dropOldest, 4, "zero avail trims to newest 1");
+        eq(pZero.writeCount, 1, "zero avail tries newest 1");
+
+        check(!TvReceiverPolicy.shouldCommitAudioRecovery(5, 6, true, 35L), "under prefill does not commit");
+        check(!TvReceiverPolicy.shouldCommitAudioRecovery(6, 6, false, 10L), "prefill waits while burst active");
+        check(TvReceiverPolicy.shouldCommitAudioRecovery(6, 6, true, 10L), "prefill commits on quiet timeout");
+        check(TvReceiverPolicy.shouldCommitAudioRecovery(6, 6, false, 30L), "prefill commits at max wait cap");
+
+        check(TvReceiverPolicy.shouldEnterAudioRecovery(false, 5L, 64, 1, 6, 0), "stopped track enters recovery");
+        check(!TvReceiverPolicy.shouldEnterAudioRecovery(true, 50L, 64, 1, 6, 0), "50ms jitter on 64ms buffer stays steady");
+        check(TvReceiverPolicy.shouldEnterAudioRecovery(true, 64L, 64, 1, 6, 0), "64ms stall on 64ms buffer enters recovery");
+        check(!TvReceiverPolicy.shouldEnterAudioRecovery(true, 80L, 96, 1, 9, 0), "80ms jitter on 96ms buffer stays steady");
+        check(TvReceiverPolicy.shouldEnterAudioRecovery(true, 96L, 96, 1, 9, 0), "96ms stall on 96ms buffer enters recovery");
+        check(!TvReceiverPolicy.shouldEnterAudioRecovery(true, 5L, 64, 3, 6, 1), "small packet count on underrun tick stays steady");
+        check(TvReceiverPolicy.shouldEnterAudioRecovery(true, 5L, 64, 6, 6, 1), "full prefill burst on underrun tick enters recovery");
+        check(!TvReceiverPolicy.shouldEnterAudioRecovery(true, 5L, 64, 8, 6, 0), "healthy burst stays in steady path");
+
+        int trimLogged = 0;
+        for (long i = 1; i <= 50; i++) {
+            if (TvReceiverPolicy.shouldRecordAudioTrimEvent(i)) trimLogged++;
+        }
+        eq(trimLogged, 8, "audio_trim event rate-limit (1,2,3,10,20,30,40,50)");
+
         System.out.println("ok");
     }
 

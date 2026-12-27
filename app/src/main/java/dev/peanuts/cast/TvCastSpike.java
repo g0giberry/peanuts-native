@@ -182,8 +182,41 @@ public final class TvCastSpike {
     private final int width;
     private final int height;
     private final boolean preferCbr;
-    private volatile int bitrateBps;
+    private volatile int targetBitrateBps;
+    private int appliedBitrateBps; // owned by encThread
+    private final CastPolicy.BitrateGovernor bitrateGovernor;
     private final CastPolicy.IdrMonitor idrMonitor = new CastPolicy.IdrMonitor();
+    private volatile long expectedIdrUntilMs;
+    private long lastGovEventMs;
+    private boolean lastGovThrottled;
+    private boolean govDisabledLogged;
+
+    // Dedicated single-writer TX thread & bounded queue (prevents sendFrame pacing from stalling encThread)
+    private static final int TX_QUEUE_CAP = 6;
+    private static final long TX_OVERFLOW_IDR_COOLDOWN_MS = 500L;
+    private static final long GOV_EVENT_MIN_INTERVAL_MS = 10_000L;
+    private final Object txLock = new Object();
+    private final java.util.ArrayDeque<TxItem> txQueue = new java.util.ArrayDeque<>(TX_QUEUE_CAP + 2);
+    private boolean txWaitingForIdr;
+    private long lastTxOverflowIdrMs;
+    private volatile long txDrops;
+    private Thread txThread;
+
+    private static final class TxItem {
+        final int frameId;
+        final byte[] data;
+        final byte flags;
+        final long ptsUs;
+        final boolean isPrewarm;
+
+        TxItem(int frameId, byte[] data, byte flags, long ptsUs, boolean isPrewarm) {
+            this.frameId = frameId;
+            this.data = data;
+            this.flags = flags;
+            this.ptsUs = ptsUs;
+            this.isPrewarm = isPrewarm;
+        }
+    }
 
     private volatile boolean stopped;
     private HandlerThread encThread;
@@ -191,7 +224,7 @@ public final class TvCastSpike {
     private Thread ctlThread;
     private MediaCodec codec;
     private Surface inputSurface;
-    private DatagramSocket dataSocket;
+    private volatile DatagramSocket dataSocket;
     private DatagramSocket ctlSocket;
     private InetAddress targetAddr;
     private WifiManager.WifiLock wifiLock;
@@ -249,7 +282,10 @@ public final class TvCastSpike {
         this.width = width;
         this.height = height;
         this.preferCbr = CastPolicy.preferCbr(bitrateMbps);
-        this.bitrateBps = Math.max(2, bitrateMbps) * 1_000_000;
+        int initBps = Math.max(2, bitrateMbps) * 1_000_000;
+        this.targetBitrateBps = initBps;
+        this.appliedBitrateBps = initBps;
+        this.bitrateGovernor = new CastPolicy.BitrateGovernor(initBps);
         this.listener = listener;
     }
 
@@ -305,7 +341,7 @@ public final class TvCastSpike {
         return new EncoderInfo(encoderName, encoderHw, isConfigured,
                 isConfigured ? width : 0, isConfigured ? height : 0,
                 negotiatedProfile, negotiatedBrMode,
-                negotiatedLatency0, negotiatedQtiLowLat, bitrateBps / 1_000_000,
+                negotiatedLatency0, negotiatedQtiLowLat, targetBitrateBps / 1_000_000,
                 lastFps, lastEncMs, idrCount, lastError);
     }
 
@@ -571,7 +607,7 @@ public final class TvCastSpike {
     }
 
     public String targetLabel() {
-        return host + ":" + port + " (" + (hevc ? "HEVC" : "H264") + " " + width + "x" + height + " " + (bitrateBps / 1_000_000) + " Mbps)";
+        return host + ":" + port + " (" + (hevc ? "HEVC" : "H264") + " " + width + "x" + height + " " + (targetBitrateBps / 1_000_000) + " Mbps)";
     }
 
     public void start() throws IOException {
@@ -635,7 +671,7 @@ public final class TvCastSpike {
                     }
                     codecConfig = cfg;
                     Log.i(TAG, "cached csd config from format change: " + cfg.length + " bytes hex=" + hexHead(cfg, 16));
-                    sendFrame(0, cfg, FLAG_CONFIG, nowUs());
+                    enqueueFrame(0, cfg, FLAG_CONFIG, nowUs());
                 }
             }
         }, encHandler);
@@ -650,10 +686,25 @@ public final class TvCastSpike {
             eventCount = 0;
         }
         idrMonitor.reset();
+        appliedBitrateBps = targetBitrateBps;
+        bitrateGovernor.reset(targetBitrateBps);
+        expectedIdrUntilMs = SystemClock.elapsedRealtime() + 2000L;
+        lastGovEventMs = 0L;
+        lastGovThrottled = false;
+        govDisabledLogged = false;
+        synchronized (txLock) {
+            txQueue.clear();
+            txWaitingForIdr = false;
+            lastTxOverflowIdrMs = 0L;
+        }
+        txDrops = 0L;
+        txThread = new Thread(this::txLoop, "pn-cast-tx");
+        txThread.setDaemon(true);
+        txThread.start();
         codec.start();
 
         startControlListener();
-        recordEvent("start", (hevc ? "HEVC " : "H264 ") + width + "x" + height + " " + (bitrateBps / 1_000_000) + "Mbps");
+        recordEvent("start", (hevc ? "HEVC " : "H264 ") + width + "x" + height + " " + (targetBitrateBps / 1_000_000) + "Mbps");
         Log.i(TAG, "started casting to " + targetLabel() + " surface=" + inputSurface);
         postStats("Started -> " + targetLabel() + "\nWaiting for first encoded frame...");
     }
@@ -679,6 +730,7 @@ public final class TvCastSpike {
                         -1
                 };
         boolean[] tryLatency = {true, false};
+        String loggedVendorFor = "";
         RuntimeException last = null;
         for (int profile : profiles) {
             for (int brMode : bitrateModes) {
@@ -686,7 +738,7 @@ public final class TvCastSpike {
                     MediaCodec mc = MediaCodec.createEncoderByType(mime);
                     MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
                     fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
+                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, targetBitrateBps);
                     fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
                     fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3600);
                     fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
@@ -709,19 +761,31 @@ public final class TvCastSpike {
                         try {
                             java.util.List<String> vp = mc.getSupportedVendorParameters();
                             StringBuilder sb = new StringBuilder();
+                            boolean logThis = !mc.getName().equals(loggedVendorFor);
                             for (String p : vp) {
-                                String pl = p.toLowerCase(java.util.Locale.ROOT);
-                                if (pl.contains("low") || pl.contains("lat") || pl.contains("delay") || pl.contains("intra") || pl.contains("slice")) {
-                                    if (sb.length() > 0) sb.append(", ");
-                                    sb.append(p);
+                                if (logThis) {
+                                    String pl = p.toLowerCase(java.util.Locale.ROOT);
+                                    if (pl.contains("low") || pl.contains("lat") || pl.contains("delay")
+                                            || pl.contains("intra") || pl.contains("slice")
+                                            || pl.contains("bitrate") || pl.contains("vbv")
+                                            || pl.contains("qp") || pl.contains("rc")
+                                            || pl.contains("peak") || pl.contains("max")
+                                            || pl.contains("cap") || pl.contains("cbr")
+                                            || pl.contains("vbr")) {
+                                        if (sb.length() > 0) sb.append(", ");
+                                        sb.append(p);
+                                    }
                                 }
                                 if (p.equals("vendor.qti-ext-enc-low-latency.enable")) {
                                     fmt.setInteger(p, 1);
                                     setQtiLowLat = true;
                                 }
                             }
-                            if (sb.length() > 0) {
-                                Log.i(TAG, mc.getName() + " vendor low-lat params: [" + sb + "] setQtiLowLat=" + setQtiLowLat);
+                            if (logThis) {
+                                loggedVendorFor = mc.getName();
+                                if (sb.length() > 0) {
+                                    Log.i(TAG, mc.getName() + " vendor params: [" + sb + "] setQtiLowLat=" + setQtiLowLat);
+                                }
                             }
                         } catch (RuntimeException ignored) {}
                     }
@@ -825,20 +889,29 @@ public final class TvCastSpike {
     public void setBitrateMbps(int mbps) {
         int br = CastPolicy.sanitizeBitrate(mbps);
         int nextBps = br * 1_000_000;
-        boolean steppingUp = nextBps > bitrateBps;
-        bitrateBps = nextBps;
-        MediaCodec mc = codec;
-        if (stopped || mc == null) return;
-        try {
-            Bundle b = new Bundle();
-            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBps);
-            mc.setParameters(b);
-            recordEvent("bitrate", br + "Mbps");
-            Log.i(TAG, "updated encoder bitrate live to " + br + " Mbps");
-            if (steppingUp) requestSyncFrame("bitrate-up");
-        } catch (RuntimeException e) {
-            Log.w(TAG, "setBitrateMbps failed: " + e.getMessage());
-        }
+        int prevTarget = targetBitrateBps;
+        boolean steppingUp = nextBps > prevTarget;
+        targetBitrateBps = nextBps;
+        Handler h = encHandler;
+        if (stopped || h == null) return;
+        h.post(() -> {
+            MediaCodec mc = codec;
+            if (stopped || mc == null) return;
+            bitrateGovernor.reset(nextBps);
+            appliedBitrateBps = nextBps;
+            lastGovThrottled = false;
+            govDisabledLogged = false;
+            try {
+                Bundle b = new Bundle();
+                b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBps);
+                mc.setParameters(b);
+                recordEvent("bitrate", br + "Mbps");
+                Log.i(TAG, "updated encoder bitrate live to " + br + " Mbps");
+                if (steppingUp) requestSyncFrame("bitrate-up");
+            } catch (RuntimeException e) {
+                Log.w(TAG, "setBitrateMbps failed: " + e.getMessage());
+            }
+        });
     }
 
     public void requestSyncFrame(String reason) {
@@ -848,6 +921,7 @@ public final class TvCastSpike {
     private void requestSyncFrame(String reason, boolean record, String eventDetail) {
         MediaCodec mc = codec;
         if (stopped || mc == null) return;
+        expectedIdrUntilMs = SystemClock.elapsedRealtime() + 1000L;
         try {
             Bundle b = new Bundle();
             b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
@@ -876,7 +950,7 @@ public final class TvCastSpike {
             }
             codecConfig = payload;
             Log.i(TAG, "received CODEC_CONFIG frame: " + payload.length + " bytes hex=" + hexHead(payload, 16));
-            sendFrame(0, payload, FLAG_CONFIG, ptsUs);
+            enqueueFrame(0, payload, FLAG_CONFIG, ptsUs);
             return;
         }
 
@@ -893,9 +967,7 @@ public final class TvCastSpike {
             }
         }
 
-        int id = frameSeq++;
-        sendFrame(id, sendBuf, flags, ptsUs);
-
+        // Sample true encoder latency BEFORE enqueuing onto pn-cast-tx.
         long nowNs = SystemClock.elapsedRealtimeNanos();
         long monoUs = System.nanoTime() / 1000L;
         long bootUs = nowNs / 1000L;
@@ -926,6 +998,46 @@ public final class TvCastSpike {
                 if (encUs > winEncMaxUs) winEncMaxUs = encUs;
                 winEncCount++;
             }
+        }
+
+        int id = frameSeq++;
+        enqueueFrame(id, sendBuf, flags, ptsUs);
+
+        long nowMs = SystemClock.elapsedRealtime();
+        boolean expectedKey = isKey && nowMs <= expectedIdrUntilMs;
+        if (expectedKey) {
+            expectedIdrUntilMs = 0L;
+        }
+        int nextGovBps = bitrateGovernor.onFrame(nowNs, sendBuf.length, isKey, expectedKey);
+        if (nextGovBps > 0 && nextGovBps != appliedBitrateBps) {
+            MediaCodec mc = codec;
+            if (mc != null && !stopped) {
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextGovBps);
+                    mc.setParameters(b);
+                    appliedBitrateBps = nextGovBps;
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "governor bitrate update failed: " + e.getMessage());
+                }
+            }
+            if (bitrateGovernor.isDisabled() && !govDisabledLogged) {
+                govDisabledLogged = true;
+                recordEvent("gov_disabled", "unexpected_idr");
+                Log.w(TAG, "bitrate governor auto-disabled after unexpected IDRs");
+            } else {
+                boolean throttled = bitrateGovernor.isThrottled();
+                boolean transition = throttled != lastGovThrottled;
+                lastGovThrottled = throttled;
+                if (transition || nowMs - lastGovEventMs >= GOV_EVENT_MIN_INTERVAL_MS) {
+                    lastGovEventMs = nowMs;
+                    recordEvent("gov_bitrate", String.format(java.util.Locale.ROOT, "%.1fM", nextGovBps / 1e6));
+                }
+            }
+        } else if (bitrateGovernor.isDisabled() && !govDisabledLogged) {
+            govDisabledLogged = true;
+            recordEvent("gov_disabled", "unexpected_idr");
+            Log.w(TAG, "bitrate governor auto-disabled after unexpected IDRs");
         }
 
         totalFrames++;
@@ -962,9 +1074,14 @@ public final class TvCastSpike {
                     ? String.format(java.util.Locale.ROOT, "  enc=%.2fms (%.2f-%.2f)",
                             avgEncMs, winEncMinUs / 1000.0, winEncMaxUs / 1000.0)
                     : "";
+            String govPart = appliedBitrateBps != targetBitrateBps
+                    ? String.format(java.util.Locale.ROOT, "  gov=%.1fM", appliedBitrateBps / 1e6)
+                    : "";
+            long dropsNow = txDrops;
+            String txDropPart = dropsNow > 0 ? "  txdrop=" + dropsNow : "";
             String summary = String.format(java.util.Locale.ROOT,
-                    "fps=%.1f  kbps=%.0f  avg=%dB  delta=%.1f/%.1fms%s  total=%d  idr=%d",
-                    fps, kbps, avgBytes, minMs, maxMs, encPart, totalFrames, idrCount);
+                    "fps=%.1f  kbps=%.0f  avg=%dB  delta=%.1f/%.1fms%s%s%s  total=%d  idr=%d",
+                    fps, kbps, avgBytes, minMs, maxMs, encPart, govPart, txDropPart, totalFrames, idrCount);
             Log.i(TAG, "stats " + summary);
             postStats(summary);
 
@@ -980,7 +1097,126 @@ public final class TvCastSpike {
         }
     }
 
-    private void sendFrame(int frameId, byte[] data, byte flags, long ptsUs) {
+    private void enqueueFrame(int frameId, byte[] data, byte flags, long ptsUs) {
+        if (stopped || data == null || data.length == 0) return;
+        boolean isConfig = (flags & FLAG_CONFIG) != 0;
+        boolean isKey = (flags & FLAG_KEYFRAME) != 0;
+        boolean needIdr = false;
+        synchronized (txLock) {
+            if (stopped) return;
+            if (isConfig) {
+                if (txQueue.size() >= TX_QUEUE_CAP) {
+                    purgeOldestNonConfigLocked();
+                }
+                txQueue.addLast(new TxItem(frameId, data, flags, ptsUs, false));
+                txLock.notifyAll();
+                return;
+            }
+            if (isKey) {
+                txWaitingForIdr = false;
+                txDrops += purgeAllNonConfigLocked();
+                txQueue.addLast(new TxItem(frameId, data, flags, ptsUs, false));
+                txLock.notifyAll();
+                return;
+            }
+            if (txWaitingForIdr) {
+                txDrops++;
+                return;
+            }
+            if (txQueue.size() >= TX_QUEUE_CAP) {
+                int purged = purgeAllNonConfigLocked();
+                txDrops += purged + 1;
+                txWaitingForIdr = true;
+                long nowMs = SystemClock.elapsedRealtime();
+                if (nowMs - lastTxOverflowIdrMs >= TX_OVERFLOW_IDR_COOLDOWN_MS) {
+                    lastTxOverflowIdrMs = nowMs;
+                    needIdr = true;
+                }
+            } else {
+                txQueue.addLast(new TxItem(frameId, data, flags, ptsUs, false));
+                txLock.notifyAll();
+            }
+        }
+        if (needIdr) {
+            requestSyncFrame("tx-overflow");
+        }
+    }
+
+    private void enqueuePrewarm(byte[] data) {
+        if (stopped || data == null || data.length == 0) return;
+        synchronized (txLock) {
+            if (stopped || txQueue.size() >= TX_QUEUE_CAP) return;
+            txQueue.addLast(new TxItem(0, data, (byte) 0, 0L, true));
+            txLock.notifyAll();
+        }
+    }
+
+    private int purgeAllNonConfigLocked() {
+        int removed = 0;
+        java.util.Iterator<TxItem> it = txQueue.iterator();
+        while (it.hasNext()) {
+            TxItem item = it.next();
+            if (!item.isPrewarm && (item.flags & FLAG_CONFIG) == 0) {
+                it.remove();
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    private void purgeOldestNonConfigLocked() {
+        java.util.Iterator<TxItem> it = txQueue.iterator();
+        while (it.hasNext()) {
+            TxItem item = it.next();
+            if (!item.isPrewarm && (item.flags & FLAG_CONFIG) == 0) {
+                it.remove();
+                txDrops++;
+                return;
+            }
+        }
+    }
+
+    private boolean txQueueHasMore() {
+        synchronized (txLock) {
+            return !txQueue.isEmpty();
+        }
+    }
+
+    private void txLoop() {
+        byte[] pktBuf = new byte[HEADER_BYTES + MAX_PAYLOAD];
+        DatagramPacket reusedPkt = new DatagramPacket(pktBuf, 0);
+        while (!stopped) {
+            TxItem item;
+            boolean backlog;
+            synchronized (txLock) {
+                while (!stopped && txQueue.isEmpty()) {
+                    try {
+                        txLock.wait();
+                    } catch (InterruptedException e) {
+                        if (stopped) return;
+                    }
+                }
+                if (stopped) return;
+                item = txQueue.pollFirst();
+                backlog = !txQueue.isEmpty();
+            }
+            if (item == null) continue;
+            if (item.isPrewarm) {
+                DatagramSocket sock = dataSocket;
+                InetAddress addr = targetAddr;
+                if (stopped || sock == null || addr == null || sock.isClosed()) continue;
+                try {
+                    sock.send(new DatagramPacket(item.data, item.data.length, addr, controlPort));
+                } catch (IOException ignored) {}
+            } else {
+                sendFrameOnTxThread(item.frameId, item.data, item.flags, item.ptsUs,
+                        pktBuf, reusedPkt, backlog);
+            }
+        }
+    }
+
+    private void sendFrameOnTxThread(int frameId, byte[] data, byte flags, long ptsUs,
+                                     byte[] pktBuf, DatagramPacket reusedPkt, boolean backlog) {
         DatagramSocket sock = dataSocket;
         InetAddress addr = targetAddr;
         if (stopped || sock == null || addr == null || data.length == 0) return;
@@ -991,12 +1227,16 @@ public final class TvCastSpike {
             return;
         }
         byte codecId = hevc ? CODEC_HEVC : CODEC_H264;
-        byte[] pktBuf = new byte[HEADER_BYTES + Math.min(data.length, MAX_PAYLOAD)];
+        boolean pace = !backlog && fragCnt > PACE_FRAG_THRESHOLD;
         long paceChunkNs = 0L;
-        if (fragCnt > PACE_FRAG_THRESHOLD) {
+        long frameStartNs = 0L;
+        if (pace) {
             int chunks = Math.max(1, (fragCnt - 1) / 4);
             paceChunkNs = Math.min(PACE_MAX_CHUNK_NS, PACE_MAX_FRAME_NS / chunks);
+            frameStartNs = System.nanoTime();
         }
+        reusedPkt.setAddress(addr);
+        reusedPkt.setPort(port);
 
         for (int i = 0; i < fragCnt; i++) {
             int off = i * MAX_PAYLOAD;
@@ -1011,15 +1251,24 @@ public final class TvCastSpike {
             pktBuf[15] = 0;
             putLong(pktBuf, 16, ptsUs);
             System.arraycopy(data, off, pktBuf, HEADER_BYTES, len);
+            reusedPkt.setLength(HEADER_BYTES + len);
             try {
-                sock.send(new DatagramPacket(pktBuf, HEADER_BYTES + len, addr, port));
+                sock.send(reusedPkt);
             } catch (IOException e) {
                 if (!stopped) Log.w(TAG, "udp send failed: " + e.getMessage());
                 return;
             }
-            if (paceChunkNs > 0L && (i & 3) == 3 && i + 1 < fragCnt) {
+            if (pace && (i & 3) == 3 && i + 1 < fragCnt) {
                 if (stopped) return;
-                java.util.concurrent.locks.LockSupport.parkNanos(paceChunkNs);
+                if (txQueueHasMore()) {
+                    pace = false;
+                } else {
+                    long targetNs = frameStartNs + ((i / 4) + 1L) * paceChunkNs;
+                    long waitNs = targetNs - System.nanoTime();
+                    if (waitNs > 0L) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(waitNs);
+                    }
+                }
             }
         }
     }
@@ -1059,19 +1308,11 @@ public final class TvCastSpike {
         for (int i = 0; i < 8; i++) b[o + i] = (byte) ((v >>> (56 - 8 * i)) & 0xFF);
     }
 
-    /** Sends a {@code PNPR} cold shader-prewarm heartbeat off the main thread. */
+    /** Sends a {@code PNPR} cold shader-prewarm heartbeat via the single-writer TX thread. */
     public void sendPrewarmHeartbeat(int done, int total, String gameTitle) {
-        Handler h = encHandler;
-        InetAddress addr = targetAddr;
-        if (stopped || h == null || addr == null) return;
+        if (stopped || targetAddr == null) return;
         byte[] pkt = CastProtocol.encodePrewarm(done, total, gameTitle);
-        h.post(() -> {
-            DatagramSocket sock = dataSocket;
-            if (stopped || sock == null || sock.isClosed()) return;
-            try {
-                sock.send(new DatagramPacket(pkt, pkt.length, addr, controlPort));
-            } catch (IOException ignored) {}
-        });
+        enqueuePrewarm(pkt);
     }
 
     private static byte[] patchSpsAndLog(byte[] cfg, String source) {
@@ -1127,6 +1368,14 @@ public final class TvCastSpike {
         if (wifiLock != null) {
             try { wifiLock.release(); } catch (RuntimeException ignored) {}
             wifiLock = null;
+        }
+        synchronized (txLock) {
+            txQueue.clear();
+            txLock.notifyAll();
+        }
+        if (txThread != null) {
+            txThread.interrupt();
+            txThread = null;
         }
         if (ctlSocket != null) { ctlSocket.close(); ctlSocket = null; }
         if (dataSocket != null) { dataSocket.close(); dataSocket = null; }

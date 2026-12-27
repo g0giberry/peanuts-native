@@ -66,6 +66,10 @@ public final class TvReceiverPolicy {
     public static final long HUD_AUTO_HIDE_MS = 4000L;
     public static final long QUALITY_HINT_HIDE_MS = 6000L;
     public static final long AUDIO_SILENCE_PAUSE_MS = 150L;
+    public static final int AUDIO_STALE_SEQ_WINDOW = 64;
+    public static final long AUDIO_BURST_SETTLE_MS = 3L;
+    public static final long AUDIO_RECOVERY_MAX_WAIT_MS = 30L;
+    public static final long AUDIO_UNDERRUN_COOLDOWN_MS = 250L;
     public static final long IDR_RETRY_MS = 150L;
     public static final long POST_DISCONNECT_GRACE_MS = 600L;
     public static final long QUALITY_GRACE_MS = 5_000L;
@@ -391,6 +395,77 @@ public final class TvReceiverPolicy {
     /** Rate-limits {@code idr_req} events so IDR storms never evict {@code poor_quality}. */
     public static boolean shouldRecordIdrEvent(long totalIdrReqs) {
         return totalIdrReqs <= 3L || (totalIdrReqs % 10L) == 0L;
+    }
+
+    /**
+     * Wrap-safe backward staleness check for {@code PNAU} audio sequence numbers.
+     * Bounds the backward window to {@link #AUDIO_STALE_SEQ_WINDOW} (~320 ms) so a sender
+     * restart (e.g. switching games resets {@code seq} to 0) is accepted immediately.
+     */
+    public static boolean isStaleAudioSeq(boolean hasLast, int lastSeq, int incomingSeq) {
+        if (!hasLast) return false;
+        int delta = incomingSeq - lastSeq;
+        return delta <= 0 && delta > -AUDIO_STALE_SEQ_WINDOW;
+    }
+
+    /** Wrap-safe signed 32-bit comparator for ordering a drained audio packet batch. */
+    public static int compareAudioSeq(int a, int b) {
+        return a - b;
+    }
+
+    /** Rate-limits {@code audio_trim} events so noisy Wi-Fi never evicts other events. */
+    public static boolean shouldRecordAudioTrimEvent(long totalTrimEvents) {
+        return totalTrimEvents <= 3L || (totalTrimEvents % 10L) == 0L;
+    }
+
+    /** Result of planning a steady-state {@code AudioTrack} batch write. */
+    public static final class AudioBurstPlan {
+        public final int dropOldest;
+        public final int writeCount;
+        public final boolean fadeFirst;
+
+        public AudioBurstPlan(int dropOldest, int writeCount, boolean fadeFirst) {
+            this.dropOldest = dropOldest;
+            this.writeCount = writeCount;
+            this.fadeFirst = fadeFirst;
+        }
+    }
+
+    /**
+     * Plans a steady-state write from a sorted batch of {@code batchCount} packets given
+     * {@code availPkts} estimated free slots before {@code AudioTrack} high-watermark.
+     * Trims the oldest stale packets first so live audio is retained instead of overflowing.
+     */
+    public static AudioBurstPlan planSteadyAudioWrite(int batchCount, int availPkts) {
+        if (batchCount <= 0) return new AudioBurstPlan(0, 0, false);
+        int keep = Math.min(batchCount, Math.max(1, availPkts));
+        int dropOldest = batchCount - keep;
+        return new AudioBurstPlan(dropOldest, keep, dropOldest >= 2);
+    }
+
+    /**
+     * Returns true when incoming audio should enter the burst-settle recovery ring.
+     * Only triggers on stopped tracks, true buffer-exceeding stalls ({@code >= bufferMs}),
+     * or post-underrun bursts ({@code >= prefillPkts}), avoiding false pauses on normal
+     * Wi-Fi jitter spikes or lone delayed {@code getUnderrunCount()} ticks.
+     */
+    public static boolean shouldEnterAudioRecovery(boolean playing, long gapMs, int bufferMs,
+                                                   int validCount, int prefillPkts, int underrunDelta) {
+        if (!playing) return true;
+        int stallThresholdMs = Math.max(40, bufferMs);
+        if (gapMs >= stallThresholdMs) return true;
+        return underrunDelta > 0 && validCount >= Math.max(2, prefillPkts);
+    }
+
+    /**
+     * Returns true when the burst-settle recovery ring should commit atomically to
+     * {@code AudioTrack}: requires {@code prefillPkts} buffered and either a quiet
+     * settle timeout (burst ended) or the maximum recovery wait cap.
+     */
+    public static boolean shouldCommitAudioRecovery(int ringCount, int prefillPkts,
+                                                    boolean quietTimeout, long recoveryElapsedMs) {
+        if (ringCount < prefillPkts) return false;
+        return quietTimeout || recoveryElapsedMs >= AUDIO_RECOVERY_MAX_WAIT_MS;
     }
 
     /** Encodes a 12-byte big-endian refresh-period packet ({@code PNRF} + 8-byte periodNs). */

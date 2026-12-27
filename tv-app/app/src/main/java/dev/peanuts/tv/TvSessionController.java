@@ -26,10 +26,18 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.SocketAddress;
 import java.net.SocketException;
-import java.net.SocketTimeoutException;
+import java.net.StandardProtocolFamily;
+import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
+import java.nio.channels.ClosedSelectorException;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Locale;
@@ -97,7 +105,9 @@ final class TvSessionController {
     private Thread drainThread;
     private DatagramSocket rxSocket;
     private DatagramSocket ctlSocket;
-    private DatagramSocket audSocket;
+    private volatile DatagramChannel audChannel;
+    private volatile Selector audSelector;
+    private volatile int audioSessionEpoch;
 
     // Dedicated lifecycle lock (never synchronize on Activity.this)
     private final Object resetLock = new Object();
@@ -113,6 +123,11 @@ final class TvSessionController {
     private int audioPrefillPkts;
     private boolean audioFadeInNeeded = true;
     private long lastAudioPktMs;
+    private long audioWrittenFrames;
+    private long audioPlayedFrames;
+    private int audioLastHead;
+    private int lastAudLoopUnderruns;
+    private long lastAudRecoveryMs;
 
     // Decoder state guarded by codecLock
     private final Object codecLock = new Object();
@@ -157,6 +172,8 @@ final class TvSessionController {
     private volatile long totalSuperseded;
     private volatile long totalSlips;
     private volatile long totalAudDrops;
+    private volatile long totalAudTrims;
+    private long totalAudTrimEvents;
     private volatile long totalIdrReqs;
     private volatile int lastAudUnderruns;
     private volatile int lastAudPerfMode = -1;
@@ -176,6 +193,7 @@ final class TvSessionController {
         final long slips;
         final int step;
         final long audDrops;
+        final long audTrims;
         final int audUnderruns;
         final int audPerfMode;
         final String color;
@@ -183,7 +201,7 @@ final class TvSessionController {
 
         LastSessionSnapshot(boolean valid, double fps, double decodeMs, double mbps,
                             long drops, long sup, long slips, int step,
-                            long audDrops, int audUnderruns, int audPerfMode,
+                            long audDrops, long audTrims, int audUnderruns, int audPerfMode,
                             String color, long idrReqs) {
             this.valid = valid;
             this.fps = fps;
@@ -194,6 +212,7 @@ final class TvSessionController {
             this.slips = slips;
             this.step = step;
             this.audDrops = audDrops;
+            this.audTrims = audTrims;
             this.audUnderruns = audUnderruns;
             this.audPerfMode = audPerfMode;
             this.color = color == null ? "" : color;
@@ -202,7 +221,7 @@ final class TvSessionController {
     }
 
     private LastSessionSnapshot lastSessionSnapshot =
-            new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0, -1, "", 0L);
+            new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, "", 0L);
 
     // Rolling 120s streaming-health trace & discrete events (retained across resetToIdle for post-session Share)
     private static final int TV_TRACE_MAX = 120;
@@ -285,7 +304,8 @@ final class TvSessionController {
         }
         if (rxSocket != null) { rxSocket.close(); rxSocket = null; }
         if (ctlSocket != null) { ctlSocket.close(); ctlSocket = null; }
-        if (audSocket != null) { audSocket.close(); audSocket = null; }
+        Selector sel = audSelector;
+        if (sel != null) sel.wakeup();
         joinQuietly(rxThread); rxThread = null;
         joinQuietly(ctlThread); ctlThread = null;
         joinQuietly(audThread); audThread = null;
@@ -363,7 +383,7 @@ final class TvSessionController {
                     lastSessionSnapshot = new LastSessionSnapshot(
                             true, lastWinFps, lastWinDecodeMs, lastWinMbps,
                             totalDrops, totalSuperseded, totalSlips, finalStep,
-                            totalAudDrops, lastAudUnderruns, lastAudPerfMode,
+                            totalAudDrops, totalAudTrims, lastAudUnderruns, lastAudPerfMode,
                             decoderColorSummary, totalIdrReqs);
                 }
                 traceActiveForSession = false;
@@ -375,6 +395,7 @@ final class TvSessionController {
                 lastDisconnectMs = SystemClock.elapsedRealtime();
             }
             sessionEpoch++;
+            audioSessionEpoch++;
             streamState = StreamState.IDLE;
             activeSessionId = 0L;
             lastSenderAddr = null;
@@ -398,6 +419,8 @@ final class TvSessionController {
             totalSuperseded = 0L;
             totalSlips = 0L;
             totalAudDrops = 0L;
+            totalAudTrims = 0L;
+            totalAudTrimEvents = 0L;
             totalIdrReqs = 0L;
             lastAudUnderruns = 0;
             lastAudPerfMode = -1;
@@ -498,6 +521,9 @@ final class TvSessionController {
                 if (!probeOnly) {
                     lastDisconnectMs = 0L;
                     lastDisconnectedSender = null;
+                    if (activeSessionId != hello.sessionId) {
+                        audioSessionEpoch++;
+                    }
                     beginTraceSession("pnhe");
                     activeSessionId = hello.sessionId;
                     lastSenderAddr = from;
@@ -584,7 +610,7 @@ final class TvSessionController {
             totalIdrReqs = 0L;
             qualityMonitor.reset();
             lastCadenceSnapshot = new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
-            lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0, -1, "", 0L);
+            lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, "", 0L);
         }
         recordTraceEvent("session_start", trigger);
     }
@@ -691,6 +717,7 @@ final class TvSessionController {
         long outSlips = Math.max(0L, useSnap ? snap.slips : totalSlips);
         int outStep = useSnap ? snap.step : framePacer.stepVsyncs();
         long outAudDrops = Math.max(0L, useSnap ? snap.audDrops : totalAudDrops);
+        long outAudTrims = Math.max(0L, useSnap ? snap.audTrims : totalAudTrims);
         int outAudUnder = Math.max(0, useSnap ? snap.audUnderruns : lastAudUnderruns);
         int outAudPerf = useSnap ? snap.audPerfMode : lastAudPerfMode;
         String outColor = useSnap ? snap.color : decoderColorSummary;
@@ -712,6 +739,7 @@ final class TvSessionController {
                 cadPart);
         String tvAudio = "perf=" + outAudPerf
                 + " adrop=" + outAudDrops
+                + " atrim=" + outAudTrims
                 + " under=" + outAudUnder;
         StringBuilder sb = new StringBuilder(512);
         sb.append('{');
@@ -887,77 +915,416 @@ final class TvSessionController {
     }
 
     private void audioReceiveLoop() {
+        DatagramChannel ch = null;
+        Selector sel = null;
         try {
-            audSocket = new DatagramSocket(AUDIO_PORT);
-            audSocket.setReceiveBufferSize(256 * 1024);
-            audSocket.setSoTimeout(100);
-            setSocketTos(audSocket);
+            ch = DatagramChannel.open(StandardProtocolFamily.INET);
+            ch.configureBlocking(false);
+            ch.setOption(StandardSocketOptions.SO_RCVBUF, 256 * 1024);
+            try {
+                ch.setOption(StandardSocketOptions.IP_TOS, TvReceiverPolicy.IP_TOS_AC_VI);
+            } catch (IOException | RuntimeException ignored) {}
+            ch.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[] {0, 0, 0, 0}), AUDIO_PORT));
+            sel = Selector.open();
+            ch.register(sel, SelectionKey.OP_READ);
+            audChannel = ch;
+            audSelector = sel;
             Log.i(TAG, "audio listening on UDP " + localIpv4() + ":" + AUDIO_PORT);
-            byte[] buf = new byte[2048];
-            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+
+            final int BATCH_CAP = 64;
+            final int RECOV_CAP = 16;
+            final int MAX_DRAIN_READS = 512;
+            final int FRAME_BYTES = 4;
+            final int PKT_FRAMES = 240;
+
+            ByteBuffer rxBb = ByteBuffer.allocate(2048);
+            byte[][] batchBuf = new byte[BATCH_CAP][2048];
+            int[] batchLens = new int[BATCH_CAP];
+            int[] batchSeqs = new int[BATCH_CAP];
+            int[] batchRates = new int[BATCH_CAP];
+            int[] order = new int[BATCH_CAP];
+            int[] validIdx = new int[BATCH_CAP];
+
+            byte[][] recovBuf = new byte[RECOV_CAP][2048];
+            int[] recovLens = new int[RECOV_CAP];
+            int[] recovRates = new int[RECOV_CAP];
+            int recovHead = 0;
+            int recovCount = 0;
+            long recovStartMs = 0L;
+            boolean inRecovery = false;
+
+            boolean hasLastSeq = false;
+            int lastSeq = 0;
+            int prevAudEpoch = audioSessionEpoch;
+
             while (running) {
-                try {
-                    audSocket.receive(pkt);
-                } catch (SocketTimeoutException timeout) {
-                    synchronized (audioLock) {
-                        if (audioTrack != null && audioPlaying
-                                && SystemClock.elapsedRealtime() - lastAudioPktMs >= TvReceiverPolicy.AUDIO_SILENCE_PAUSE_MS) {
-                            try {
-                                audioTrack.setVolume(0f);
-                                audioTrack.pause();
-                                audioTrack.flush();
-                            } catch (RuntimeException ignored) {}
-                            audioPlaying = false;
-                            audioPrefillPkts = 0;
-                            audioFadeInNeeded = true;
-                        }
-                    }
-                    continue;
+                int timeoutMs = inRecovery ? (int) TvReceiverPolicy.AUDIO_BURST_SETTLE_MS : 50;
+                int ready = sel.select(timeoutMs);
+                sel.selectedKeys().clear();
+                if (!running) break;
+
+                int localAudEpoch = audioSessionEpoch;
+                if (localAudEpoch != prevAudEpoch) {
+                    prevAudEpoch = localAudEpoch;
+                    hasLastSeq = false;
+                    lastSeq = 0;
+                    inRecovery = false;
+                    recovCount = 0;
+                    recovHead = 0;
                 }
-                int len = pkt.getLength();
-                if (len <= AUDIO_HEADER_BYTES) continue;
-                if (TvReceiverPolicy.getInt(buf, 0) != TvReceiverPolicy.MAGIC_AUDIO) continue;
-                if (streamState == StreamState.IDLE || streamState == StreamState.PREPARING) continue;
+
+                long nowMs = SystemClock.elapsedRealtime();
+                int batchHead = 0;
+                int batchCount = 0;
+                int trimmed = 0;
+                int reads = 0;
+                StreamState curState = streamState;
                 InetAddress owner = lastSenderAddr;
-                if (owner != null && !owner.equals(pkt.getAddress())) continue;
-                int rate = TvReceiverPolicy.getInt(buf, 8);
-                int ch = buf[12] & 0xFF;
-                int pcmBytes = len - AUDIO_HEADER_BYTES;
-                if (rate <= 0 || ch != 2 || pcmBytes <= 0) continue;
+
+                while (reads < MAX_DRAIN_READS) {
+                    rxBb.clear();
+                    SocketAddress sa = ch.receive(rxBb);
+                    if (sa == null) break;
+                    reads++;
+                    int len = rxBb.position();
+                    if (len <= AUDIO_HEADER_BYTES) continue;
+                    byte[] raw = rxBb.array();
+                    if (TvReceiverPolicy.getInt(raw, 0) != TvReceiverPolicy.MAGIC_AUDIO) continue;
+                    if (curState == StreamState.IDLE || curState == StreamState.PREPARING) continue;
+                    if (!(sa instanceof InetSocketAddress)) continue;
+                    InetAddress from = ((InetSocketAddress) sa).getAddress();
+                    if (owner != null && !owner.equals(from)) continue;
+                    int rate = TvReceiverPolicy.getInt(raw, 8);
+                    int chCount = raw[12] & 0xFF;
+                    int pcmBytes = (len - AUDIO_HEADER_BYTES) & ~3;
+                    if (rate <= 0 || chCount != 2 || pcmBytes <= 0) continue;
+
+                    int slot;
+                    if (batchCount < BATCH_CAP) {
+                        slot = (batchHead + batchCount) % BATCH_CAP;
+                        batchCount++;
+                    } else {
+                        slot = batchHead;
+                        batchHead = (batchHead + 1) % BATCH_CAP;
+                        trimmed++;
+                    }
+                    System.arraycopy(raw, 0, batchBuf[slot], 0, AUDIO_HEADER_BYTES + pcmBytes);
+                    batchLens[slot] = pcmBytes;
+                    batchSeqs[slot] = TvReceiverPolicy.getInt(raw, 4);
+                    batchRates[slot] = rate;
+                }
+
+                // Insertion-sort drained batch by wrap-safe sequence number (O(n) when ordered).
+                for (int i = 0; i < batchCount; i++) {
+                    int idx = (batchHead + i) % BATCH_CAP;
+                    int seq = batchSeqs[idx];
+                    int j = i - 1;
+                    while (j >= 0 && TvReceiverPolicy.compareAudioSeq(batchSeqs[order[j]], seq) > 0) {
+                        order[j + 1] = order[j];
+                        j--;
+                    }
+                    order[j + 1] = idx;
+                }
+
+                int validCount = 0;
+                for (int i = 0; i < batchCount; i++) {
+                    int idx = order[i];
+                    int seq = batchSeqs[idx];
+                    if (TvReceiverPolicy.isStaleAudioSeq(hasLastSeq, lastSeq, seq)) {
+                        continue;
+                    }
+                    hasLastSeq = true;
+                    lastSeq = seq;
+                    validIdx[validCount++] = idx;
+                }
 
                 LatencyPreset preset = latencyPreset;
-                boolean wroteAudio = false;
-                int written = 0;
-                synchronized (audioLock) {
-                    AudioTrack at = ensureAudioTrackLocked(rate, preset);
-                    if (at != null) {
-                        lastAudioPktMs = SystemClock.elapsedRealtime();
-                        if (!audioPlaying && audioPrefillPkts == 0 && audioFadeInNeeded) {
-                            TvReceiverPolicy.applyFadeInPcm16(buf, AUDIO_HEADER_BYTES, pcmBytes);
-                            audioFadeInNeeded = false;
-                            try { at.setVolume(1.0f); } catch (RuntimeException ignored) {}
-                        }
-                        written = at.write(buf, AUDIO_HEADER_BYTES, pcmBytes, AudioTrack.WRITE_NON_BLOCKING);
-                        if (!audioPlaying) {
-                            audioPrefillPkts++;
-                            if (audioPrefillPkts >= preset.prefillPkts) {
-                                try { at.play(); audioPlaying = true; } catch (RuntimeException ignored) {}
+                int targetPrefill = Math.min(RECOV_CAP, Math.max(1, preset.prefillPkts));
+                int pktsWrote = 0;
+                long bytesWrote = 0L;
+                int pktsDropped = 0;
+
+                if (validCount == 0) {
+                    if (inRecovery && TvReceiverPolicy.shouldCommitAudioRecovery(
+                            recovCount, targetPrefill, ready == 0, nowMs - recovStartMs)) {
+                        int[] res = commitAudioRecovery(recovBuf, recovLens, recovRates,
+                                recovHead, recovCount, targetPrefill, preset, nowMs);
+                        pktsWrote += res[0];
+                        bytesWrote += res[1];
+                        pktsDropped += res[2];
+                        inRecovery = false;
+                        recovCount = 0;
+                        recovHead = 0;
+                    } else if (lastAudioPktMs > 0L
+                            && (nowMs - lastAudioPktMs) >= TvReceiverPolicy.AUDIO_SILENCE_PAUSE_MS) {
+                        boolean pausedAny = false;
+                        synchronized (audioLock) {
+                            if (audioTrack != null && audioPlaying) {
+                                try {
+                                    audioTrack.setVolume(0f);
+                                    audioTrack.pause();
+                                    audioTrack.flush();
+                                } catch (RuntimeException ignored) {}
+                                audioPlaying = false;
+                                audioPrefillPkts = 0;
+                                audioFadeInNeeded = true;
+                                audioWrittenFrames = 0L;
+                                audioPlayedFrames = 0L;
+                                audioLastHead = 0;
+                                pausedAny = true;
                             }
                         }
-                        wroteAudio = true;
+                        if (pausedAny || inRecovery) {
+                            inRecovery = false;
+                            recovCount = 0;
+                            recovHead = 0;
+                            hasLastSeq = false;
+                            lastSeq = 0;
+                        }
+                    }
+                } else {
+                    boolean needRecovery = inRecovery;
+                    if (!needRecovery) {
+                        long gapMs = lastAudioPktMs > 0L ? (nowMs - lastAudioPktMs) : 0L;
+                        synchronized (audioLock) {
+                            boolean playing = audioTrack != null && audioPlaying;
+                            int underrunDelta = 0;
+                            if (audioTrack != null) {
+                                try {
+                                    int curUnder = audioTrack.getUnderrunCount();
+                                    if ((nowMs - lastAudRecoveryMs) < TvReceiverPolicy.AUDIO_UNDERRUN_COOLDOWN_MS) {
+                                        // Absorb FastMixer's post-flush underrun reporting lag cleanly.
+                                        lastAudLoopUnderruns = curUnder;
+                                    } else {
+                                        if (curUnder > lastAudLoopUnderruns) {
+                                            underrunDelta = curUnder - lastAudLoopUnderruns;
+                                        }
+                                        lastAudLoopUnderruns = curUnder;
+                                    }
+                                } catch (RuntimeException ignored) {}
+                            }
+                            needRecovery = TvReceiverPolicy.shouldEnterAudioRecovery(
+                                    playing, gapMs, preset.bufferMs, validCount, targetPrefill, underrunDelta);
+                            if (!needRecovery && underrunDelta > 0) {
+                                audioFadeInNeeded = true;
+                            } else if (needRecovery && playing) {
+                                // Pause & flush immediately so AudioTrack does not keep draining dry during burst-settle.
+                                try {
+                                    audioTrack.setVolume(0f);
+                                    audioTrack.pause();
+                                    audioTrack.flush();
+                                } catch (RuntimeException ignored) {}
+                                audioPlaying = false;
+                                audioPrefillPkts = 0;
+                                audioFadeInNeeded = true;
+                                audioWrittenFrames = 0L;
+                                audioPlayedFrames = 0L;
+                                audioLastHead = 0;
+                            }
+                        }
+                    }
+                    lastAudioPktMs = nowMs;
+
+                    if (needRecovery) {
+                        if (!inRecovery) {
+                            inRecovery = true;
+                            recovStartMs = nowMs;
+                            recovHead = 0;
+                            recovCount = 0;
+                        }
+                        for (int i = 0; i < validCount; i++) {
+                            int idx = validIdx[i];
+                            int slot;
+                            if (recovCount < targetPrefill) {
+                                slot = (recovHead + recovCount) % targetPrefill;
+                                recovCount++;
+                            } else {
+                                slot = recovHead;
+                                recovHead = (recovHead + 1) % targetPrefill;
+                                trimmed++;
+                            }
+                            int pcmBytes = batchLens[idx];
+                            System.arraycopy(batchBuf[idx], 0, recovBuf[slot], 0, AUDIO_HEADER_BYTES + pcmBytes);
+                            recovLens[slot] = pcmBytes;
+                            recovRates[slot] = batchRates[idx];
+                        }
+                        if (TvReceiverPolicy.shouldCommitAudioRecovery(
+                                recovCount, targetPrefill, ready == 0, nowMs - recovStartMs)) {
+                            int[] res = commitAudioRecovery(recovBuf, recovLens, recovRates,
+                                    recovHead, recovCount, targetPrefill, preset, nowMs);
+                            pktsWrote += res[0];
+                            bytesWrote += res[1];
+                            pktsDropped += res[2];
+                            inRecovery = false;
+                            recovCount = 0;
+                            recovHead = 0;
+                        }
+                    } else {
+                        synchronized (audioLock) {
+                            int lastRate = batchRates[validIdx[0]];
+                            AudioTrack at = ensureAudioTrackLocked(lastRate, preset);
+                            if (at != null) {
+                                updateAudioHeadLocked(at);
+                                int capFrames = 0;
+                                try { capFrames = at.getBufferSizeInFrames(); } catch (RuntimeException ignored) {}
+                                if (capFrames <= 0) capFrames = (lastRate * preset.bufferMs) / 1000;
+                                int highWatermark = Math.max(targetPrefill * PKT_FRAMES, capFrames - PKT_FRAMES);
+                                long queuedFrames = Math.max(0L, audioWrittenFrames - audioPlayedFrames);
+                                int availPkts = (int) Math.max(0L, (highWatermark - queuedFrames) / PKT_FRAMES);
+
+                                TvReceiverPolicy.AudioBurstPlan plan =
+                                        TvReceiverPolicy.planSteadyAudioWrite(validCount, availPkts);
+                                trimmed += plan.dropOldest;
+                                int start = plan.dropOldest;
+                                for (int i = start; i < validCount; i++) {
+                                    int idx = validIdx[i];
+                                    int rate = batchRates[idx];
+                                    if (rate != audioRate || !preset.key.equals(audioPresetKey)) {
+                                        at = ensureAudioTrackLocked(rate, preset);
+                                        if (at == null) break;
+                                    }
+                                    int pcmBytes = batchLens[idx];
+                                    if (i == start && (plan.fadeFirst || audioFadeInNeeded)) {
+                                        TvReceiverPolicy.applyFadeInPcm16(batchBuf[idx], AUDIO_HEADER_BYTES, pcmBytes);
+                                        audioFadeInNeeded = false;
+                                        try { at.setVolume(1.0f); } catch (RuntimeException ignored) {}
+                                    }
+                                    int written;
+                                    try {
+                                        written = at.write(batchBuf[idx], AUDIO_HEADER_BYTES, pcmBytes,
+                                                AudioTrack.WRITE_NON_BLOCKING);
+                                    } catch (RuntimeException e) {
+                                        written = AudioTrack.ERROR_INVALID_OPERATION;
+                                    }
+                                    pktsWrote++;
+                                    bytesWrote += pcmBytes;
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        pktsDropped++;
+                                        releaseAudioTrackLocked();
+                                        break;
+                                    } else if (written < 0) {
+                                        pktsDropped++;
+                                        break;
+                                    } else {
+                                        audioWrittenFrames += written / FRAME_BYTES;
+                                        if (written < pcmBytes) {
+                                            pktsDropped++;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                if (wroteAudio) {
+
+                // Update statsLock and traceLock strictly OUTSIDE audioLock.
+                if (pktsWrote > 0 || pktsDropped > 0) {
                     synchronized (statsLock) {
-                        winAudPkts++;
-                        winAudBytes += pcmBytes;
-                        if (written < pcmBytes) winAudDrops++;
+                        winAudPkts += pktsWrote;
+                        winAudBytes += bytesWrote;
+                        winAudDrops += pktsDropped;
+                    }
+                }
+                if (trimmed > 0) {
+                    totalAudTrims += trimmed;
+                    totalAudTrimEvents++;
+                    if (TvReceiverPolicy.shouldRecordAudioTrimEvent(totalAudTrimEvents)) {
+                        recordTraceEvent("audio_trim", "trimmed=" + trimmed + " total=" + totalAudTrims);
                     }
                 }
             }
+        } catch (ClosedSelectorException | CancelledKeyException e) {
+            if (running) Log.w(TAG, "audioReceiveLoop selector ended: " + e.getMessage());
         } catch (IOException e) {
             if (running) Log.w(TAG, "audioReceiveLoop stopped: " + e.getMessage());
+        } finally {
+            audSelector = null;
+            audChannel = null;
+            if (sel != null) {
+                try { sel.close(); } catch (IOException ignored) {}
+            }
+            if (ch != null) {
+                try { ch.close(); } catch (IOException ignored) {}
+            }
         }
+    }
+
+    private int[] commitAudioRecovery(byte[][] recovBuf, int[] recovLens, int[] recovRates,
+                                      int recovHead, int recovCount, int recovCap,
+                                      LatencyPreset preset, long nowMs) {
+        int pktsWrote = 0;
+        int bytesWrote = 0;
+        int pktsDropped = 0;
+        if (recovCount <= 0) return new int[] {0, 0, 0};
+        synchronized (audioLock) {
+            int firstRate = recovRates[recovHead];
+            AudioTrack at = ensureAudioTrackLocked(firstRate, preset);
+            if (at == null) return new int[] {0, 0, 0};
+            if (audioPlaying) {
+                try {
+                    at.setVolume(0f);
+                    at.pause();
+                    at.flush();
+                } catch (RuntimeException ignored) {}
+                audioPlaying = false;
+                audioWrittenFrames = 0L;
+                audioPlayedFrames = 0L;
+                audioLastHead = 0;
+            }
+            for (int i = 0; i < recovCount; i++) {
+                int slot = (recovHead + i) % recovCap;
+                int pcmBytes = recovLens[slot];
+                if (i == 0) {
+                    TvReceiverPolicy.applyFadeInPcm16(recovBuf[slot], AUDIO_HEADER_BYTES, pcmBytes);
+                    audioFadeInNeeded = false;
+                    try { at.setVolume(1.0f); } catch (RuntimeException ignored) {}
+                }
+                int written;
+                try {
+                    written = at.write(recovBuf[slot], AUDIO_HEADER_BYTES, pcmBytes,
+                            AudioTrack.WRITE_NON_BLOCKING);
+                } catch (RuntimeException e) {
+                    written = AudioTrack.ERROR_INVALID_OPERATION;
+                }
+                pktsWrote++;
+                bytesWrote += pcmBytes;
+                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                    pktsDropped++;
+                    releaseAudioTrackLocked();
+                    return new int[] {pktsWrote, bytesWrote, pktsDropped};
+                } else if (written < 0) {
+                    pktsDropped++;
+                    break;
+                } else {
+                    audioWrittenFrames += written / 4;
+                    if (written < pcmBytes) {
+                        pktsDropped++;
+                        break;
+                    }
+                }
+            }
+            try {
+                at.setVolume(1.0f);
+                at.play();
+                audioPlaying = true;
+                audioPrefillPkts = recovCount;
+                lastAudLoopUnderruns = at.getUnderrunCount();
+                lastAudRecoveryMs = nowMs;
+            } catch (RuntimeException ignored) {}
+        }
+        return new int[] {pktsWrote, bytesWrote, pktsDropped};
+    }
+
+    private void updateAudioHeadLocked(AudioTrack at) {
+        try {
+            int head = at.getPlaybackHeadPosition();
+            int delta = head - audioLastHead;
+            if (delta > 0) {
+                audioPlayedFrames += delta;
+            }
+            audioLastHead = head;
+        } catch (RuntimeException ignored) {}
     }
 
     private AudioTrack ensureAudioTrackLocked(int rate, LatencyPreset preset) {
@@ -1018,6 +1385,11 @@ final class TvSessionController {
         audioPlaying = false;
         audioPrefillPkts = 0;
         audioFadeInNeeded = true;
+        audioWrittenFrames = 0L;
+        audioPlayedFrames = 0L;
+        audioLastHead = 0;
+        lastAudLoopUnderruns = 0;
+        lastAudRecoveryMs = 0L;
         lastAudPerfMode = -1;
         if (at != null) {
             try { at.setVolume(0f); } catch (RuntimeException ignored) {}
