@@ -30,6 +30,7 @@ public final class TvReceiverPolicy {
     public static final int HELLO_PACKET_BYTES = 16;
     public static final int HELLO_FLAG_HEVC = 1;
     public static final int HELLO_FLAG_PROBE = 2;
+    public static final int HELLO_FLAG_AUTO_720P = 4;
     public static final int MAGIC_HELLO_OK = 0x504E4F4B;   // "PNOK"
     public static final int HELLO_OK_PACKET_BYTES = 24;
     public static final int HELLO_STATUS_OK = 0;
@@ -98,14 +99,14 @@ public final class TvReceiverPolicy {
 
         /** Records one 1-second stats window; returns a detail string once on trigger, else null. */
         public String recordSecond(long nowMs, long sessionStartMs, long drops, long idrs, int audUnder) {
+            if (notified || sessionStartMs <= 0L || (nowMs - sessionStartMs) < QUALITY_GRACE_MS) {
+                return null;
+            }
             recentDrops[pos] = Math.max(0L, drops);
             recentIdrs[pos] = Math.max(0L, idrs);
             recentAudUnder[pos] = Math.max(0, audUnder);
             pos = (pos + 1) % QUALITY_RING_SECS;
             if (fill < QUALITY_RING_SECS) fill++;
-            if (notified || sessionStartMs <= 0L || (nowMs - sessionStartMs) < QUALITY_GRACE_MS) {
-                return null;
-            }
             long sumDrops = 0L;
             long sumIdrs = 0L;
             int sumAudUnder = 0;
@@ -119,6 +120,113 @@ public final class TvReceiverPolicy {
                 return "drops=" + sumDrops + " idr=" + sumIdrs + " aud=" + sumAudUnder;
             }
             return null;
+        }
+    }
+
+    /**
+     * Thread-safe adaptive {@code AudioTrack} buffer/prefill tuner. Steps up through
+     * {@code 64/96/128 ms} ({@code 6/9/12} pkts) when FastMixer is unavailable ({@code perf=0})
+     * or when underruns persist over a rolling 10 s window past the startup grace period.
+     */
+    public static final class AudioBufferTuner {
+        private static final int[] TIERS_BUF_MS = {64, 96, 128};
+        private static final int[] TIERS_PREFILL_PKTS = {6, 9, 12};
+        private static final int AUDIO_ADAPT_RING_SECS = 10;
+        private static final long AUDIO_ADAPT_COOLDOWN_MS = 10_000L;
+
+        private int baseTier;
+        private int tier;
+        private boolean fastMixerDenied;
+        private final int[] ring = new int[AUDIO_ADAPT_RING_SECS];
+        private int pos;
+        private int fill;
+        private long lastStepUpMs;
+
+        public AudioBufferTuner(LatencyPreset preset) {
+            this.baseTier = presetTier(preset);
+            this.tier = this.baseTier;
+        }
+
+        private static int presetTier(LatencyPreset p) {
+            return p == LatencyPreset.WIFI_SMOOTH ? 1 : 0;
+        }
+
+        private void clearRingLocked() {
+            Arrays.fill(ring, 0);
+            pos = 0;
+            fill = 0;
+        }
+
+        public synchronized void setPreset(LatencyPreset preset) {
+            baseTier = presetTier(preset);
+            tier = Math.max(baseTier, fastMixerDenied ? 1 : 0);
+            clearRingLocked();
+            lastStepUpMs = 0L;
+        }
+
+        public synchronized void resetForSession() {
+            tier = Math.max(baseTier, fastMixerDenied ? 1 : 0);
+            clearRingLocked();
+            lastStepUpMs = 0L;
+        }
+
+        /** Records AudioTrack performance mode; returns true if the buffer tier was raised. */
+        public synchronized boolean onTrackPerformanceMode(int perfMode) {
+            if (perfMode == 0) {
+                fastMixerDenied = true;
+                if (tier < 1) {
+                    tier = 1;
+                    clearRingLocked();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Records one 1-second audio underrun delta; returns true if the buffer tier stepped up. */
+        public synchronized boolean recordSecond(long nowMs, long sessionStartMs, int underrunDelta) {
+            if (sessionStartMs <= 0L || (nowMs - sessionStartMs) < QUALITY_GRACE_MS) {
+                return false;
+            }
+            ring[pos] = Math.max(0, underrunDelta);
+            pos = (pos + 1) % ring.length;
+            if (fill < ring.length) fill++;
+            if (tier >= TIERS_BUF_MS.length - 1) return false;
+            if (lastStepUpMs > 0L && (nowMs - lastStepUpMs) < AUDIO_ADAPT_COOLDOWN_MS) return false;
+            int underrunSum = 0;
+            int underrunSecs = 0;
+            for (int i = 0; i < fill; i++) {
+                int v = ring[i];
+                underrunSum += v;
+                if (v > 0) underrunSecs++;
+            }
+            if (underrunSecs >= 3 || underrunSum >= 10) {
+                tier++;
+                clearRingLocked();
+                lastStepUpMs = nowMs;
+                return true;
+            }
+            return false;
+        }
+
+        public synchronized int effectiveBufferMs() {
+            return TIERS_BUF_MS[tier];
+        }
+
+        public synchronized int effectivePrefillPkts() {
+            return TIERS_PREFILL_PKTS[tier];
+        }
+
+        public synchronized int baseBufferMs() {
+            return TIERS_BUF_MS[baseTier];
+        }
+
+        public synchronized boolean isAdapted() {
+            return effectiveBufferMs() > baseBufferMs();
+        }
+
+        public synchronized boolean isFastMixerDenied() {
+            return fastMixerDenied;
         }
     }
 
@@ -219,6 +327,11 @@ public final class TvReceiverPolicy {
             HudMode[] v = values();
             return v[(ordinal() + 1) % v.length];
         }
+
+        public HudMode prev() {
+            HudMode[] v = values();
+            return v[(ordinal() - 1 + v.length) % v.length];
+        }
     }
 
     public enum LatencyPreset {
@@ -252,6 +365,11 @@ public final class TvReceiverPolicy {
             LatencyPreset[] v = values();
             return v[(ordinal() + 1) % v.length];
         }
+
+        public LatencyPreset prev() {
+            LatencyPreset[] v = values();
+            return v[(ordinal() - 1 + v.length) % v.length];
+        }
     }
 
     public enum DisplayPref {
@@ -278,6 +396,11 @@ public final class TvReceiverPolicy {
         public DisplayPref next() {
             DisplayPref[] v = values();
             return v[(ordinal() + 1) % v.length];
+        }
+
+        public DisplayPref prev() {
+            DisplayPref[] v = values();
+            return v[(ordinal() - 1 + v.length) % v.length];
         }
     }
 
@@ -318,6 +441,94 @@ public final class TvReceiverPolicy {
             return p.label + " (" + mode + ")";
         }
         return p.label;
+    }
+
+    /** Clamps an advertised display mode for the DNS-SD beacon, falling back to 1920x1080@60. */
+    public static int[] sanitizeBeaconMode(int width, int height, float refreshHz) {
+        int w = width;
+        int h = height;
+        if (w <= 0 || h <= 0) {
+            w = 1920;
+            h = 1080;
+        } else {
+            if (w < 320) w = 320;
+            else if (w > 7680) w = 7680;
+            if (h < 240) h = 240;
+            else if (h > 4320) h = 4320;
+        }
+        int fps = (Float.isFinite(refreshHz) && refreshHz >= 20f && refreshHz <= 240f)
+                ? Math.round(refreshHz)
+                : 60;
+        return new int[] {w, h, fps};
+    }
+
+    /** Resolves visible output size from {@code MediaFormat} dimensions and optional crop rect. */
+    public static int[] resolveOutputSize(int width, int height,
+                                          int cropLeft, int cropRight, int cropTop, int cropBottom) {
+        if (cropLeft >= 0 && cropRight >= cropLeft && cropTop >= 0 && cropBottom >= cropTop) {
+            int cw = cropRight - cropLeft + 1;
+            int ch = cropBottom - cropTop + 1;
+            if (cw > 0 && ch > 0 && (width <= 0 || cw <= width) && (height <= 0 || ch <= height)) {
+                return new int[] {cw, ch};
+            }
+        }
+        return new int[] {Math.max(0, width), Math.max(0, height)};
+    }
+
+    /**
+     * Formats compact TV GPU/RAM telemetry for {@code PNST} diagnostics, shortening
+     * {@code GL_VERSION} to {@code ES<M>.<N>} and capping the renderer to 36 chars so
+     * payloads stay well under the 1100-byte limit and avoid false PII redactions.
+     */
+    public static String formatTvGpuSummary(String renderer, String glVersion,
+                                            boolean hasPresentationTime, long totalRamMb) {
+        String ren = cleanGpuRenderer(renderer);
+        String es = shortenGlVersion(glVersion);
+        String ramPart = totalRamMb > 0L
+                ? String.format(Locale.ROOT, " %.1fGB", totalRamMb / 1024.0)
+                : "";
+        String out = ren + " (" + es + ", pt=" + (hasPresentationTime ? 1 : 0) + ")" + ramPart;
+        return out.length() > 64 ? out.substring(0, 64).trim() : out;
+    }
+
+    private static String cleanGpuRenderer(String raw) {
+        if (raw == null || raw.isEmpty()) return "unknown";
+        StringBuilder sb = new StringBuilder(raw.length());
+        boolean lastSpace = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c == 0x7F || c == '"' || c == '\\' || Character.isWhitespace(c)) {
+                if (!lastSpace && sb.length() > 0) {
+                    sb.append(' ');
+                    lastSpace = true;
+                }
+            } else {
+                sb.append(c);
+                lastSpace = false;
+            }
+            if (sb.length() >= 36) break;
+        }
+        String s = sb.toString().trim();
+        return s.isEmpty() ? "unknown" : s;
+    }
+
+    private static String shortenGlVersion(String glVersion) {
+        if (glVersion == null || glVersion.isEmpty()) return "ES?";
+        String s = glVersion.trim();
+        int idx = s.toLowerCase(Locale.ROOT).indexOf("opengl es");
+        if (idx < 0) return "ES?";
+        int i = idx + "opengl es".length();
+        while (i < s.length() && (s.charAt(i) == ' ' || s.charAt(i) == '-')) i++;
+        int start = i;
+        while (i < s.length()) {
+            char c = s.charAt(i);
+            if ((c >= '0' && c <= '9') || c == '.') i++;
+            else break;
+        }
+        if (i == start) return "ES?";
+        String ver = s.substring(start, i);
+        if (ver.endsWith(".")) ver = ver.substring(0, ver.length() - 1);
+        return ver.isEmpty() ? "ES?" : "ES" + ver;
     }
 
     /**
@@ -798,6 +1009,9 @@ public final class TvReceiverPolicy {
                     new DecoderHint("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1),
                     new DecoderHint("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1)
             };
+        }
+        if (lower.startsWith("omx.amlogic.") || lower.startsWith("c2.amlogic.")) {
+            return new DecoderHint[] {new DecoderHint("vdec-lowlatency", 1)};
         }
         return new DecoderHint[] {new DecoderHint("vendor.low-latency.enable", 1)};
     }

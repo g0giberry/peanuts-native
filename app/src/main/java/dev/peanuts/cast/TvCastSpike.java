@@ -296,9 +296,17 @@ public final class TvCastSpike {
     /** Performs a blocking {@code PNHE}/{@code PNOK} reachability and version handshake. Call off main thread. */
     public static HandshakeResult handshake(String host, int controlPort, boolean hevc,
                                             long sessionId, long timeoutMs) {
+        return handshake(host, controlPort, hevc, false, sessionId, timeoutMs);
+    }
+
+    /** Performs a blocking {@code PNHE}/{@code PNOK} handshake with optional {@code HELLO_FLAG_AUTO_720P}. */
+    public static HandshakeResult handshake(String host, int controlPort, boolean hevc,
+                                            boolean auto720p, long sessionId, long timeoutMs) {
         int cp = controlPort > 0 ? controlPort : CONTROL_PORT;
         long deadline = SystemClock.elapsedRealtime() + Math.max(500L, timeoutMs);
-        byte[] hello = CastProtocol.encodeHello(CastProtocol.PROTOCOL_VERSION, hevc ? 1 : 0, sessionId);
+        int flags = (hevc ? CastProtocol.HELLO_FLAG_HEVC : 0)
+                | (auto720p ? CastProtocol.HELLO_FLAG_AUTO_720P : 0);
+        byte[] hello = CastProtocol.encodeHello(CastProtocol.PROTOCOL_VERSION, flags, sessionId);
         byte[] rxBuf = new byte[64];
         try (DatagramSocket sock = new DatagramSocket()) {
             try { sock.setTrafficClass(CastProtocol.IP_TOS_AC_VI); } catch (SocketException ignored) {}

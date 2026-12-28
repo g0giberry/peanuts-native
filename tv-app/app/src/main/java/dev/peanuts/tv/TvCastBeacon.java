@@ -35,9 +35,9 @@ final class TvCastBeacon {
     private final int controlPort;
     private final int audioPort;
     private final String codecs;
-    private final int width;
-    private final int height;
-    private final int fps;
+    private volatile int width;
+    private volatile int height;
+    private volatile int fps;
 
     private HandlerThread thread;
     private Handler handler;
@@ -83,6 +83,19 @@ final class TvCastBeacon {
         this.busy = nextBusy;
         if (handler != null) {
             handler.post(this::register);
+        }
+    }
+
+    void updateMode(int w, int h, int f) {
+        if (this.width == w && this.height == h && this.fps == f) return;
+        synchronized (this) {
+            if (this.width == w && this.height == h && this.fps == f) return;
+            this.width = w;
+            this.height = h;
+            this.fps = f;
+            if (handler != null) {
+                handler.post(this::register);
+            }
         }
     }
 

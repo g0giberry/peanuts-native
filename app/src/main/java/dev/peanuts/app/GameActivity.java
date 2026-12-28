@@ -110,6 +110,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     int castTargetControlPort = dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
     int castTargetAudioPort = dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT;
     int castBitrateMbps = 20;
+    private boolean castAuto720p;
+    private boolean lastCastAuto720p;
     private boolean castHevc;
     private boolean castForcedDocked;
     private boolean castAudioOnTv;
@@ -270,7 +272,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         castLaunchBanner = new dev.peanuts.cast.CastLaunchBanner(this, root, panel, new dev.peanuts.cast.CastLaunchBanner.Host() {
             @Override public boolean isCasting() { return GameActivity.this.isCasting(); }
             @Override public void onStartSingle(dev.peanuts.cast.TvCastBrowser.Found tv) {
-                startTvCast(tv.host, tv.txt.videoPort, tv.txt.controlPort, tv.txt.audioPort, tv.txt.name, tv.service, false, dev.peanuts.cast.CastPrefs.bitrateMbps(GameActivity.this));
+                startTvCast(tv.host, tv.txt.videoPort, tv.txt.controlPort, tv.txt.audioPort, tv.txt.name, tv.service, false, dev.peanuts.cast.CastPrefs.bitrateMbps(GameActivity.this), tv.txt.height);
             }
             @Override public void onOpenCastPanel() { InGamePanel.openCast(GameActivity.this, false); }
         });
@@ -282,9 +284,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             int castControlPort = getIntent().getIntExtra("cast_control_port", dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT);
             int castAudioPort = getIntent().getIntExtra("cast_audio_port", dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT);
             String castService = getIntent().getStringExtra("cast_service");
+            boolean castAuto = getIntent().getBooleanExtra("cast_auto_720p", false);
             ui.post(() -> {
                 dev.peanuts.cast.TvCastTxt.Target t = dev.peanuts.cast.TvCastTxt.parseManualTarget(castTarget);
-                if (t != null) startTvCast(t.host, t.port, castControlPort, castAudioPort, castName != null && !castName.isEmpty() ? castName : t.host, castService == null ? "" : castService, hevc, bitrate);
+                if (t != null) startTvCastInternal(t.host, t.port, castControlPort, castAudioPort, castName != null && !castName.isEmpty() ? castName : t.host, castService == null ? "" : castService, hevc, bitrate, 0, castAuto);
             });
         } else if (!dev.peanuts.build.ShaderCapture.active(this) && saved == null) {
             dev.peanuts.cast.CastPrefs.SavedTarget last = dev.peanuts.cast.CastPrefs.lastTarget(this);
@@ -1615,6 +1618,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     sw.putExtra("cast_audio_port", a.castTargetAudioPort);
                     sw.putExtra("cast_bitrate", a.castBitrateMbps);
                     sw.putExtra("cast_service", a.castTargetService);
+                    sw.putExtra("cast_auto_720p", a.castAuto720p);
                     a.stopTvCast(true);
                 }
                 String who = cur.getStringExtra(dev.peanuts.users.WhoPlays.EXTRA);
@@ -2264,6 +2268,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     String castConnectingTarget() { return castConnectingName; }
     String castTargetName() { return castTargetName; }
     String castStatsSummary() { return castStatsSummary; }
+    int castBitrateMbps() { return castBitrateMbps; }
+    boolean isCastAuto720p() { return castAuto720p; }
     dev.peanuts.cast.CastHandheldOverlay.Mode castHandheldMode() {
         return castOverlay != null ? castOverlay.mode() : dev.peanuts.cast.CastHandheldOverlay.Mode.OLED;
     }
@@ -2281,6 +2287,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     void setCastBitrateMbps(int mbps) {
         int br = dev.peanuts.cast.CastPolicy.sanitizeBitrate(mbps);
         castBitrateMbps = br;
+        castAuto720p = false;
+        lastCastAuto720p = false;
         dev.peanuts.cast.CastPrefs.setBitrateMbps(this, br);
         dev.peanuts.cast.TvCastSpike c = tvCast;
         if (c != null) {
@@ -2292,10 +2300,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 int vp = castTargetVideoPort, cp = castTargetControlPort, ap = castTargetAudioPort;
                 boolean hevc = castHevc;
                 stopTvCast(false, false);
-                startTvCast(h, vp, cp, ap, n, s, hevc, br);
+                startTvCast(h, vp, cp, ap, n, s, hevc, br, 0);
             } else {
                 c.setBitrateMbps(br);
-                dev.peanuts.cast.CastPrefs.saveLastTarget(this, castTargetHost, castTargetVideoPort, castTargetControlPort, castTargetAudioPort, castTargetName, castTargetService, br);
+                dev.peanuts.cast.CastPrefs.saveLastTarget(this, castTargetHost, castTargetVideoPort, castTargetControlPort, castTargetAudioPort, castTargetName, castTargetService);
+                notifyCastPanel();
             }
         }
     }
@@ -2669,6 +2678,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         in.handheldSoc = handheldSocSummary();
         in.tvSoc = tv.getOrDefault("tv_soc", "");
         in.tvAbi = tv.getOrDefault("tv_abi", "");
+        in.tvGpu = tv.getOrDefault("tv_gpu", "");
         in.gpuDriver = handheldGpuDriverSummary();
         in.network = "hh=" + handheldNetTransport() + " tv=" + tv.getOrDefault("tv_net", "unknown");
         in.encoder = enc.name;
@@ -2684,6 +2694,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (enc.bitrateMbps > 0) neg.append(enc.bitrateMbps).append("Mbps ");
             neg.append("lat0=").append(enc.latency0);
             if (enc.qtiLowLatency) neg.append(" qtiLL=true");
+            if (c != null ? castAuto720p : lastCastAuto720p) neg.append(" auto720p=1");
         } else {
             int cfgBr = dev.peanuts.cast.CastPrefs.bitrateMbps(this);
             neg.append("cfg=").append(dev.peanuts.cast.CastPolicy.streamWidth(cfgBr))
@@ -2693,6 +2704,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (tv.containsKey("tv_low_latency")) neg.append(" tvLL=").append(tv.get("tv_low_latency"));
         String tvOp = tv.getOrDefault("tv_op_rate", "");
         if (!tvOp.isEmpty()) neg.append(" op=").append(tvOp);
+        if (tv.containsKey("tv_vh")) neg.append(" vh=").append("true".equals(tv.get("tv_vh")) ? "1" : "0");
         String tvDisp = tv.getOrDefault("tv_display", "");
         if (!tvDisp.isEmpty()) neg.append(" disp=").append(tvDisp);
         in.negotiated = neg.toString().trim();
@@ -2793,6 +2805,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     void startTvCast(String host, int videoPort, int controlPort, int audioPort, String displayName, String serviceName, boolean hevc, int bitrateMbps) {
+        startTvCastInternal(host, videoPort, controlPort, audioPort, displayName, serviceName, hevc, bitrateMbps, 0, false);
+    }
+
+    void startTvCast(String host, int videoPort, int controlPort, int audioPort, String displayName, String serviceName, boolean hevc, int bitrateMbps, int tvHeight) {
+        startTvCastInternal(host, videoPort, controlPort, audioPort, displayName, serviceName, hevc, bitrateMbps, tvHeight, false);
+    }
+
+    private void startTvCastInternal(String host, int videoPort, int controlPort, int audioPort, String displayName, String serviceName, boolean hevc, int bitrateMbps, int tvHeight, boolean auto720pOverride) {
         stopTvCast(false);
         if (host == null || host.isEmpty()) return;
         if (castLaunchBanner != null) castLaunchBanner.dismiss();
@@ -2800,7 +2820,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String svc = serviceName == null ? "" : serviceName;
         int cp = controlPort > 0 ? controlPort : dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT;
         int ap = audioPort > 0 ? audioPort : dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT;
-        int br = dev.peanuts.cast.CastPolicy.sanitizeBitrate(bitrateMbps);
+        int reqBr = dev.peanuts.cast.CastPolicy.sanitizeBitrate(bitrateMbps);
+        boolean auto720p = auto720pOverride || dev.peanuts.cast.CastPolicy.shouldAutoCap720p(tvHeight, reqBr);
+        int br = auto720p ? 8 : reqBr;
         int mySeq = ++castConnectSeq;
         long sid = new java.security.SecureRandom().nextLong();
         if (sid == 0L) sid = 1L;
@@ -2812,7 +2834,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         final long sessionId = sid;
         Thread helloThread = new Thread(() -> {
             dev.peanuts.cast.TvCastSpike.HandshakeResult res = dev.peanuts.cast.TvCastSpike.handshake(
-                    host, cp, hevc, sessionId, dev.peanuts.cast.CastProtocol.HANDSHAKE_TIMEOUT_MS);
+                    host, cp, hevc, auto720p, sessionId, dev.peanuts.cast.CastProtocol.HANDSHAKE_TIMEOUT_MS);
             ui.post(() -> {
                 if (mySeq != castConnectSeq || isFinishing()) return;
                 castConnecting = false;
@@ -2835,7 +2857,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     showCastNotice(msg);
                     return;
                 }
-                startTvCastConfirmed(host, videoPort, cp, ap, label, svc, hevc, br, sessionId, res.refreshPeriodNs);
+                startTvCastConfirmed(host, videoPort, cp, ap, label, svc, hevc, br, auto720p, sessionId, res.refreshPeriodNs);
             });
         }, "pn-cast-hello");
         helloThread.setDaemon(true);
@@ -2843,7 +2865,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void startTvCastConfirmed(String host, int videoPort, int controlPort, int audioPort,
-                                      String label, String svc, boolean hevc, int br,
+                                      String label, String svc, boolean hevc, int br, boolean auto720p,
                                       long sessionId, long tvRefreshNs) {
         final dev.peanuts.cast.TvCastSpike[] castRef = new dev.peanuts.cast.TvCastSpike[1];
         int streamW = dev.peanuts.cast.CastPolicy.streamWidth(br);
@@ -2907,10 +2929,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         castTargetService = svc;
         castHevc = hevc;
         castBitrateMbps = br;
+        castAuto720p = auto720p;
+        lastCastAuto720p = auto720p;
         castSessionId = sessionId;
         castFirstFrameSent = false;
         castStatsSummary = "Starting encoder...";
-        dev.peanuts.cast.CastPrefs.saveLastTarget(this, host, videoPort, controlPort, audioPort, label, svc, br);
+        dev.peanuts.cast.CastPrefs.saveLastTarget(this, host, videoPort, controlPort, audioPort, label, svc);
         dev.peanuts.cast.CastPrefs.setSessionActive(this, true);
         if (dev.peanuts.cast.CastPrefs.autoDocked(this)) applyCastAutoDocked(true);
         boolean wantTvAudio = dev.peanuts.cast.CastPolicy.shouldRouteAudioToTv(
@@ -2958,6 +2982,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         castTargetHost = "";
         castTargetService = "";
         castStatsSummary = "";
+        castAuto720p = false;
         castStoppedAt = 0;
         castWasScreenOff = false;
         if (castOverlay != null) {
@@ -3023,7 +3048,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             boolean hevc = castHevc;
             android.util.Log.w(dev.peanuts.cast.TvCastSpike.TAG, "retrying encoder after error: " + detail);
             stopTvCast(false, false);
-            startTvCast(h, vp, cp, ap, n, s, hevc, br);
+            startTvCast(h, vp, cp, ap, n, s, hevc, br, 0);
         } else {
             String errHost = castTargetHost, errLabel = castTargetName;
             int errCp = castTargetControlPort;
@@ -3072,13 +3097,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void autoReconnectRemembered(dev.peanuts.cast.CastPrefs.SavedTarget target) {
         if (isCasting() || isFinishing() || target == null) return;
         if (target.serviceName == null || target.serviceName.isEmpty()) {
-            startTvCast(target.host, target.videoPort, target.controlPort, target.audioPort, target.name, "", false, target.bitrateMbps);
+            startTvCast(target.host, target.videoPort, target.controlPort, target.audioPort, target.name, "", false, target.bitrateMbps, 0);
             return;
         }
         probeForReceiver(target.serviceName, target.host, dev.peanuts.cast.CastPolicy.AUTO_RECONNECT_PROBE_MS, match -> {
             if (isCasting() || isFinishing()) return;
             if (match != null) {
-                startTvCast(match.host, match.txt.videoPort, match.txt.controlPort, match.txt.audioPort, match.txt.name, match.service, false, target.bitrateMbps);
+                startTvCast(match.host, match.txt.videoPort, match.txt.controlPort, match.txt.audioPort, match.txt.name, match.service, false, target.bitrateMbps, match.txt.height);
             } else {
                 dev.peanuts.cast.CastPrefs.setSessionActive(this, false);
                 if (dev.peanuts.cast.CastPrefs.launchPrompt(this) && castLaunchBanner != null) castLaunchBanner.startScan();

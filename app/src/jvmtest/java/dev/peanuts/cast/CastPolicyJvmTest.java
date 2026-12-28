@@ -269,6 +269,14 @@ public final class CastPolicyJvmTest {
             check(g.appliedBps() <= targetBps, "never exceeds target for " + mbps);
         }
 
+        // 720p-class TV auto-cap policy (0.1.5)
+        check(CastPolicy.shouldAutoCap720p(720, 20), "720p TV caps 20 Mbps");
+        check(CastPolicy.shouldAutoCap720p(768, 40), "1366x768 TV caps 40 Mbps");
+        check(!CastPolicy.shouldAutoCap720p(720, 8), "720p TV already at Low");
+        check(!CastPolicy.shouldAutoCap720p(1080, 20), "1080p TV not capped");
+        check(!CastPolicy.shouldAutoCap720p(0, 20), "unknown height 0 not capped");
+        check(!CastPolicy.shouldAutoCap720p(-1, 20), "unknown height -1 not capped");
+
         System.out.println("ok");
     }
 }

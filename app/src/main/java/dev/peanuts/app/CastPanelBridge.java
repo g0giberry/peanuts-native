@@ -43,12 +43,14 @@ final class CastPanelBridge {
                 game.exportCastDiagnostics(host, controlPort, targetName, share);
             }
             @Override public void startCast(String host, int videoPort, int controlPort, int audioPort,
-                                            String displayName, String serviceName, int bitrateMbps) {
-                game.startTvCast(host, videoPort, controlPort, audioPort, displayName, serviceName, false, bitrateMbps);
+                                            String displayName, String serviceName, int bitrateMbps, int tvHeight) {
+                game.startTvCast(host, videoPort, controlPort, audioPort, displayName, serviceName, false, bitrateMbps, tvHeight);
             }
             @Override public void stopCast() { game.stopTvCast(false); }
             @Override public void setHandheldMode(CastHandheldOverlay.Mode mode) { game.setCastHandheldMode(mode); }
             @Override public void requestIdr() { game.requestCastIdr(); }
+            @Override public int activeBitrateMbps() { return game.castBitrateMbps(); }
+            @Override public boolean isAuto720p() { return game.isCastAuto720p(); }
             @Override public void setBitrateMbps(int bitrateMbps) { game.setCastBitrateMbps(bitrateMbps); }
             @Override public void closePanel() { panel.close(); }
             @Override public float textScale() { return PanelLook.textScale(Prefs.panelText(act)); }

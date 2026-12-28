@@ -44,7 +44,13 @@ public final class TvFramePacer {
         }
     }
 
+    private int baseCushionMs;
+    private int maxCushionMs;
+    private int effectiveCushionMs;
     private long cushionNs;
+    private int adaptPrevChurn;
+    private int adaptCleanSecs;
+    private int adaptCooldownSecs;
     private boolean anchored;
     private long lastScheduledVsyncNs;
     private long lastNowNs;
@@ -70,24 +76,34 @@ public final class TvFramePacer {
     private int reanchors;
 
     public TvFramePacer(int cushionMs) {
-        this.cushionNs = clampCushionNs(cushionMs);
+        this.baseCushionMs = clampCushionMs(cushionMs);
+        this.maxCushionMs = computeMaxCushionMs(this.baseCushionMs);
+        this.effectiveCushionMs = this.baseCushionMs;
+        this.cushionNs = this.effectiveCushionMs * 1_000_000L;
     }
 
-    private static long clampCushionNs(int ms) {
-        int clamped = ms < 4 ? 4 : (ms > 40 ? 40 : ms);
-        return clamped * 1_000_000L;
+    private static int clampCushionMs(int ms) {
+        return ms < 4 ? 4 : (ms > 40 ? 40 : ms);
     }
 
-    /** Updates the jitter cushion (clamped to 4..40 ms); resets pacing if changed. */
+    private static int computeMaxCushionMs(int baseMs) {
+        return baseMs <= 10 ? 25 : 30;
+    }
+
+    /** Updates the base jitter cushion (clamped to 4..40 ms); resets pacing if changed or adapted. */
     public synchronized void setCushionMs(int cushionMs) {
-        long clamped = clampCushionNs(cushionMs);
-        if (clamped != this.cushionNs) {
-            this.cushionNs = clamped;
+        int newBase = clampCushionMs(cushionMs);
+        int newMax = computeMaxCushionMs(newBase);
+        if (newBase != baseCushionMs || newMax != maxCushionMs || newBase != effectiveCushionMs) {
+            baseCushionMs = newBase;
+            maxCushionMs = newMax;
+            effectiveCushionMs = newBase;
+            cushionNs = newBase * 1_000_000L;
             reset();
         }
     }
 
-    /** Clears pacing anchor, cadence lock, and margin history for a new stream/decoder epoch. */
+    /** Clears pacing anchor, cadence lock, adaptation, and margin history for a new stream/decoder epoch. */
     public synchronized void reset() {
         anchored = false;
         lastScheduledVsyncNs = 0L;
@@ -101,6 +117,18 @@ public final class TvFramePacer {
         emaMarginNs = 0L;
         emaCooldown = 0;
         lastLeadNs = 0L;
+        resetCadenceAndAdaptation();
+    }
+
+    /** Clears cadence statistics and adaptive cushion without un-anchoring a live stream. */
+    public synchronized void resetCadenceAndAdaptation() {
+        effectiveCushionMs = baseCushionMs;
+        cushionNs = baseCushionMs * 1_000_000L;
+        adaptPrevChurn = 0;
+        adaptCleanSecs = 0;
+        adaptCooldownSecs = 0;
+        winSlips = 0;
+        winDrops = 0;
         ivRingPos = 0;
         ivRingCount = 0;
         lastPresentedTsNs = 0L;
@@ -108,6 +136,53 @@ public final class TvFramePacer {
         cadenceTotalCount = 0L;
         stepChanges = 0;
         reanchors = 0;
+    }
+
+    /**
+     * Adjusts the jitter cushion in 5 ms steps from one 1-second stats window.
+     * Widens on sustained {@code slips + sup} churn; decays only on clean seconds with presented frames.
+     * Returns the cushion delta in ms ({@code +5}, {@code -5}, or {@code 0}).
+     */
+    public synchronized int adaptWindow(int presented, int slips, int sup) {
+        int churn = Math.max(0, slips) + Math.max(0, sup);
+        boolean triggerUp = churn >= 6 || (churn >= 3 && adaptPrevChurn >= 3);
+        adaptPrevChurn = churn;
+        if (triggerUp) {
+            adaptCleanSecs = 0;
+            if (adaptCooldownSecs == 0 && effectiveCushionMs < maxCushionMs) {
+                int prev = effectiveCushionMs;
+                effectiveCushionMs = Math.min(maxCushionMs, effectiveCushionMs + 5);
+                cushionNs = effectiveCushionMs * 1_000_000L;
+                adaptCooldownSecs = 3;
+                return effectiveCushionMs - prev;
+            }
+            if (adaptCooldownSecs > 0) adaptCooldownSecs--;
+            return 0;
+        }
+        if (adaptCooldownSecs > 0) adaptCooldownSecs--;
+        if (churn == 0) {
+            if (presented > 0) {
+                adaptCleanSecs++;
+                if (adaptCleanSecs >= 20 && effectiveCushionMs > baseCushionMs) {
+                    int prev = effectiveCushionMs;
+                    effectiveCushionMs = Math.max(baseCushionMs, effectiveCushionMs - 5);
+                    cushionNs = effectiveCushionMs * 1_000_000L;
+                    adaptCleanSecs = 0;
+                    return effectiveCushionMs - prev;
+                }
+            }
+        } else {
+            adaptCleanSecs = 0;
+        }
+        return 0;
+    }
+
+    public synchronized int effectiveCushionMs() {
+        return effectiveCushionMs;
+    }
+
+    public synchronized int baseCushionMs() {
+        return baseCushionMs;
     }
 
     /**

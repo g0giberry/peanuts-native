@@ -115,7 +115,7 @@ public final class CastPrefs {
 
     /** Persists the last cast target synchronously so state survives {@code Process.killProcess}. */
     public static void saveLastTarget(Context c, String host, int videoPort, int controlPort, int audioPort,
-                                      String name, String serviceName, int bitrateMbps) {
+                                      String name, String serviceName) {
         open(c).edit()
                 .putString(KEY_TARGET_HOST, host == null ? "" : host)
                 .putInt(KEY_TARGET_VIDEO_PORT, videoPort > 0 ? videoPort : TvCastTxt.DEFAULT_VIDEO_PORT)
@@ -123,7 +123,6 @@ public final class CastPrefs {
                 .putInt(KEY_TARGET_AUDIO_PORT, audioPort > 0 ? audioPort : TvCastTxt.DEFAULT_AUDIO_PORT)
                 .putString(KEY_TARGET_NAME, name == null ? "" : name)
                 .putString(KEY_TARGET_SERVICE, serviceName == null ? "" : serviceName)
-                .putInt(KEY_BITRATE, CastPolicy.sanitizeBitrate(bitrateMbps))
                 .commit();
     }
 

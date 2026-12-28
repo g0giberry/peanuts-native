@@ -1765,6 +1765,7 @@ public final class MainActivity extends Activity {
                 intent.putExtra("cast_audio_port", switched.castAudioPort);
                 intent.putExtra("cast_bitrate", switched.castBitrate);
                 intent.putExtra("cast_service", switched.castService);
+                intent.putExtra("cast_auto_720p", switched.castAuto720p);
             }
         }
         // the title ID the list holds for this game. A card whose edition switch is on starts program 1 as a game of its own (Edition.forPlay: another

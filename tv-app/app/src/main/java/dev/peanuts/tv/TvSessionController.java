@@ -38,11 +38,14 @@ import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.peanuts.tv.TvReceiverPolicy.LatencyPreset;
 import dev.peanuts.tv.TvReceiverPolicy.StreamState;
@@ -70,7 +73,7 @@ final class TvSessionController {
         void onVideoLocked();
         void onPausedCountdown(int remainSec, String sender);
         void onHudStats(String hudText);
-        void onPoorQualityHint(String message);
+        void onTopToast(String message);
         void onResetToIdle();
     }
 
@@ -83,7 +86,14 @@ final class TvSessionController {
     });
 
     private volatile LatencyPreset latencyPreset;
+    private final TvReceiverPolicy.AudioBufferTuner audioTuner;
     private final TvFramePacer framePacer;
+    private volatile int beaconW = 1920;
+    private volatile int beaconH = 1080;
+    private volatile int beaconFps = 60;
+    private volatile String tvGpuSummary = "";
+    private final AtomicBoolean gpuProbeStarted = new AtomicBoolean(false);
+    private final AtomicBoolean pendingAuto720pHint = new AtomicBoolean(false);
 
     private volatile Surface surface;
     private volatile boolean running;
@@ -118,6 +128,7 @@ final class TvSessionController {
     private final Object audioLock = new Object();
     private AudioTrack audioTrack;
     private int audioRate;
+    private int audioBufMs;
     private String audioPresetKey = "";
     private boolean audioPlaying;
     private int audioPrefillPkts;
@@ -126,6 +137,8 @@ final class TvSessionController {
     private long audioWrittenFrames;
     private long audioPlayedFrames;
     private int audioLastHead;
+    private int audioUnderrunAccum;
+    private int audioTrackUnderrunBase;
     private int lastAudLoopUnderruns;
     private long lastAudRecoveryMs;
 
@@ -164,6 +177,7 @@ final class TvSessionController {
     private volatile String decoderName = "";
     private volatile boolean decoderHw;
     private volatile boolean decoderLowLatency;
+    private volatile boolean decoderVendorHints;
     private volatile int decoderOpRate;
     private volatile double lastWinFps;
     private volatile double lastWinDecodeMs;
@@ -196,12 +210,15 @@ final class TvSessionController {
         final long audTrims;
         final int audUnderruns;
         final int audPerfMode;
+        final int audBufMs;
+        final int pacerCushionMs;
         final String color;
         final long idrReqs;
 
         LastSessionSnapshot(boolean valid, double fps, double decodeMs, double mbps,
                             long drops, long sup, long slips, int step,
                             long audDrops, long audTrims, int audUnderruns, int audPerfMode,
+                            int audBufMs, int pacerCushionMs,
                             String color, long idrReqs) {
             this.valid = valid;
             this.fps = fps;
@@ -215,13 +232,15 @@ final class TvSessionController {
             this.audTrims = audTrims;
             this.audUnderruns = audUnderruns;
             this.audPerfMode = audPerfMode;
+            this.audBufMs = audBufMs;
+            this.pacerCushionMs = pacerCushionMs;
             this.color = color == null ? "" : color;
             this.idrReqs = idrReqs;
         }
     }
 
     private LastSessionSnapshot lastSessionSnapshot =
-            new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, "", 0L);
+            new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, 64, 10, "", 0L);
 
     // Rolling 120s streaming-health trace & discrete events (retained across resetToIdle for post-session Share)
     private static final int TV_TRACE_MAX = 120;
@@ -234,7 +253,7 @@ final class TvSessionController {
     private final String[] eventRing = new String[TV_EVENT_MAX];
     private int eventPos;
     private int eventCount;
-    private long traceSessionStartMs;
+    private volatile long traceSessionStartMs;
     private boolean traceActiveForSession;
     private TvFramePacer.CadenceSnapshot lastCadenceSnapshot =
             new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
@@ -251,6 +270,7 @@ final class TvSessionController {
     TvSessionController(Context context, LatencyPreset initialPreset, Listener listener) {
         this.app = context.getApplicationContext();
         this.latencyPreset = initialPreset;
+        this.audioTuner = new TvReceiverPolicy.AudioBufferTuner(initialPreset);
         this.framePacer = new TvFramePacer(initialPreset.videoCushionMs);
         this.listener = listener;
     }
@@ -261,11 +281,22 @@ final class TvSessionController {
 
     void setLatencyPreset(LatencyPreset preset) {
         this.latencyPreset = preset;
+        this.audioTuner.setPreset(preset);
         this.framePacer.setCushionMs(preset.videoCushionMs);
     }
 
     void updateDisplaySummary(String summary) {
         this.displayModeSummary = summary == null ? "" : summary;
+    }
+
+    void updateDisplayMode(int width, int height, float refreshHz) {
+        if (width <= 0 || height <= 0) return;
+        int[] mode = TvReceiverPolicy.sanitizeBeaconMode(width, height, refreshHz);
+        beaconW = mode[0];
+        beaconH = mode[1];
+        beaconFps = mode[2];
+        TvCastBeacon b = beacon;
+        if (b != null) b.updateMode(mode[0], mode[1], mode[2]);
     }
 
     void updateVsync(long frameTimeNanos, float refreshHz) {
@@ -283,9 +314,12 @@ final class TvSessionController {
         stop();
         running = true;
         winStartNs = SystemClock.elapsedRealtimeNanos();
-        beacon = new TvCastBeacon(app, DATA_PORT, CONTROL_PORT, AUDIO_PORT, 1920, 1080, 60, "h264",
+        beacon = new TvCastBeacon(app, DATA_PORT, CONTROL_PORT, AUDIO_PORT, beaconW, beaconH, beaconFps, "h264",
                 (active, displayName, serviceName) -> listener.onBeaconState(active, displayName));
         beacon.start();
+        if (gpuProbeStarted.compareAndSet(false, true)) {
+            bgExec.execute(() -> tvGpuSummary = TvGpuProbe.probe(app));
+        }
 
         rxThread = new Thread(this::receiveLoop, "pn-tv-rx");
         rxThread.start();
@@ -375,6 +409,8 @@ final class TvSessionController {
             Log.i(TAG, "resetToIdle (" + reason + ", sender=" + lastSender + ")");
             TvFramePacer.CadenceSnapshot finalCad = framePacer.cadenceSnapshot();
             int finalStep = framePacer.stepVsyncs();
+            int finalAudBufMs = audioTuner.effectiveBufferMs();
+            int finalCushMs = framePacer.effectiveCushionMs();
             synchronized (traceLock) {
                 if (finalCad.samples > 0 || lastCadenceSnapshot.samples == 0) {
                     lastCadenceSnapshot = finalCad;
@@ -384,6 +420,7 @@ final class TvSessionController {
                             true, lastWinFps, lastWinDecodeMs, lastWinMbps,
                             totalDrops, totalSuperseded, totalSlips, finalStep,
                             totalAudDrops, totalAudTrims, lastAudUnderruns, lastAudPerfMode,
+                            finalAudBufMs, finalCushMs,
                             decoderColorSummary, totalIdrReqs);
                 }
                 traceActiveForSession = false;
@@ -396,6 +433,7 @@ final class TvSessionController {
             }
             sessionEpoch++;
             audioSessionEpoch++;
+            pendingAuto720pHint.set(false);
             streamState = StreamState.IDLE;
             activeSessionId = 0L;
             lastSenderAddr = null;
@@ -408,6 +446,11 @@ final class TvSessionController {
             releaseWifiLock();
             if (beacon != null) beacon.setBusy(false);
             stopAudioTrack();
+            synchronized (audioLock) {
+                audioUnderrunAccum = 0;
+                audioTrackUnderrunBase = 0;
+            }
+            audioTuner.resetForSession();
             stopDecoder();
             framePacer.reset();
             lastSentRefreshNs = 0L;
@@ -519,12 +562,20 @@ final class TvSessionController {
             } else {
                 status = TvReceiverPolicy.HELLO_STATUS_OK;
                 if (!probeOnly) {
+                    boolean sessionSwitch = activeSessionId != 0L
+                            && activeSessionId != hello.sessionId
+                            && streamState != StreamState.IDLE;
                     lastDisconnectMs = 0L;
                     lastDisconnectedSender = null;
+                    pendingAuto720pHint.set((hello.flags & TvReceiverPolicy.HELLO_FLAG_AUTO_720P) != 0);
                     if (activeSessionId != hello.sessionId) {
                         audioSessionEpoch++;
                     }
-                    beginTraceSession("pnhe");
+                    if (sessionSwitch) {
+                        resetSessionTelemetry("pnhe_session_switch");
+                    } else {
+                        beginTraceSession("pnhe");
+                    }
                     activeSessionId = hello.sessionId;
                     lastSenderAddr = from;
                     lastSender = from.getHostAddress();
@@ -532,7 +583,8 @@ final class TvSessionController {
                     acquireWifiLock();
                     if (beacon != null) beacon.setBusy(true);
                     Log.i(TAG, "PNHE accepted sid=" + Long.toHexString(hello.sessionId)
-                            + " from " + from.getHostAddress());
+                            + " from " + from.getHostAddress()
+                            + (sessionSwitch ? " (session-switch)" : ""));
                 }
             }
         }
@@ -610,7 +662,61 @@ final class TvSessionController {
             totalIdrReqs = 0L;
             qualityMonitor.reset();
             lastCadenceSnapshot = new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
-            lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, "", 0L);
+            lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, 64, 10, "", 0L);
+        }
+        recordTraceEvent("session_start", trigger);
+    }
+
+    private void resetSessionTelemetry(String trigger) {
+        synchronized (reportLock) {
+            synchronized (statsLock) {
+                submitTimesNs.clear();
+                winStartNs = SystemClock.elapsedRealtimeNanos();
+                winPresented = 0;
+                winSuperseded = 0;
+                winBytes = 0;
+                winDrops = 0;
+                winDecodeSumNs = 0;
+                winDecodeMinNs = Long.MAX_VALUE;
+                winDecodeMaxNs = 0;
+                winAudPkts = 0;
+                winAudBytes = 0;
+                winAudDrops = 0;
+            }
+            synchronized (audioLock) {
+                audioUnderrunAccum = 0;
+                audioTrackUnderrunBase = audioTrack != null ? safeUnderrunCount(audioTrack) : 0;
+            }
+            audioTuner.resetForSession();
+            framePacer.resetCadenceAndAdaptation();
+            lastWinFps = 0.0;
+            lastWinDecodeMs = 0.0;
+            lastWinMbps = 0.0;
+            totalDrops = 0L;
+            totalSuperseded = 0L;
+            totalSlips = 0L;
+            totalAudDrops = 0L;
+            totalAudTrims = 0L;
+            totalAudTrimEvents = 0L;
+            totalIdrReqs = 0L;
+            lastAudUnderruns = 0;
+            prevReportedStep = -1;
+            prevReportedUnderruns = 0;
+            prevReportedIdrReqs = 0L;
+            qualityMonitor.reset();
+            synchronized (traceLock) {
+                traceActiveForSession = true;
+                traceSessionStartMs = SystemClock.elapsedRealtime();
+                tracePos = 0;
+                traceCount = 0;
+                eventPos = 0;
+                eventCount = 0;
+                lastCadenceSnapshot = new TvFramePacer.CadenceSnapshot(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+                lastSessionSnapshot = new LastSessionSnapshot(false, 0.0, 0.0, 0.0, 0L, 0L, 0L, 1, 0L, 0L, 0, -1, 64, 10, "", 0L);
+            }
+            synchronized (traceSnapLock) {
+                tracePages = null;
+            }
         }
         recordTraceEvent("session_start", trigger);
     }
@@ -720,6 +826,8 @@ final class TvSessionController {
         long outAudTrims = Math.max(0L, useSnap ? snap.audTrims : totalAudTrims);
         int outAudUnder = Math.max(0, useSnap ? snap.audUnderruns : lastAudUnderruns);
         int outAudPerf = useSnap ? snap.audPerfMode : lastAudPerfMode;
+        int outAudBufMs = useSnap ? snap.audBufMs : audioTuner.effectiveBufferMs();
+        int outCushMs = useSnap ? snap.pacerCushionMs : framePacer.effectiveCushionMs();
         String outColor = useSnap ? snap.color : decoderColorSummary;
         long outIdrReqs = Math.max(0L, useSnap ? snap.idrReqs : totalIdrReqs);
 
@@ -728,9 +836,10 @@ final class TvSessionController {
                         cad.onCadencePct, cad.p95Ms, Math.max(0, cad.reanchors))
                 : "";
         String tvPacer = String.format(Locale.ROOT,
-                "state=%s preset=%s step=%d sup=%d slip=%d mbps=%.1f idr=%d%s",
+                "state=%s preset=%s cush=%dms step=%d sup=%d slip=%d mbps=%.1f idr=%d%s",
                 stateStr,
                 latencyPreset.key,
+                outCushMs,
                 outStep,
                 outSup,
                 outSlips,
@@ -738,6 +847,7 @@ final class TvSessionController {
                 outIdrReqs,
                 cadPart);
         String tvAudio = "perf=" + outAudPerf
+                + " buf=" + outAudBufMs
                 + " adrop=" + outAudDrops
                 + " atrim=" + outAudTrims
                 + " under=" + outAudUnder;
@@ -747,12 +857,14 @@ final class TvSessionController {
         sb.append("\"protocol_v\":").append(BuildConfig.PROTOCOL_VERSION).append(',');
         appendJsonStr(sb, "tv_soc", resolveTvSoc(), true);
         appendJsonStr(sb, "tv_abi", resolvePrimaryAbi(), true);
+        appendJsonStr(sb, "tv_gpu", tvGpuSummary, true);
         appendJsonStr(sb, "tv_net", resolveNetTransport(app), true);
         appendJsonStr(sb, "tv_display", displayModeSummary, true);
         appendJsonStr(sb, "decoder", decName, true);
         sb.append("\"decoder_hw\":").append(decHw ? "true" : "false").append(',');
         sb.append("\"tv_low_latency\":").append(decoderLowLatency ? "true" : "false").append(',');
         sb.append("\"tv_op_rate\":").append(decoderOpRate).append(',');
+        sb.append("\"tv_vh\":").append(decoderVendorHints ? "true" : "false").append(',');
         appendJsonStr(sb, "tv_color", outColor, true);
         sb.append("\"tv_fps\":").append(String.format(Locale.ROOT, "%.1f", outFps)).append(',');
         sb.append("\"decode_ms\":").append(String.format(Locale.ROOT, "%.2f", outDecMs)).append(',');
@@ -956,6 +1068,7 @@ final class TvSessionController {
             boolean hasLastSeq = false;
             int lastSeq = 0;
             int prevAudEpoch = audioSessionEpoch;
+            List<String[]> pendingEvents = new ArrayList<>(4);
 
             while (running) {
                 int timeoutMs = inRecovery ? (int) TvReceiverPolicy.AUDIO_BURST_SETTLE_MS : 50;
@@ -1039,16 +1152,22 @@ final class TvSessionController {
                 }
 
                 LatencyPreset preset = latencyPreset;
-                int targetPrefill = Math.min(RECOV_CAP, Math.max(1, preset.prefillPkts));
+                int effBufMs = audioTuner.effectiveBufferMs();
+                int targetPrefill = Math.min(RECOV_CAP, Math.max(1, audioTuner.effectivePrefillPkts()));
                 int pktsWrote = 0;
                 long bytesWrote = 0L;
                 int pktsDropped = 0;
+                while (recovCount > targetPrefill) {
+                    recovHead = (recovHead + 1) % RECOV_CAP;
+                    recovCount--;
+                    trimmed++;
+                }
 
                 if (validCount == 0) {
                     if (inRecovery && TvReceiverPolicy.shouldCommitAudioRecovery(
                             recovCount, targetPrefill, ready == 0, nowMs - recovStartMs)) {
                         int[] res = commitAudioRecovery(recovBuf, recovLens, recovRates,
-                                recovHead, recovCount, targetPrefill, preset, nowMs);
+                                recovHead, recovCount, RECOV_CAP, preset, nowMs, pendingEvents);
                         pktsWrote += res[0];
                         bytesWrote += res[1];
                         pktsDropped += res[2];
@@ -1088,6 +1207,8 @@ final class TvSessionController {
                         long gapMs = lastAudioPktMs > 0L ? (nowMs - lastAudioPktMs) : 0L;
                         synchronized (audioLock) {
                             boolean playing = audioTrack != null && audioPlaying;
+                            boolean trackNeedsRebuild = audioTrack != null
+                                    && (audioBufMs != effBufMs || !preset.key.equals(audioPresetKey));
                             int underrunDelta = 0;
                             if (audioTrack != null) {
                                 try {
@@ -1103,8 +1224,8 @@ final class TvSessionController {
                                     }
                                 } catch (RuntimeException ignored) {}
                             }
-                            needRecovery = TvReceiverPolicy.shouldEnterAudioRecovery(
-                                    playing, gapMs, preset.bufferMs, validCount, targetPrefill, underrunDelta);
+                            needRecovery = trackNeedsRebuild || TvReceiverPolicy.shouldEnterAudioRecovery(
+                                    playing, gapMs, effBufMs, validCount, targetPrefill, underrunDelta);
                             if (!needRecovery && underrunDelta > 0) {
                                 audioFadeInNeeded = true;
                             } else if (needRecovery && playing) {
@@ -1135,12 +1256,12 @@ final class TvSessionController {
                         for (int i = 0; i < validCount; i++) {
                             int idx = validIdx[i];
                             int slot;
-                            if (recovCount < targetPrefill) {
-                                slot = (recovHead + recovCount) % targetPrefill;
+                            if (recovCount < RECOV_CAP) {
+                                slot = (recovHead + recovCount) % RECOV_CAP;
                                 recovCount++;
                             } else {
                                 slot = recovHead;
-                                recovHead = (recovHead + 1) % targetPrefill;
+                                recovHead = (recovHead + 1) % RECOV_CAP;
                                 trimmed++;
                             }
                             int pcmBytes = batchLens[idx];
@@ -1148,10 +1269,15 @@ final class TvSessionController {
                             recovLens[slot] = pcmBytes;
                             recovRates[slot] = batchRates[idx];
                         }
+                        while (recovCount > targetPrefill) {
+                            recovHead = (recovHead + 1) % RECOV_CAP;
+                            recovCount--;
+                            trimmed++;
+                        }
                         if (TvReceiverPolicy.shouldCommitAudioRecovery(
                                 recovCount, targetPrefill, ready == 0, nowMs - recovStartMs)) {
                             int[] res = commitAudioRecovery(recovBuf, recovLens, recovRates,
-                                    recovHead, recovCount, targetPrefill, preset, nowMs);
+                                    recovHead, recovCount, RECOV_CAP, preset, nowMs, pendingEvents);
                             pktsWrote += res[0];
                             bytesWrote += res[1];
                             pktsDropped += res[2];
@@ -1162,12 +1288,12 @@ final class TvSessionController {
                     } else {
                         synchronized (audioLock) {
                             int lastRate = batchRates[validIdx[0]];
-                            AudioTrack at = ensureAudioTrackLocked(lastRate, preset);
+                            AudioTrack at = ensureAudioTrackLocked(lastRate, preset, pendingEvents);
                             if (at != null) {
                                 updateAudioHeadLocked(at);
                                 int capFrames = 0;
                                 try { capFrames = at.getBufferSizeInFrames(); } catch (RuntimeException ignored) {}
-                                if (capFrames <= 0) capFrames = (lastRate * preset.bufferMs) / 1000;
+                                if (capFrames <= 0) capFrames = (lastRate * effBufMs) / 1000;
                                 int highWatermark = Math.max(targetPrefill * PKT_FRAMES, capFrames - PKT_FRAMES);
                                 long queuedFrames = Math.max(0L, audioWrittenFrames - audioPlayedFrames);
                                 int availPkts = (int) Math.max(0L, (highWatermark - queuedFrames) / PKT_FRAMES);
@@ -1179,8 +1305,8 @@ final class TvSessionController {
                                 for (int i = start; i < validCount; i++) {
                                     int idx = validIdx[i];
                                     int rate = batchRates[idx];
-                                    if (rate != audioRate || !preset.key.equals(audioPresetKey)) {
-                                        at = ensureAudioTrackLocked(rate, preset);
+                                    if (rate != audioRate || audioBufMs != effBufMs || !preset.key.equals(audioPresetKey)) {
+                                        at = ensureAudioTrackLocked(rate, preset, pendingEvents);
                                         if (at == null) break;
                                     }
                                     int pcmBytes = batchLens[idx];
@@ -1219,6 +1345,13 @@ final class TvSessionController {
                 }
 
                 // Update statsLock and traceLock strictly OUTSIDE audioLock.
+                if (!pendingEvents.isEmpty()) {
+                    for (int i = 0; i < pendingEvents.size(); i++) {
+                        String[] ev = pendingEvents.get(i);
+                        recordTraceEvent(ev[0], ev[1]);
+                    }
+                    pendingEvents.clear();
+                }
                 if (pktsWrote > 0 || pktsDropped > 0) {
                     synchronized (statsLock) {
                         winAudPkts += pktsWrote;
@@ -1252,14 +1385,14 @@ final class TvSessionController {
 
     private int[] commitAudioRecovery(byte[][] recovBuf, int[] recovLens, int[] recovRates,
                                       int recovHead, int recovCount, int recovCap,
-                                      LatencyPreset preset, long nowMs) {
+                                      LatencyPreset preset, long nowMs, List<String[]> pendingEvents) {
         int pktsWrote = 0;
         int bytesWrote = 0;
         int pktsDropped = 0;
         if (recovCount <= 0) return new int[] {0, 0, 0};
         synchronized (audioLock) {
             int firstRate = recovRates[recovHead];
-            AudioTrack at = ensureAudioTrackLocked(firstRate, preset);
+            AudioTrack at = ensureAudioTrackLocked(firstRate, preset, pendingEvents);
             if (at == null) return new int[] {0, 0, 0};
             if (audioPlaying) {
                 try {
@@ -1327,45 +1460,77 @@ final class TvSessionController {
         } catch (RuntimeException ignored) {}
     }
 
-    private AudioTrack ensureAudioTrackLocked(int rate, LatencyPreset preset) {
-        if (audioTrack != null && audioRate == rate && preset.key.equals(audioPresetKey)) {
+    private static int safeUnderrunCount(AudioTrack at) {
+        if (at == null) return 0;
+        try { return at.getUnderrunCount(); } catch (RuntimeException ignored) { return 0; }
+    }
+
+    private int readAudioUnderrunsLocked() {
+        return audioUnderrunAccum
+                + (audioTrack != null ? Math.max(0, safeUnderrunCount(audioTrack) - audioTrackUnderrunBase) : 0);
+    }
+
+    private AudioTrack buildAudioTrack(int rate, int targetBufBytes) {
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(rate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build();
+        return new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(fmt)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(targetBufBytes)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build();
+    }
+
+    private AudioTrack ensureAudioTrackLocked(int rate, LatencyPreset preset, List<String[]> pendingEvents) {
+        int effBufMs = audioTuner.effectiveBufferMs();
+        if (audioTrack != null && audioRate == rate && audioBufMs == effBufMs && preset.key.equals(audioPresetKey)) {
             return audioTrack;
         }
         releaseAudioTrackLocked();
         try {
             int minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            int targetBuf = Math.max(minBuf, (rate * 4 * preset.bufferMs) / 1000);
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
-            AudioFormat fmt = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build();
-            AudioTrack at = new AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(fmt)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(targetBuf)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                    .build();
+            int rawBuf = Math.max(minBuf, (rate * 4 * effBufMs) / 1000);
+            int targetBuf = (rawBuf + 3) & ~3;
+            AudioTrack at = buildAudioTrack(rate, targetBuf);
+            int perf = at.getPerformanceMode();
+            if (audioTuner.onTrackPerformanceMode(perf)) {
+                int nextBufMs = audioTuner.effectiveBufferMs();
+                int nextRaw = Math.max(minBuf, (rate * 4 * nextBufMs) / 1000);
+                int nextTargetBuf = (nextRaw + 3) & ~3;
+                if (nextTargetBuf > targetBuf) {
+                    try { at.release(); } catch (RuntimeException ignored) {}
+                    at = buildAudioTrack(rate, nextTargetBuf);
+                    targetBuf = nextTargetBuf;
+                    effBufMs = nextBufMs;
+                    perf = at.getPerformanceMode();
+                }
+                pendingEvents.add(new String[] {"audio_adapt", "buf=" + effBufMs + "ms reason=perf0"});
+            }
             audioTrack = at;
             audioRate = rate;
+            audioBufMs = effBufMs;
             audioPresetKey = preset.key;
+            audioTrackUnderrunBase = 0;
             audioPlaying = false;
             audioPrefillPkts = 0;
             audioFadeInNeeded = true;
-            lastAudPerfMode = at.getPerformanceMode();
-            recordTraceEvent("audio_start", rate + "Hz " + preset.key + " buf=" + targetBuf + "B");
-            Log.i(TAG, "AudioTrack ready (" + preset.label + ", prefill " + (preset.prefillPkts * 5) + "ms): "
+            lastAudPerfMode = perf;
+            pendingEvents.add(new String[] {"audio_start", rate + "Hz " + preset.key + " buf=" + targetBuf + "B perf=" + perf});
+            Log.i(TAG, "AudioTrack ready (" + preset.label + ", prefill " + (audioTuner.effectivePrefillPkts() * 5) + "ms): "
                     + rate + "Hz stereo, buf=" + targetBuf + "B (" + (targetBuf * 1000 / (rate * 4))
-                    + "ms), perf=" + at.getPerformanceMode());
+                    + "ms), perf=" + perf);
             return at;
         } catch (RuntimeException e) {
             lastError = "AudioTrack init failed";
-            recordTraceEvent("error", lastError);
+            pendingEvents.add(new String[] {"error", lastError});
             Log.e(TAG, "AudioTrack init failed: " + e.getMessage(), e);
             return null;
         }
@@ -1379,8 +1544,13 @@ final class TvSessionController {
 
     private void releaseAudioTrackLocked() {
         AudioTrack at = audioTrack;
+        if (at != null) {
+            audioUnderrunAccum += Math.max(0, safeUnderrunCount(at) - audioTrackUnderrunBase);
+        }
+        audioTrackUnderrunBase = 0;
         audioTrack = null;
         audioRate = 0;
+        audioBufMs = 0;
         audioPresetKey = "";
         audioPlaying = false;
         audioPrefillPkts = 0;
@@ -1651,9 +1821,13 @@ final class TvSessionController {
                     if (opRate > 0) {
                         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, opRate);
                     }
+                    int appliedHints = 0;
                     if (useVendorHints) {
                         for (TvReceiverPolicy.DecoderHint hint : TvReceiverPolicy.vendorLowLatencyHints(mcName)) {
-                            try { fmt.setInteger(hint.key, hint.value); } catch (RuntimeException ignored) {}
+                            try {
+                                fmt.setInteger(hint.key, hint.value);
+                                appliedHints++;
+                            } catch (RuntimeException ignored) {}
                         }
                     }
                     mc.configure(fmt, s, null, 0);
@@ -1671,6 +1845,7 @@ final class TvSessionController {
                         } catch (RuntimeException ignored) {}
                     }
                     decoderLowLatency = llSupported;
+                    decoderVendorHints = appliedHints > 0;
                     decoderOpRate = opRate;
                     lastError = "";
                     MediaFormat outFmt = mc.getOutputFormat();
@@ -1681,7 +1856,7 @@ final class TvSessionController {
                     recordTraceEvent("decoder_start", mcName + " hw=" + decoderHw + " op=" + opRate);
                     Log.i(TAG, "decoder started: " + mcName + " mime=" + mime
                             + " hw=" + decoderHw + " opRate=" + opRate
-                            + " vendorHints=" + useVendorHints + " outFmt=" + outFmt);
+                            + " vendorHints=" + decoderVendorHints + " outFmt=" + outFmt);
                     drainThread = new Thread(() -> drainLoop(myEpoch), "pn-tv-drain");
                     drainThread.start();
                     return true;
@@ -1755,6 +1930,10 @@ final class TvSessionController {
                         if (!presentedInEpoch && myEpoch == sessionEpoch) {
                             presentedInEpoch = true;
                             listener.onVideoLocked();
+                            if (pendingAuto720pHint.getAndSet(false)) {
+                                recordTraceEvent("auto_720p", "started at Low (720p) for TV display");
+                                listener.onTopToast("720p TV detected: started at Low (720p). Change in Cast menu anytime.");
+                            }
                         }
                         synchronized (statsLock) {
                             winPresented++;
@@ -1763,12 +1942,19 @@ final class TvSessionController {
                     maybeReportStats();
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat outFmt = mc.getOutputFormat();
-                    videoW = outFmt.getInteger(MediaFormat.KEY_WIDTH);
-                    videoH = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
+                    int rawW = outFmt.containsKey(MediaFormat.KEY_WIDTH) ? outFmt.getInteger(MediaFormat.KEY_WIDTH) : videoW;
+                    int rawH = outFmt.containsKey(MediaFormat.KEY_HEIGHT) ? outFmt.getInteger(MediaFormat.KEY_HEIGHT) : videoH;
+                    int cl = outFmt.containsKey("crop-left") ? outFmt.getInteger("crop-left") : -1;
+                    int cr = outFmt.containsKey("crop-right") ? outFmt.getInteger("crop-right") : -1;
+                    int ct = outFmt.containsKey("crop-top") ? outFmt.getInteger("crop-top") : -1;
+                    int cb = outFmt.containsKey("crop-bottom") ? outFmt.getInteger("crop-bottom") : -1;
+                    int[] resolved = TvReceiverPolicy.resolveOutputSize(rawW, rawH, cl, cr, ct, cb);
+                    videoW = resolved[0];
+                    videoH = resolved[1];
                     String color = formatColorSummary(outFmt);
                     if (!color.isEmpty()) decoderColorSummary = color;
                     recordTraceEvent("format_change", videoW + "x" + videoH + " " + color);
-                    Log.i(TAG, "output format: " + videoW + "x" + videoH + " " + outFmt);
+                    Log.i(TAG, "output format: " + videoW + "x" + videoH + " (raw " + rawW + "x" + rawH + ") " + outFmt);
                 }
             } catch (RuntimeException e) {
                 if (running && myEpoch == sessionEpoch) Log.w(TAG, "drainLoop error: " + e.getMessage());
@@ -1800,16 +1986,17 @@ final class TvSessionController {
     private void maybeReportStatsLocked() {
         double secs, fps, mbps, avgDecMs, minDecMs, maxDecMs, audMbps;
         long drops, audPkts, audDrops;
-        int sup;
+        int sup, presented;
         synchronized (statsLock) {
             long nowNs = SystemClock.elapsedRealtimeNanos();
             long elapsed = nowNs - winStartNs;
             if (elapsed < 1_000_000_000L) return;
 
             secs = elapsed / 1e9;
-            fps = winPresented / secs;
+            presented = winPresented;
+            fps = presented / secs;
             mbps = (winBytes * 8.0) / 1e6 / secs;
-            int decSamples = winPresented + winSuperseded;
+            int decSamples = presented + winSuperseded;
             avgDecMs = decSamples > 0 ? (winDecodeSumNs / (double) decSamples) / 1e6 : 0.0;
             minDecMs = winDecodeMinNs == Long.MAX_VALUE ? 0.0 : winDecodeMinNs / 1e6;
             maxDecMs = winDecodeMaxNs / 1e6;
@@ -1834,8 +2021,9 @@ final class TvSessionController {
 
         int audUnder;
         synchronized (audioLock) {
-            audUnder = audioTrack != null ? audioTrack.getUnderrunCount() : 0;
+            audUnder = readAudioUnderrunsLocked();
         }
+        long nowMs = SystemClock.elapsedRealtime();
         int slips = framePacer.drainSlips();
         int step = framePacer.stepVsyncs();
         double leadMs = framePacer.lastLeadNs() / 1e6;
@@ -1861,21 +2049,38 @@ final class TvSessionController {
         long idrDelta = Math.max(0L, idrNow - prevReportedIdrReqs);
         prevReportedIdrReqs = idrNow;
 
-        String triggerDetail = qualityMonitor.recordSecond(
-                SystemClock.elapsedRealtime(), traceSessionStartMs, drops, idrDelta, audUnderDelta);
-        if (triggerDetail != null) {
-            recordTraceEvent("poor_quality", triggerDetail);
-            listener.onPoorQualityHint(TvReceiverPolicy.poorQualityHint(latencyPreset));
+        int prevAudBuf = audioTuner.effectiveBufferMs();
+        if (audioTuner.recordSecond(nowMs, traceSessionStartMs, audUnderDelta)) {
+            recordTraceEvent("audio_adapt", "buf=" + prevAudBuf + "->" + audioTuner.effectiveBufferMs() + "ms reason=underruns");
+        }
+        int cushDelta = framePacer.adaptWindow(presented, slips, sup);
+        if (cushDelta != 0) {
+            int effCush = framePacer.effectiveCushionMs();
+            recordTraceEvent("pacer_adapt", "cush=" + (effCush - cushDelta) + "->" + effCush + "ms");
         }
 
+        String triggerDetail = qualityMonitor.recordSecond(
+                nowMs, traceSessionStartMs, drops, idrDelta, audUnderDelta);
+        if (triggerDetail != null) {
+            recordTraceEvent("poor_quality", triggerDetail);
+            listener.onTopToast(TvReceiverPolicy.poorQualityHint(latencyPreset));
+        }
+
+        String adaptTag = "";
+        if (framePacer.effectiveCushionMs() > framePacer.baseCushionMs()) {
+            adaptTag += "  |  cush " + framePacer.effectiveCushionMs() + "ms";
+        }
+        if (audioTuner.isAdapted()) {
+            adaptTag += "  |  buf " + audioTuner.effectiveBufferMs() + "ms";
+        }
         String line = String.format(Locale.ROOT,
-                "Peanuts TV  %dx%d  |  %.1f fps (%dx)  |  dec %.1f ms (%.1f-%.1f)  |  sup %d  |  slip %d  |  lead %.1f ms  |  drops %d  |  %.1f Mbps\nAudio: %.2f Mbps (%d pkt/s, drop %d, under %d)  |  %s -> %s:%d\nOK: hide HUD  |  Menu / Down: settings  |  Back x2: disconnect",
-                videoW, videoH, fps, step, avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, drops, mbps,
+                "Peanuts TV  %dx%d  |  %.1f fps (%dx)  |  dec %.1f ms (%.1f-%.1f)  |  sup %d  |  slip %d  |  lead %.1f ms  |  drops %d  |  %.1f Mbps%s\nAudio: %.2f Mbps (%d pkt/s, drop %d, under %d)  |  %s -> %s:%d\nOK: hide HUD  |  Menu / Down: settings  |  Back x2: disconnect",
+                videoW, videoH, fps, step, avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, drops, mbps, adaptTag,
                 audMbps, Math.round(audPkts / secs), audDrops, audUnder, lastSender, localIpv4(), DATA_PORT);
         Log.i(TAG, String.format(Locale.ROOT,
-                "stats %dx%d fps=%.1f step=%d dec=%.2fms (%.2f-%.2f) sup=%d slip=%d lead=%.1fms mbps=%.2f drops=%d aud=%.2fMbps pkts=%d adrop=%d under=%d from=%s",
-                videoW, videoH, fps, step, avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, mbps, drops,
-                audMbps, audPkts, audDrops, audUnder, lastSender));
+                "stats %dx%d fps=%.1f step=%d cush=%dms dec=%.2fms (%.2f-%.2f) sup=%d slip=%d lead=%.1fms mbps=%.2f drops=%d aud=%.2fMbps buf=%dms pkts=%d adrop=%d under=%d from=%s",
+                videoW, videoH, fps, step, framePacer.effectiveCushionMs(), avgDecMs, minDecMs, maxDecMs, sup, slips, leadMs, mbps, drops,
+                audMbps, audioTuner.effectiveBufferMs(), audPkts, audDrops, audUnder, lastSender));
         listener.onHudStats(line);
     }
 

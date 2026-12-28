@@ -15,10 +15,10 @@ Peanuts TV Cast is designed to be zero-config by default. Everything the handhel
 
 ## What it does
 
-- Streams up to 1080p at 60 fps (`Low` uses 720p VBR for 2.4 GHz or weak Wi-Fi) directly from Vulkan into the handheld hardware H.264 encoder (preferring High profile and VBR with zero B-frames, falling back cleanly to Main/Constrained Baseline and CBR) with zero CPU readback and no screen capture permission prompt.
+- Streams up to 1080p at 60 fps (`Low` uses 720p VBR for 2.4 GHz or weak Wi-Fi; 720p-class TVs auto-start at `Low` for that session with a TV toast without changing your saved quality preference, and you can override it anytime with the **Stream quality** slider) directly from Vulkan into the handheld hardware H.264 encoder (preferring High profile and VBR with zero B-frames, falling back cleanly to Main/Constrained Baseline and CBR) with zero CPU readback and no screen capture permission prompt.
 - Syncs the game automatically to the TV or projector's native refresh rate (`PNRF`, within ±2%) so 4K `59.94 Hz` displays stay locked with zero HDMI mode-switch blackout.
-- Aligns decoded frames to TV VSYNC with a compact jitter cushion (`TvFramePacer`: 10 ms `Low Latency` / 20 ms `Wi-Fi Smooth`) and drops corrupted P-frames until the next keyframe (`waitingForIdr`) to prevent smearing after packet loss.
-- Streams uncompressed 48 kHz stereo PCM16 audio over UDP in 5 ms chunks and automatically mutes the handheld speakers while casting.
+- Aligns decoded frames to TV VSYNC with an adaptive jitter cushion (`TvFramePacer`: starts at 10 ms `Low Latency` / 20 ms `Wi-Fi Smooth` and quietly widens on jittery Wi-Fi) and drops corrupted P-frames until the next keyframe (`waitingForIdr`) to prevent smearing after packet loss.
+- Streams uncompressed 48 kHz stereo PCM16 audio over UDP in 5 ms chunks (quietly widening the TV audio buffer from `64 ms` to `96/128 ms` on boxes without FastMixer or during sustained underruns) and automatically mutes the handheld speakers while casting.
 - Leaves the handheld screen independent while casting so you can switch between a full-screen companion display, on-screen touch controls, or a **Blackout** battery-saver mode (dimming both OLED and LCD panels to minimum backlight).
 - Defaults the TV receiver to **TV Native** display mode (with an optional `1080p 60 Hz` override in TV app Settings).
 

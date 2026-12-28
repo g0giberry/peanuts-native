@@ -290,6 +290,27 @@ public final class CastPoorNetworkJvmTest {
         check(!TvReceiverPolicy.isStaleAudioSeq(false, 40, 0), "epoch-cleared quick switch accepted");
     }
 
+    private static void testHotspotAdaptationAndRecovery() {
+        TvReceiverPolicy.AudioBufferTuner aud = new TvReceiverPolicy.AudioBufferTuner(LatencyPreset.LOW_LATENCY);
+        TvFramePacer pacer = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long start = 1_000L;
+        // Realtek perf=0 jumps audio buffer 64 -> 96 ms immediately.
+        check(aud.onTrackPerformanceMode(0), "hotspot perf=0 lifts audio to 96ms");
+        eq(aud.effectiveBufferMs(), 96, "audio at 96ms");
+        // Persistent hotspot underruns step audio 96 -> 128 ms and pacer churn widens 10 -> 25 ms.
+        int audSteps = 0;
+        for (int s = 6; s <= 25; s++) {
+            if (aud.recordSecond(start + s * 1_000L, start, 3)) audSteps++;
+            pacer.adaptWindow(60, 2, 2); // churn=4 consecutive -> widens
+        }
+        check(audSteps >= 1, "audio stepped up on hotspot underruns");
+        eq(aud.effectiveBufferMs(), 128, "audio reached 128ms");
+        eq(pacer.effectiveCushionMs(), 25, "pacer widened to 25ms cap");
+        // Once hotspot jitter clears (60 clean seconds at 60 fps), pacer decays back to 10 ms.
+        for (int s = 0; s < 60; s++) pacer.adaptWindow(60, 0, 0);
+        eq(pacer.effectiveCushionMs(), 10, "pacer decayed back to 10ms");
+    }
+
     public static void main(String[] args) {
         testDelayedDuplicateImmunity();
         testHotelWifiStormAndFreezeAlerting();
@@ -297,6 +318,7 @@ public final class CastPoorNetworkJvmTest {
         testStartupGraceImmunity();
         testHealthyJitterWifi();
         testMultiWakeupAudioBurstRecovery();
+        testHotspotAdaptationAndRecovery();
         System.out.println("ok");
     }
 }

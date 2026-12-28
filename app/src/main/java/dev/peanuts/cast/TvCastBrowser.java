@@ -284,6 +284,9 @@ public final class TvCastBrowser {
         boolean changedMeta = was != null && e.found != null
                 && (was.txt.busy != e.found.txt.busy
                 || was.txt.version != e.found.txt.version
+                || was.txt.width != e.found.txt.width
+                || was.txt.height != e.found.txt.height
+                || was.txt.fps != e.found.txt.fps
                 || !was.host.equals(e.found.host)
                 || !was.txt.name.equals(e.found.txt.name));
         if (was == null || changedMeta) {

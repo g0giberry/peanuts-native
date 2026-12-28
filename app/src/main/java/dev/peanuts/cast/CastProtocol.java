@@ -33,6 +33,7 @@ public final class CastProtocol {
     public static final int HELLO_PACKET_BYTES = 16;       // magic(4) ver(2) flags(2) sessionId(8)
     public static final int HELLO_FLAG_HEVC = 1;
     public static final int HELLO_FLAG_PROBE = 2;          // reachability/RTT probe; does not lock session or busy=1
+    public static final int HELLO_FLAG_AUTO_720P = 4;      // sender started at Low (720p) due to 720p-class TV display
 
     public static final int MAGIC_HELLO_OK = 0x504E4F4B;   // "PNOK"
     public static final int HELLO_OK_PACKET_BYTES = 24;    // magic(4) tvVer(2) status(1) rsv(1) sessionId(8) refreshNs(8)

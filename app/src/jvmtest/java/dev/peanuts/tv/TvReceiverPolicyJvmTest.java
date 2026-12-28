@@ -428,9 +428,158 @@ public final class TvReceiverPolicyJvmTest {
                 },
                 new int[] {1, -1}, "hisi omx hints");
         checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.amlogic.avc.decoder.awesome"),
-                new String[] {"vendor.low-latency.enable"}, new int[] {1}, "amlogic omx hints");
+                new String[] {"vdec-lowlatency"}, new int[] {1}, "amlogic omx hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("c2.amlogic.avc.decoder.awesome"),
+                new String[] {"vdec-lowlatency"}, new int[] {1}, "amlogic c2 hints");
+        checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.realtek.video.decoder"),
+                new String[] {"vendor.low-latency.enable"}, new int[] {1}, "realtek omx hints");
         checkHints(TvReceiverPolicy.vendorLowLatencyHints("OMX.rk.video_decoder.avc"),
                 new String[] {"vendor.low-latency.enable"}, new int[] {1}, "generic hw hints");
+
+        // 0.1.5 additions: grace window regression, AudioBufferTuner, adaptive pacer, crop, beacon, GPU, enum .prev()
+        testQualityGraceWindowRegression();
+        testAudioBufferTuner();
+        testAdaptivePacer();
+        testDisplayCropGpuAndEnumPrev();
+    }
+
+    private static void testQualityGraceWindowRegression() {
+        TvReceiverPolicy.QualityMonitor qm = new TvReceiverPolicy.QualityMonitor();
+        long start = 10_000L;
+        for (int s = 1; s <= 4; s++) {
+            eq(qm.recordSecond(start + s * 1_000L, start, 22L, 4L, 6), null, "grace s=" + s);
+        }
+        // Clean seconds after grace MUST NOT fire from startup drops trapped in ring.
+        for (int s = 5; s <= 14; s++) {
+            eq(qm.recordSecond(start + s * 1_000L, start, 0L, 0L, 0), null, "clean post-grace s=" + s);
+        }
+        // Genuine post-grace drops still fire once.
+        String hit = qm.recordSecond(start + 15_000L, start, 4L, 0L, 0);
+        check(hit != null && hit.contains("drops=4"), "post-grace trigger: " + hit);
+        eq(qm.recordSecond(start + 16_000L, start, 10L, 0L, 0), null, "fires once per session");
+    }
+
+    private static void testAudioBufferTuner() {
+        TvReceiverPolicy.AudioBufferTuner low = new TvReceiverPolicy.AudioBufferTuner(LatencyPreset.LOW_LATENCY);
+        eq(low.effectiveBufferMs(), 64, "low base buf");
+        eq(low.effectivePrefillPkts(), 6, "low base prefill");
+        check(!low.isAdapted(), "low not adapted initially");
+
+        // Grace window samples are ignored.
+        long start = 1_000L;
+        for (int s = 1; s <= 4; s++) {
+            check(!low.recordSecond(start + s * 1_000L, start, 10), "tuner ignores grace s=" + s);
+        }
+        eq(low.effectiveBufferMs(), 64, "still tier 0 after grace");
+
+        // perf=0 lifts tier 0 -> tier 1 and persists across session reset & setPreset.
+        check(low.onTrackPerformanceMode(0), "perf=0 lifts low to tier 1");
+        eq(low.effectiveBufferMs(), 96, "perf=0 buf=96");
+        eq(low.effectivePrefillPkts(), 9, "perf=0 prefill=9");
+        check(low.isAdapted(), "low adapted after perf=0");
+        check(low.isFastMixerDenied(), "fastMixerDenied set");
+        low.resetForSession();
+        eq(low.effectiveBufferMs(), 96, "fastMixerDenied survives resetForSession");
+        low.setPreset(LatencyPreset.LOW_LATENCY);
+        eq(low.effectiveBufferMs(), 96, "fastMixerDenied survives setPreset(LOW)");
+
+        // WIFI_SMOOTH already at tier 1 -> perf=0 returns false (no redundant rebuild).
+        TvReceiverPolicy.AudioBufferTuner smooth = new TvReceiverPolicy.AudioBufferTuner(LatencyPreset.WIFI_SMOOTH);
+        eq(smooth.effectiveBufferMs(), 96, "smooth base buf");
+        check(!smooth.onTrackPerformanceMode(0), "smooth perf=0 no rebuild");
+        check(smooth.isFastMixerDenied(), "smooth tracks fastMixerDenied");
+
+        // Sustained underruns step 64 -> 96 -> 128 with 10s cooldown & ring clear.
+        TvReceiverPolicy.AudioBufferTuner tuner = new TvReceiverPolicy.AudioBufferTuner(LatencyPreset.LOW_LATENCY);
+        check(!tuner.recordSecond(start + 6_000L, start, 1), "1 underrun sec");
+        check(!tuner.recordSecond(start + 7_000L, start, 1), "2 underrun secs");
+        check(tuner.recordSecond(start + 8_000L, start, 1), "3rd underrun sec steps up");
+        eq(tuner.effectiveBufferMs(), 96, "stepped to tier 1");
+        // Cooldown blocks immediate step-up even with a burst of underruns.
+        check(!tuner.recordSecond(start + 9_000L, start, 15), "cooldown blocks step-up");
+        // After cooldown with clean gap, fresh underruns summing >=10 step up to tier 2.
+        TvReceiverPolicy.AudioBufferTuner tuner2 = new TvReceiverPolicy.AudioBufferTuner(LatencyPreset.LOW_LATENCY);
+        check(!tuner2.recordSecond(start + 6_000L, start, 1), "t2 1st sec");
+        check(!tuner2.recordSecond(start + 7_000L, start, 1), "t2 2nd sec");
+        check(tuner2.recordSecond(start + 8_000L, start, 1), "t2 3rd sec steps up");
+        eq(tuner2.effectiveBufferMs(), 96, "t2 stepped to tier 1");
+        check(!tuner2.recordSecond(start + 19_000L, start, 2), "post-cooldown 2 underruns");
+        check(tuner2.recordSecond(start + 20_000L, start, 8), "post-cooldown sum>=10 steps up");
+        eq(tuner2.effectiveBufferMs(), 128, "stepped to tier 2");
+        eq(tuner2.effectivePrefillPkts(), 12, "tier 2 prefill=12");
+        check(!tuner2.recordSecond(start + 35_000L, start, 20), "tier 2 is cap");
+    }
+
+    private static void testAdaptivePacer() {
+        TvFramePacer p = new TvFramePacer(10);
+        eq(p.effectiveCushionMs(), 10, "base cushion 10");
+        eq(p.adaptWindow(60, 2, 1), 0, "single churn=3 no step");
+        eq(p.adaptWindow(60, 2, 1), 5, "two consecutive churn>=3 steps +5");
+        eq(p.effectiveCushionMs(), 15, "cushion now 15");
+        eq(p.adaptWindow(60, 4, 4), 0, "cooldown blocks +5");
+        eq(p.adaptWindow(60, 0, 0), 0, "cooldown tick 1");
+        eq(p.adaptWindow(60, 0, 0), 0, "cooldown tick 2");
+        eq(p.adaptWindow(60, 4, 4), 5, "churn>=6 steps +5 after cooldown");
+        eq(p.effectiveCushionMs(), 20, "cushion now 20");
+        // Cap at 25 ms for 10 ms base
+        for (int i = 0; i < 4; i++) p.adaptWindow(60, 0, 0);
+        eq(p.adaptWindow(60, 6, 0), 5, "steps to cap 25");
+        for (int i = 0; i < 4; i++) p.adaptWindow(60, 0, 0);
+        eq(p.adaptWindow(60, 10, 0), 0, "capped at 25");
+        eq(p.effectiveCushionMs(), 25, "still 25");
+
+        // Zero-presented clean seconds MUST NOT decay cushion.
+        for (int i = 0; i < 25; i++) eq(p.adaptWindow(0, 0, 0), 0, "presented=0 never decays");
+        eq(p.effectiveCushionMs(), 25, "still 25 after presented=0");
+        // 20 clean presented seconds decay by -5.
+        for (int i = 0; i < 19; i++) eq(p.adaptWindow(60, 0, 0), 0, "clean tick " + i);
+        eq(p.adaptWindow(60, 0, 0), -5, "20th clean tick decays -5");
+        eq(p.effectiveCushionMs(), 20, "cushion now 20");
+
+        // setCushionMs(10) while adapted to 20 resets back to 10.
+        p.setCushionMs(10);
+        eq(p.effectiveCushionMs(), 10, "setCushionMs restores base from adapted state");
+
+        // resetCadenceAndAdaptation clears adaptation without un-anchoring.
+        long ts1 = p.schedule(1_000_000_000L, 1_000_000_000L, 16_666_667L);
+        check(ts1 > 0L, "anchored");
+        p.adaptWindow(60, 6, 0);
+        eq(p.effectiveCushionMs(), 15, "adapted before segment reset");
+        p.resetCadenceAndAdaptation();
+        eq(p.effectiveCushionMs(), 10, "segment reset clears adaptation");
+        long ts2 = p.schedule(1_016_666_667L, 1_000_000_000L, 16_666_667L);
+        check(ts2 > ts1, "still anchored after resetCadenceAndAdaptation");
+        eq(p.cadenceSnapshot().reanchors, 0, "no reanchor on segment reset");
+    }
+
+    private static void testDisplayCropGpuAndEnumPrev() {
+        int[] m720 = TvReceiverPolicy.sanitizeBeaconMode(1280, 720, 59.94f);
+        eq(m720[0], 1280, "beacon w");
+        eq(m720[1], 720, "beacon h");
+        eq(m720[2], 60, "beacon fps");
+        int[] mBad = TvReceiverPolicy.sanitizeBeaconMode(0, 0, -1f);
+        eq(mBad[0], 1920, "bad mode fallback w");
+        eq(mBad[1], 1080, "bad mode fallback h");
+        eq(mBad[2], 60, "bad mode fallback fps");
+
+        int[] crop = TvReceiverPolicy.resolveOutputSize(1920, 1088, 0, 1919, 0, 1079);
+        eq(crop[0], 1920, "cropped w");
+        eq(crop[1], 1080, "cropped h");
+        int[] noCrop = TvReceiverPolicy.resolveOutputSize(1920, 1088, -1, -1, -1, -1);
+        eq(noCrop[0], 1920, "uncropped w");
+        eq(noCrop[1], 1088, "uncropped h");
+
+        String gpu = TvReceiverPolicy.formatTvGpuSummary("Mali-G31", "OpenGL ES 3.2 v1.r32p1-01eac0.1234", true, 1536L);
+        eq(gpu, "Mali-G31 (ES3.2, pt=1) 1.5GB", "formatted tv_gpu");
+        String gpuEmpty = TvReceiverPolicy.formatTvGpuSummary(null, null, false, 0L);
+        eq(gpuEmpty, "unknown (ES?, pt=0)", "empty tv_gpu");
+
+        eq(HudMode.AUTO.prev(), HudMode.OFF, "HudMode.AUTO.prev()");
+        eq(HudMode.OFF.prev(), HudMode.ALWAYS, "HudMode.OFF.prev()");
+        eq(LatencyPreset.LOW_LATENCY.prev(), LatencyPreset.WIFI_SMOOTH, "LatencyPreset.LOW.prev()");
+        eq(LatencyPreset.WIFI_SMOOTH.prev(), LatencyPreset.LOW_LATENCY, "LatencyPreset.SMOOTH.prev()");
+        eq(DisplayPref.NATIVE.prev(), DisplayPref.MODE_1080P60, "DisplayPref.NATIVE.prev()");
+        eq(DisplayPref.MODE_1080P60.prev(), DisplayPref.NATIVE, "DisplayPref.1080.prev()");
     }
 
     private static void checkHints(TvReceiverPolicy.DecoderHint[] got, String[] keys, int[] vals, String msg) {

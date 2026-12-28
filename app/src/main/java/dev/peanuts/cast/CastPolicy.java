@@ -347,6 +347,14 @@ public final class CastPolicy {
         return (mbps == 8 || mbps == 20 || mbps == 30 || mbps == 40) ? mbps : 20;
     }
 
+    /**
+     * Returns true when a discovered TV's advertised display height is 720p-class (<= 768,
+     * covering 1280x720 and 1366x768 panels) and the requested bitrate exceeds Low (8 Mbps).
+     */
+    public static boolean shouldAutoCap720p(int tvHeight, int requestedBitrateMbps) {
+        return tvHeight > 0 && tvHeight <= 768 && sanitizeBitrate(requestedBitrateMbps) > 8;
+    }
+
     /** Returns the target encoder width for a stream quality preset (Low uses 720p). */
     public static int streamWidth(int mbps) {
         return sanitizeBitrate(mbps) <= 8 ? 1280 : 1920;

@@ -97,13 +97,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean lockHudShownForEpoch;
     private long lastBackPressMs;
 
-    private final Choreographer.FrameCallback vsyncCallback = new Choreographer.FrameCallback() {
-        @Override public void doFrame(long frameTimeNanos) {
-            float hz = 0f;
-            Display d = currentDisplay();
-            if (d != null) hz = d.getRefreshRate();
-            if (controller != null) controller.updateVsync(frameTimeNanos, hz);
+    private void syncMode(Display.Mode m) {
+        if (m != null && m.getPhysicalWidth() > 0 && m.getPhysicalHeight() > 0 && controller != null) {
+            controller.updateDisplayMode(m.getPhysicalWidth(), m.getPhysicalHeight(), m.getRefreshRate());
         }
+    }
+
+    private final Choreographer.FrameCallback vsyncCallback = frameTimeNanos -> {
+        Display d = currentDisplay();
+        if (d != null) syncMode(d.getMode());
+        if (controller != null) controller.updateVsync(frameTimeNanos, d != null ? d.getRefreshRate() : 0f);
     };
 
     private final Runnable vsyncPollTask = new Runnable() {
@@ -219,14 +222,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private String formattedDisplayPref() {
         Display d = currentDisplay();
-        if (d != null) {
-            Display.Mode m = d.getMode();
-            if (m != null) {
-                return TvReceiverPolicy.formatDisplayPrefLabel(
-                        displayPref, m.getPhysicalWidth(), m.getPhysicalHeight(), m.getRefreshRate());
-            }
-        }
-        return displayPref.label;
+        Display.Mode m = d != null ? d.getMode() : null;
+        if (m == null) return displayPref.label;
+        syncMode(m);
+        return TvReceiverPolicy.formatDisplayPrefLabel(displayPref, m.getPhysicalWidth(), m.getPhysicalHeight(), m.getRefreshRate());
     }
 
     private static String buildTagString() {
@@ -563,17 +562,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         slp.bottomMargin = TvLook.dp(this, 14);
         panel.addView(settingsSubtitle, slp);
 
-        TextView[] vh = new TextView[1];
-        rowHud = buildSettingRow(panel, "Stats HUD", vh, this::cycleHudMode);
-        valHud = vh[0];
-
-        TextView[] vl = new TextView[1];
-        rowLatency = buildSettingRow(panel, "Latency & Audio", vl, this::cycleLatencyPreset);
-        valLatency = vl[0];
-
-        TextView[] vd = new TextView[1];
-        rowDisplay = buildSettingRow(panel, "Display Mode", vd, this::cycleDisplayPref);
-        valDisplay = vd[0];
+        TextView[] vo = new TextView[1];
+        rowHud = buildSettingRow(panel, "Stats HUD", vo, () -> cycleHudMode(false), () -> cycleHudMode(true));
+        valHud = vo[0];
+        rowLatency = buildSettingRow(panel, "Latency & Audio", vo, () -> cycleLatencyPreset(false), () -> cycleLatencyPreset(true));
+        valLatency = vo[0];
+        rowDisplay = buildSettingRow(panel, "Display Mode", vo, () -> cycleDisplayPref(false), () -> cycleDisplayPref(true));
+        valDisplay = vo[0];
 
         rowRefresh = buildActionRow(panel, "Refresh Stream (IDR)", TvLook.TEXT, () -> {
             controller.requestIdrNow();
@@ -612,7 +607,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return t;
     }
 
-    private View buildSettingRow(LinearLayout parent, String label, TextView[] valueOut, Runnable onCycle) {
+    private View buildSettingRow(LinearLayout parent, String label, TextView[] valueOut, Runnable onPrev, Runnable onNext) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -634,12 +629,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         row.addView(val);
         valueOut[0] = val;
 
-        row.setOnClickListener(v -> onCycle.run());
+        row.setOnClickListener(v -> onNext.run());
         row.setOnKeyListener((v, code, e) -> {
-            if (e.getAction() == KeyEvent.ACTION_DOWN
-                    && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
-                onCycle.run();
-                return true;
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                if (code == KeyEvent.KEYCODE_DPAD_LEFT) { onPrev.run(); return true; }
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { onNext.run(); return true; }
             }
             return false;
         });
@@ -668,8 +662,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return btn;
     }
 
-    private void cycleHudMode() {
-        hudMode = hudMode.next();
+    private void cycleHudMode(boolean forward) {
+        hudMode = forward ? hudMode.next() : hudMode.prev();
         TvPrefs.setHudMode(this, hudMode);
         hudManualHidden = false;
         if (controller.state() != StreamState.IDLE) applyHudVisibilityForState();
@@ -677,16 +671,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         refreshIdleUi();
     }
 
-    private void cycleLatencyPreset() {
-        latencyPreset = latencyPreset.next();
+    private void cycleLatencyPreset(boolean forward) {
+        latencyPreset = forward ? latencyPreset.next() : latencyPreset.prev();
         TvPrefs.setLatencyPreset(this, latencyPreset);
         controller.setLatencyPreset(latencyPreset);
         refreshSettingsUi();
         refreshIdleUi();
     }
 
-    private void cycleDisplayPref() {
-        displayPref = displayPref.next();
+    private void cycleDisplayPref(boolean forward) {
+        displayPref = forward ? displayPref.next() : displayPref.prev();
         TvPrefs.setDisplayPref(this, displayPref);
         applyDisplayMode();
         refreshSettingsUi();
@@ -936,7 +930,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         ui.post(() -> { if (hud != null) hud.setText(hudText); });
     }
 
-    @Override public void onPoorQualityHint(String message) {
+    @Override public void onTopToast(String message) {
         ui.post(() -> {
             if (qualityToast == null || message == null || message.isEmpty()) return;
             qualityToast.setText(message);

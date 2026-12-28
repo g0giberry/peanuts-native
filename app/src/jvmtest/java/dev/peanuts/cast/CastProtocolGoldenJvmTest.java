@@ -204,6 +204,37 @@ public final class CastProtocolGoldenJvmTest {
         // H264SpsPatcher + TvH264Csd tests
         testSpsPatcherAndCsd();
 
+        // 0.1.5: HELLO_FLAG_AUTO_720P cross-side match + round-trip
+        eq(CastProtocol.HELLO_FLAG_AUTO_720P, TvReceiverPolicy.HELLO_FLAG_AUTO_720P, "HELLO_FLAG_AUTO_720P match");
+        eq(CastProtocol.HELLO_FLAG_AUTO_720P, 4, "HELLO_FLAG_AUTO_720P value");
+        byte[] helloAuto = CastProtocol.encodeHello(CastProtocol.PROTOCOL_VERSION, CastProtocol.HELLO_FLAG_AUTO_720P, 0x123456789ABCDEF0L);
+        TvReceiverPolicy.HelloPacket decAuto = TvReceiverPolicy.decodeHello(helloAuto, helloAuto.length);
+        check(decAuto != null && (decAuto.flags & TvReceiverPolicy.HELLO_FLAG_AUTO_720P) != 0, "auto720p flag round-trip");
+
+        // 0.1.5: worst-case flat PNST JSON budget check (<= 1100 bytes)
+        String worstPnst = "{"
+                + "\"tv_build\":\"v0.2.3.5 (feat/tv-cast@0123456789ab)\","
+                + "\"protocol_v\":1,"
+                + "\"tv_soc\":\"Changhong Android TV 4K Box / realtek-rtd284x-rev2 (API 28)\","
+                + "\"tv_abi\":\"armeabi-v7a\","
+                + "\"tv_gpu\":\"Mali-G31 MP2 (ES3.2, pt=1) 1.5GB\","
+                + "\"tv_net\":\"wifi(2.4GHz/72M/-71dBm/n)\","
+                + "\"tv_display\":\"TV Native (1280x720 @ 60.00 Hz)\","
+                + "\"decoder\":\"OMX.amlogic.avc.decoder.awesome.secure\","
+                + "\"decoder_hw\":true,\"tv_low_latency\":true,\"tv_op_rate\":32767,\"tv_vh\":true,"
+                + "\"tv_color\":\"std=1 rng=2 xfer=3\",\"tv_fps\":59.9,\"decode_ms\":12.34,\"drops\":99999,"
+                + "\"tv_pacer\":\"state=streaming preset=smooth cush=30ms step=2 sup=12345 slip=12345 mbps=40.0 idr=9999 cad=99.9% p95=33.4ms reanch=12\","
+                + "\"audio_underruns\":99999,"
+                + "\"tv_audio\":\"perf=0 buf=128 adrop=99999 atrim=99999 under=99999\","
+                + "\"tv_last_error\":\"decoder init failed (opRate=32767)\""
+                + "}";
+        int worstBytes = worstPnst.getBytes(StandardCharsets.UTF_8).length;
+        check(worstBytes <= CastProtocol.STATS_MAX_PAYLOAD_BYTES,
+                "worst-case PNST exceeds 1100B budget: " + worstBytes);
+        byte[] pnstPkt = TvReceiverPolicy.encodeStatsResponse(0xCAFEBABEL, worstPnst);
+        CastProtocol.StatsPacket decPnst = CastProtocol.decodeStatsResponse(pnstPkt, pnstPkt.length);
+        check(decPnst != null && worstPnst.equals(decPnst.jsonPayload), "worst-case PNST round-trip");
+
         System.out.println("ok");
     }
 

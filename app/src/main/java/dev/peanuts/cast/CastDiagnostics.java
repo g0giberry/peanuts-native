@@ -51,6 +51,7 @@ public final class CastDiagnostics {
         public String handheldSoc = "";
         public String tvSoc = "";
         public String tvAbi = "";
+        public String tvGpu = "";
         public String gpuDriver = "";
         public String network = "";
         public String encoder = "";
@@ -179,6 +180,7 @@ public final class CastDiagnostics {
         appendString(sb, "handheld_soc", scrubPii(r.handheldSoc, tokens), true);
         appendString(sb, "tv_soc", scrubPii(r.tvSoc, tokens), true);
         appendString(sb, "tv_abi", scrubPii(r.tvAbi, tokens), true);
+        appendString(sb, "tv_gpu", scrubPii(r.tvGpu, tokens), true);
         appendString(sb, "gpu_driver", scrubPii(r.gpuDriver, tokens), true);
         appendString(sb, "network", scrubPii(r.network, tokens), true);
         appendString(sb, "encoder", scrubPii(r.encoder, tokens), true);

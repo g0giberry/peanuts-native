@@ -181,7 +181,19 @@ public final class CastDiagnosticsJvmTest {
                 "[vk] pace step=1 " + targetIp + " MyShield",
                 "[dm] audio path=" + unixPath + "/save.sav"
         };
+        // 0.1.5: tv_gpu round-trip without false PII redaction + new PNST fields
+        in.tvGpu = "Mali-G31 (ES3.2, pt=1) 1.5GB";
         String fullJson = CastDiagnostics.buildReportJson(in);
+        check(fullJson.contains("\"tv_gpu\": \"Mali-G31 (ES3.2, pt=1) 1.5GB\""), "tv_gpu preserved unredacted");
+        java.util.Map<String, String> pnst015 = CastDiagnostics.parseFlatJson(
+                "{\"tv_gpu\":\"Mali-G31 (ES3.2, pt=1) 1.5GB\",\"tv_vh\":true,"
+                + "\"tv_pacer\":\"state=streaming preset=low cush=15ms step=1\","
+                + "\"tv_audio\":\"perf=0 buf=96 adrop=0 atrim=1 under=2\"}");
+        eq(pnst015.get("tv_gpu"), "Mali-G31 (ES3.2, pt=1) 1.5GB", "parseFlatJson tv_gpu");
+        eq(pnst015.get("tv_vh"), "true", "parseFlatJson tv_vh");
+        check(pnst015.get("tv_pacer").contains("cush=15ms"), "parseFlatJson cush=");
+        check(pnst015.get("tv_audio").contains("buf=96"), "parseFlatJson buf=");
+
         check(fullJson.contains("\"handheld_trace\":"), "full report has handheld_trace");
         check(fullJson.contains("\"tv_trace\": null"), "full report sets missing tv_trace to null");
         check(fullJson.contains("\"host_tail\":"), "full report has host_tail");

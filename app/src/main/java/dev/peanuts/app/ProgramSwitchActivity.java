@@ -90,7 +90,8 @@ public final class ProgramSwitchActivity extends Activity {
                 req.getStringExtra("cast_target"), req.getStringExtra("cast_name"),
                 req.getIntExtra("cast_control_port", dev.peanuts.cast.TvCastTxt.DEFAULT_CONTROL_PORT),
                 req.getIntExtra("cast_audio_port", dev.peanuts.cast.TvCastTxt.DEFAULT_AUDIO_PORT),
-                req.getIntExtra("cast_bitrate", 20), req.getStringExtra("cast_service"));
+                req.getIntExtra("cast_bitrate", 20), req.getStringExtra("cast_service"),
+                req.getBooleanExtra("cast_auto_720p", false));
         handed.set(start);
         startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION).putExtra(TOKEN, start.token));
         finish();
@@ -102,18 +103,19 @@ public final class ProgramSwitchActivity extends Activity {
         final String token, paramFile, who;
         final String castTarget, castName, castService;
         final int castControlPort, castAudioPort, castBitrate;
+        final boolean castAuto720p;
         final Game game;
         final int display;
         final boolean noPause, showWhenLocked;
         final int fromProgram;   // the program that asked (oe::GetPreviousProgramIndex, DM_PREV_PROGRAM), -1 unknown
 
         Handoff(String token, Game game, String paramFile, String who, int display, boolean noPause, boolean showWhenLocked, int fromProgram,
-                String castTarget, String castName, int castControlPort, int castAudioPort, int castBitrate, String castService) {
+                String castTarget, String castName, int castControlPort, int castAudioPort, int castBitrate, String castService, boolean castAuto720p) {
             this.token = token; this.game = game; this.paramFile = paramFile; this.who = who; this.display = display; this.noPause = noPause; this.showWhenLocked = showWhenLocked;
             this.fromProgram = fromProgram;
             this.castTarget = castTarget; this.castName = castName;
             this.castControlPort = castControlPort; this.castAudioPort = castAudioPort;
-            this.castBitrate = castBitrate; this.castService = castService;
+            this.castBitrate = castBitrate; this.castService = castService; this.castAuto720p = castAuto720p;
         }
     }
 
