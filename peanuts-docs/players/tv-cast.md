@@ -11,6 +11,7 @@ Peanuts TV Cast is designed to be zero-config by default. Everything the handhel
 - Manual overrides exist only when user intent or quirky hardware EDIDs cannot be inferred.
 - Per-room TV, projector, or AVR settings live in the **TV app Settings** menu rather than the handheld.
 - The **in-game Cast quick menu** stays focused on mid-game controls: Connect / Stop, Handheld screen, Stream quality, and Refresh TV.
+- Optional hardware-heavy upgrades (such as 4K TV upscaling, 5.1 surround, and 10-bit HEVC) are automatically gated to capable TV hardware and Android versions so older or lighter streaming sticks stay smooth on zero-copy defaults.
 
 ## What it does
 
@@ -100,6 +101,7 @@ Rebased onto `upstream/dev` (`0.2.3`, `13d0a2f2f`, shader chain `cbe3ef255d8a`) 
 
 - Move video and control transport into shared Rust (`crates/rt-cast`) for both handheld (`arm64-v8a`) and TV (`arm64-v8a` and `armeabi-v7a` so 32-bit Android TV boxes keep upgrading in place).
 - Add sender packet pacing (preventing keyframe Wi-Fi bursts), a small multi-frame reorder buffer, fast selective NACK recovery, and lightweight audio packet redundancy to eliminate pops on busier Wi-Fi while leaving the stereo audio sink unchanged.
+- Add pre-Phase-7 TV GPU/RAM capability diagnostics (`PNST`), extensible codec/bit-depth/HDR negotiation in `PNHE`/`PNOK`, padded-resolution crop fixes for non-Shield decoders, and Left/Right D-pad direction fixes in TV app Settings.
 
 ### Phase 6b: Native `AAudio` TV sink, adaptive jitter buffer and A/V lip-sync
 
@@ -111,9 +113,9 @@ Rebased onto `upstream/dev` (`0.2.3`, `13d0a2f2f`, shader chain `cbe3ef255d8a`) 
 - Forward true 5.1 LPCM surround sound when casting to a verified 5.1-capable TV, AVR, or eARC soundbar (with an **Auto / Stereo** override in **TV app Settings** for quirky EDIDs).
 - Add optional stereo **Opus** compression for congested Wi-Fi if Phase 5 / 6a telemetry shows it is needed (`5.1 Opus` deferred).
 
-### Phase 7: Video clarity, TV-side `SGSR 1` upscaling and authenticated controller forwarding
+### Phase 7: Video clarity, capability-gated TV upscaling and authenticated controller forwarding
 
 - Completed on `feat/tv-cast`: zero-B-frame H.264 High/Main/Constrained Baseline ladder with VBR preference, `PNRF` TV refresh-rate sync (`vka_present.c`), `TvFramePacer` VSYNC pacing, and `waitingForIdr` packet-loss recovery.
-- Objective image-quality benchmarking (VMAF/SSIM/PSNR) and capability-gated hardware-only **1080p60 8-bit HEVC Main** (skipping 10-bit HEVC and 4K60 encode for 8-bit SDR Switch games).
-- Optional TV-side single-pass **`SGSR 1` (`1080p -> 4K`)** upscaling in **TV app Settings** (replaces plain bilinear stretching on 4K TVs with zero extra Wi-Fi bitrate, defaulting back to direct zero-copy output on weaker TV boxes).
+- Objective image-quality benchmarking (VMAF/SSIM/PSNR, including double-upscaling checks) and capability-gated hardware-only **10-bit HEVC (`Main10`, falling back to 8-bit HEVC -> H.264)** at `1080p60` (plus optional `1440p60` when rendering natively above 1080p), reducing dark-scene banding on Switch 1 games today while preparing the 10-bit/HDR10 pipeline for future Switch 2 titles (keeping optional flagship `4K60` HEVC for the Switch 2 horizon).
+- Capability-gated **TV Upscaling** in **TV app Settings** (`Off (Direct)` default, `SGSR 1 (Sharp)`, and exact `Pixel (Integer)` 2x/3x on 4K TVs, with no sharpness slider). `Off (Direct)` remains the default for lowest latency, weak-stick reliability, and NVIDIA Shield TV's built-in AI-Enhanced upscaling. Upscaling auto-bypasses at 1:1, softens tuning on `720p` streams, clears the Settings dimming overlay for live couch Before/After previews, and saves an automatic `Auto-off` fallback (retryable in Settings) if a weaker TV GPU cannot hold smooth 60 fps.
 - Optional **authenticated** TV Bluetooth controller forwarding back to the handheld (post-1.0 track, requiring session pairing so other LAN devices cannot inject input).
