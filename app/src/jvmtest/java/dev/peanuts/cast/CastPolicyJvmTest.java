@@ -60,6 +60,8 @@ public final class CastPolicyJvmTest {
         eq(CastPolicy.poorQualityNotice(8), null, "no drop notice at Low");
         check(CastPolicy.poorQualityNotice(20).contains("Low (720p, 8 Mbps)"), "Balanced notice suggests Low");
         check(CastPolicy.poorQualityNotice(30).contains("Balanced (1080p, 20 Mbps)"), "High notice suggests Balanced");
+        check(CastPolicy.poorQualityNotice(20).startsWith("Unstable stream:"), "Balanced notice uses neutral Unstable stream prefix");
+        check(!CastPolicy.poorQualityNotice(30).contains("Spotty Wi-Fi"), "High notice does not blame Wi-Fi");
 
         // defaultHandheldMode
         eq(CastPolicy.defaultHandheldMode(true, false, true),
@@ -276,6 +278,32 @@ public final class CastPolicyJvmTest {
         check(!CastPolicy.shouldAutoCap720p(1080, 20), "1080p TV not capped");
         check(!CastPolicy.shouldAutoCap720p(0, 20), "unknown height 0 not capped");
         check(!CastPolicy.shouldAutoCap720p(-1, 20), "unknown height -1 not capped");
+
+        // 0.1.6: highBitrateCaution + PoorQualityBanner auto-clear
+        check(CastPolicy.highBitrateCaution(40) != null, "Max 40 Mbps shows caution");
+        eq(CastPolicy.highBitrateCaution(30), null, "High 30 Mbps no caution");
+        eq(CastPolicy.highBitrateCaution(20), null, "Balanced 20 Mbps no caution");
+        eq(CastPolicy.highBitrateCaution(8), null, "Low 8 Mbps no caution");
+
+        CastPolicy.PoorQualityBanner banner = new CastPolicy.PoorQualityBanner();
+        check(!banner.isActive(), "banner inactive initially");
+        eq(banner.message(40), null, "inactive banner message null");
+        banner.onTriggered(10_000L);
+        check(banner.isActive(), "banner active after trigger");
+        check(banner.message(40).contains("High (1080p, 30 Mbps)"), "banner suggests next lower preset");
+        check(banner.message(8).contains("Wi-Fi Smooth"), "banner fallback at Low");
+        check(!banner.onCleanSecond(69_000L), "banner stays active at 59s");
+        check(banner.isActive(), "still active at 59s");
+        check(banner.onCleanSecond(70_000L), "banner clears at 60s");
+        check(!banner.isActive(), "inactive after 60s clear");
+        banner.onTriggered(80_000L);
+        check(!banner.onBitrateChanged(20, 30), "raising bitrate keeps banner");
+        check(banner.isActive(), "still active after raise");
+        check(banner.onBitrateChanged(40, 20), "lowering bitrate clears banner");
+        check(!banner.isActive(), "inactive after lower");
+        banner.onTriggered(90_000L);
+        banner.reset();
+        check(!banner.isActive(), "reset clears banner");
 
         System.out.println("ok");
     }

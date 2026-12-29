@@ -145,6 +145,8 @@ public final class TvReceiverPolicyJvmTest {
         eq(TvReceiverPolicy.formatWifiSummary(-1, -1, -127, 0), "wifi", "tv unknown wifi");
         check(TvReceiverPolicy.poorQualityHint(LatencyPreset.LOW_LATENCY).contains("Wi-Fi Smooth"), "low hint mentions Wi-Fi Smooth");
         check(TvReceiverPolicy.poorQualityHint(LatencyPreset.WIFI_SMOOTH).contains("Low (720p)"), "smooth hint mentions Low (720p)");
+        check(TvReceiverPolicy.poorQualityHint(LatencyPreset.LOW_LATENCY).startsWith("Unstable stream:"), "low hint uses neutral Unstable stream prefix");
+        check(!TvReceiverPolicy.poorQualityHint(LatencyPreset.WIFI_SMOOTH).contains("Spotty Wi-Fi"), "smooth hint does not blame Wi-Fi");
 
         // Bounded PNAU seq staleness, wrap-safe comparison, burst planning, recovery commit, trim rate-limit
         check(!TvReceiverPolicy.isStaleAudioSeq(false, 100, 100), "first packet never stale");
@@ -440,7 +442,74 @@ public final class TvReceiverPolicyJvmTest {
         testQualityGraceWindowRegression();
         testAudioBufferTuner();
         testAdaptivePacer();
+        testPacerStepUpHysteresis();
         testDisplayCropGpuAndEnumPrev();
+    }
+
+    private static void testPacerStepUpHysteresis() {
+        long period60 = 16_666_667L;
+        long phase = 1_000_000_000L;
+        TvFramePacer pVar = new TvFramePacer(LatencyPreset.WIFI_SMOOTH.videoCushionMs);
+        long t = phase;
+        // Variable 36-48 fps frames (alternating 20 ms / 28 ms / 22 ms) must stay step=1.
+        long[] varDts = {20_000_000L, 28_000_000L, 22_000_000L, 24_000_000L};
+        for (int i = 0; i < 120; i++) {
+            t += varDts[i % varDts.length];
+            pVar.schedule(t, phase, period60);
+            eq(pVar.stepVsyncs(), 1, "variable 36-48fps stays step=1 at i=" + i);
+        }
+        // Single dipped 12-frame window (~35 fps, 29 ms avg, ratio=1.74 < 1.75) followed by ~45 fps stays step=1.
+        for (int i = 0; i < 12; i++) {
+            t += 29_000_000L;
+            pVar.schedule(t, phase, period60);
+        }
+        for (int i = 0; i < 24; i++) {
+            t += 22_000_000L;
+            pVar.schedule(t, phase, period60);
+        }
+        eq(pVar.stepVsyncs(), 1, "single ~35fps dip stays step=1");
+        // Single genuine 30 fps window (12 frames @ 33.3 ms) does NOT step up yet; 2nd consecutive window locks step=2.
+        TvFramePacer p30Hyst = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long t30 = phase;
+        p30Hyst.schedule(t30, phase, period60);
+        for (int i = 0; i < 12; i++) {
+            t30 += 2 * period60;
+            p30Hyst.schedule(t30, phase, period60);
+        }
+        eq(p30Hyst.stepVsyncs(), 1, "single 30fps window holds step=1 pending confirmation");
+        for (int i = 0; i < 12; i++) {
+            t30 += 2 * period60;
+            p30Hyst.schedule(t30, phase, period60);
+        }
+        eq(p30Hyst.stepVsyncs(), 2, "two consecutive 30fps windows lock step=2");
+        // Single slow window interrupted by a normal 45 fps window resets streak.
+        TvFramePacer pInterrupt = new TvFramePacer(LatencyPreset.LOW_LATENCY.videoCushionMs);
+        long tInt = phase;
+        pInterrupt.schedule(tInt, phase, period60);
+        for (int i = 0; i < 12; i++) {
+            tInt += 2 * period60;
+            pInterrupt.schedule(tInt, phase, period60);
+        }
+        for (int i = 0; i < 12; i++) {
+            tInt += 22_000_000L;
+            pInterrupt.schedule(tInt, phase, period60);
+        }
+        for (int i = 0; i < 12; i++) {
+            tInt += 2 * period60;
+            pInterrupt.schedule(tInt, phase, period60);
+        }
+        eq(pInterrupt.stepVsyncs(), 1, "interrupted slow window resets step-up streak");
+
+        // Startup-grace-aware adaptWindow overload ignores < QUALITY_GRACE_MS without polluting prevChurn.
+        TvFramePacer pGrace = new TvFramePacer(10);
+        long start = 10_000L;
+        for (int s = 1; s <= 4; s++) {
+            eq(pGrace.adaptWindow(60, 10, 0, start + s * 1_000L, start), 0, "adapt grace s=" + s);
+        }
+        eq(pGrace.effectiveCushionMs(), 10, "cushion unchanged during grace");
+        eq(pGrace.adaptWindow(60, 3, 0, start + 5_000L, start), 0, "grace churn did not pollute adaptPrevChurn");
+        eq(pGrace.adaptWindow(60, 3, 0, start + 6_000L, start), 5, "post-grace sustained churn widens +5");
+        eq(pGrace.effectiveCushionMs(), 15, "cushion now 15 post-grace");
     }
 
     private static void testQualityGraceWindowRegression() {

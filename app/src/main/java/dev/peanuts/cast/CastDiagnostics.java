@@ -63,9 +63,12 @@ public final class CastDiagnostics {
         public double encFps;
         public double encMs;
         public int idrCount;
+        public long txDrops;
         public double fps;
         public double decodeMs;
         public long drops;
+        public long netDrops = -1L;
+        public long decDrops = -1L;
         public String tvPacer = "";
         public String tvColor = "";
         public int audioUnderruns;
@@ -192,9 +195,12 @@ public final class CastDiagnostics {
         appendNumber(sb, "enc_fps", r.encFps, 1, true);
         appendNumber(sb, "enc_ms", r.encMs, 2, true);
         appendInt(sb, "idr_count", Math.max(0, r.idrCount), true);
+        appendLong(sb, "tx_drops", Math.max(0L, r.txDrops), true);
         appendNumber(sb, "fps", r.fps, 1, true);
         appendNumber(sb, "decode_ms", r.decodeMs, 2, true);
         appendLong(sb, "drops", Math.max(0L, r.drops), true);
+        if (r.netDrops >= 0L) appendLong(sb, "net_drops", r.netDrops, true);
+        if (r.decDrops >= 0L) appendLong(sb, "dec_drops", r.decDrops, true);
         appendString(sb, "tv_pacer", scrubPii(r.tvPacer, tokens), true);
         appendString(sb, "tv_color", scrubPii(r.tvColor, tokens), true);
         appendInt(sb, "audio_underruns", Math.max(0, r.audioUnderruns), true);

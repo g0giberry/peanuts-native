@@ -566,9 +566,9 @@ public final class TvReceiverPolicy {
     /** Returns a one-time poor-Wi-Fi hint tailored to the active TV latency preset. */
     public static String poorQualityHint(LatencyPreset preset) {
         if (preset == null || preset == LatencyPreset.LOW_LATENCY) {
-            return "Spotty Wi-Fi: try lowering Stream quality on handheld or Wi-Fi Smooth in TV Settings";
+            return "Unstable stream: try lowering Stream quality on handheld or Wi-Fi Smooth in TV Settings";
         }
-        return "Spotty Wi-Fi: try lowering Stream quality to Low (720p) on handheld";
+        return "Unstable stream: try lowering Stream quality to Low (720p) on handheld";
     }
 
     /** Returns true if {@code buf[0..len)} begins with the big-endian 4-byte control magic. */

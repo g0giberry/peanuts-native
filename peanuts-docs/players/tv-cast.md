@@ -2,7 +2,7 @@
 
 Peanuts TV Cast streams a running game directly from your Android handheld to an Android TV device running the Peanuts TV receiver app over your local network, keeping the handheld screen free for controls or a companion display.
 
-This feature is currently an experimental prototype on the `feat/tv-cast` branch. It is not yet part of the stable launcher UI.
+Peanuts TV Cast is available in beta on the `feat/tv-cast` branch ahead of stable release.
 
 ## Design principle: plug-and-play first
 

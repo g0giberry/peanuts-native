@@ -183,14 +183,29 @@ public final class CastDiagnosticsJvmTest {
         };
         // 0.1.5: tv_gpu round-trip without false PII redaction + new PNST fields
         in.tvGpu = "Mali-G31 (ES3.2, pt=1) 1.5GB";
+        in.txDrops = 7;
+        in.netDrops = 2;
+        in.decDrops = 3;
         String fullJson = CastDiagnostics.buildReportJson(in);
         check(fullJson.contains("\"tv_gpu\": \"Mali-G31 (ES3.2, pt=1) 1.5GB\""), "tv_gpu preserved unredacted");
+        check(fullJson.contains("\"tx_drops\": 7"), "tx_drops emitted");
+        check(fullJson.contains("\"net_drops\": 2"), "net_drops emitted");
+        check(fullJson.contains("\"dec_drops\": 3"), "dec_drops emitted");
+        in.netDrops = -1L;
+        in.decDrops = -1L;
+        String compatJson = CastDiagnostics.buildReportJson(in);
+        check(!compatJson.contains("\"net_drops\""), "unknown net_drops omitted for 0.1.5 TV compat");
+        check(!compatJson.contains("\"dec_drops\""), "unknown dec_drops omitted for 0.1.5 TV compat");
         java.util.Map<String, String> pnst015 = CastDiagnostics.parseFlatJson(
-                "{\"tv_gpu\":\"Mali-G31 (ES3.2, pt=1) 1.5GB\",\"tv_vh\":true,"
+                "{\"tv_gpu\":\"Mali-G31 (ES3.2, pt=1) 1.5GB\",\"tv_vh\":true,\"tv_1080p60\":false,"
+                + "\"net_drops\":4,\"dec_drops\":9,"
                 + "\"tv_pacer\":\"state=streaming preset=low cush=15ms step=1\","
                 + "\"tv_audio\":\"perf=0 buf=96 adrop=0 atrim=1 under=2\"}");
         eq(pnst015.get("tv_gpu"), "Mali-G31 (ES3.2, pt=1) 1.5GB", "parseFlatJson tv_gpu");
         eq(pnst015.get("tv_vh"), "true", "parseFlatJson tv_vh");
+        eq(pnst015.get("tv_1080p60"), "false", "parseFlatJson tv_1080p60");
+        eq(pnst015.get("net_drops"), "4", "parseFlatJson net_drops");
+        eq(pnst015.get("dec_drops"), "9", "parseFlatJson dec_drops");
         check(pnst015.get("tv_pacer").contains("cush=15ms"), "parseFlatJson cush=");
         check(pnst015.get("tv_audio").contains("buf=96"), "parseFlatJson buf=");
 

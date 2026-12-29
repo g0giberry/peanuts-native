@@ -101,17 +101,26 @@ public final class TvCastSpike {
         public final double encMs;
         public final int idrCount;
         public final String lastError;
+        public final long txDrops;
 
         public EncoderInfo(String name, boolean hardwareAccelerated, int profile, int bitrateMode,
                            boolean latency0, boolean qtiLowLatency, int bitrateMbps,
                            double fps, double encMs, int idrCount, String lastError) {
             this(name, hardwareAccelerated, false, 0, 0, profile, bitrateMode,
-                    latency0, qtiLowLatency, bitrateMbps, fps, encMs, idrCount, lastError);
+                    latency0, qtiLowLatency, bitrateMbps, fps, encMs, idrCount, lastError, 0L);
         }
 
         public EncoderInfo(String name, boolean hardwareAccelerated, boolean configured, int width, int height,
                            int profile, int bitrateMode, boolean latency0, boolean qtiLowLatency,
                            int bitrateMbps, double fps, double encMs, int idrCount, String lastError) {
+            this(name, hardwareAccelerated, configured, width, height, profile, bitrateMode,
+                    latency0, qtiLowLatency, bitrateMbps, fps, encMs, idrCount, lastError, 0L);
+        }
+
+        public EncoderInfo(String name, boolean hardwareAccelerated, boolean configured, int width, int height,
+                           int profile, int bitrateMode, boolean latency0, boolean qtiLowLatency,
+                           int bitrateMbps, double fps, double encMs, int idrCount, String lastError,
+                           long txDrops) {
             this.name = name == null ? "" : name;
             this.hardwareAccelerated = hardwareAccelerated;
             this.configured = configured;
@@ -126,6 +135,7 @@ public final class TvCastSpike {
             this.encMs = encMs;
             this.idrCount = Math.max(0, idrCount);
             this.lastError = lastError == null ? "" : lastError;
+            this.txDrops = Math.max(0L, txDrops);
         }
     }
 
@@ -350,7 +360,7 @@ public final class TvCastSpike {
                 isConfigured ? width : 0, isConfigured ? height : 0,
                 negotiatedProfile, negotiatedBrMode,
                 negotiatedLatency0, negotiatedQtiLowLat, targetBitrateBps / 1_000_000,
-                lastFps, lastEncMs, idrCount, lastError);
+                lastFps, lastEncMs, idrCount, lastError, txDrops);
     }
 
     /** Lists the default H.264/HEVC encoder via {@link MediaCodecList} without allocating a codec. */

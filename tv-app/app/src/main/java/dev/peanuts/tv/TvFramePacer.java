@@ -17,6 +17,8 @@ public final class TvFramePacer {
     private static final int EMA_COOLDOWN_FRAMES = 30;
     private static final int MAX_STEP_VSYNCS = 4;
     private static final int CADENCE_WINDOW_FRAMES = 12;
+    private static final int STEP_UP_CONSECUTIVE_WINDOWS = 2;
+    private static final double STEP_UP_RATIO_THRESHOLD = 1.75;
     private static final int STEP_DOWN_FAST_FRAMES = 6;
     private static final int FAST_DOWN_STALL_COOLDOWN_FRAMES = 8;
     private static final int INTERVAL_RING_SIZE = 300;
@@ -58,6 +60,7 @@ public final class TvFramePacer {
     private int cadenceWinFrames;
     private int cadenceFastFrames;
     private int stepVsyncs = 1;
+    private int stepUpStreak;
     private int fastDownCount;
     private int fastDownSuppress;
     private long emaMarginNs;
@@ -112,6 +115,7 @@ public final class TvFramePacer {
         cadenceWinFrames = 0;
         cadenceFastFrames = 0;
         stepVsyncs = 1;
+        stepUpStreak = 0;
         fastDownCount = 0;
         fastDownSuppress = 0;
         emaMarginNs = 0L;
@@ -136,6 +140,7 @@ public final class TvFramePacer {
         cadenceTotalCount = 0L;
         stepChanges = 0;
         reanchors = 0;
+        stepUpStreak = 0;
     }
 
     /**
@@ -177,6 +182,18 @@ public final class TvFramePacer {
         return 0;
     }
 
+    /**
+     * Startup-grace-aware overload matching {@link TvReceiverPolicy#QUALITY_GRACE_MS} so initial
+     * cadence locking does not widen the jitter cushion prematurely.
+     */
+    public synchronized int adaptWindow(int presented, int slips, int sup, long nowMs, long sessionStartMs) {
+        if (sessionStartMs > 0L && nowMs >= sessionStartMs
+                && (nowMs - sessionStartMs) < TvReceiverPolicy.QUALITY_GRACE_MS) {
+            return 0;
+        }
+        return adaptWindow(presented, slips, sup);
+    }
+
     public synchronized int effectiveCushionMs() {
         return effectiveCushionMs;
     }
@@ -209,6 +226,7 @@ public final class TvFramePacer {
             cadenceWinStartNs = nowNs;
             cadenceWinFrames = 0;
             cadenceFastFrames = 0;
+            stepUpStreak = 0;
             fastDownCount = 0;
             if (freshAnchor) {
                 stepVsyncs = 1;
@@ -312,12 +330,14 @@ public final class TvFramePacer {
             cadenceWinStartNs = nowNs;
             cadenceWinFrames = 0;
             cadenceFastFrames = 0;
+            stepUpStreak = 0;
             return;
         }
         if (stepVsyncs > 1) {
             if (dtNs > stepVsyncs * periodNs * 2L) {
                 fastDownSuppress = FAST_DOWN_STALL_COOLDOWN_FRAMES;
                 fastDownCount = 0;
+                stepUpStreak = 0;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
                 cadenceFastFrames = 0;
@@ -326,6 +346,7 @@ public final class TvFramePacer {
             if (fastDownSuppress > 0) {
                 fastDownSuppress--;
                 fastDownCount = 0;
+                stepUpStreak = 0;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
                 cadenceFastFrames = 0;
@@ -337,6 +358,7 @@ public final class TvFramePacer {
             fastDownCount++;
             if (fastDownCount >= STEP_DOWN_FAST_FRAMES) {
                 stepVsyncs = 1;
+                stepUpStreak = 0;
                 stepChanges++;
                 cadenceWinStartNs = nowNs;
                 cadenceWinFrames = 0;
@@ -365,7 +387,7 @@ public final class TvFramePacer {
         double avgIntervalNs = spanNs / (double) CADENCE_WINDOW_FRAMES;
         double ratio = avgIntervalNs / periodNs;
         int detected;
-        if (ratio < 1.65) {
+        if (ratio < STEP_UP_RATIO_THRESHOLD) {
             detected = 1;
         } else if (ratio < 2.65) {
             detected = 2;
@@ -377,10 +399,21 @@ public final class TvFramePacer {
         if (detected > 1 && fastInWin >= (CADENCE_WINDOW_FRAMES / 2)) {
             detected = 1;
         }
-        if (detected != stepVsyncs) {
+        if (detected > stepVsyncs) {
+            stepUpStreak++;
+            if (stepUpStreak >= STEP_UP_CONSECUTIVE_WINDOWS) {
+                stepVsyncs = detected;
+                stepUpStreak = 0;
+                stepChanges++;
+                emaCooldown = EMA_COOLDOWN_FRAMES;
+            }
+        } else if (detected < stepVsyncs) {
+            stepUpStreak = 0;
             stepVsyncs = detected;
             stepChanges++;
             emaCooldown = EMA_COOLDOWN_FRAMES;
+        } else {
+            stepUpStreak = 0;
         }
     }
 

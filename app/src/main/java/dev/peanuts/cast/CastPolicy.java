@@ -20,6 +20,56 @@ public final class CastPolicy {
     public static final long POOR_QUALITY_GRACE_MS = 5_000L;
     public static final long POOR_QUALITY_WINDOW_MS = 10_000L;
     public static final int POOR_QUALITY_IDR_THRESHOLD = 4;
+    public static final long POOR_QUALITY_BANNER_CLEAR_MS = 60_000L;
+
+    /**
+     * Tracks a persistent in-menu poor-quality warning note that clears when the player lowers
+     * quality, stops casting, or after {@link #POOR_QUALITY_BANNER_CLEAR_MS} without new triggers.
+     */
+    public static final class PoorQualityBanner {
+        private boolean active;
+        private long lastTriggerMs;
+
+        public void onTriggered(long nowMs) {
+            active = true;
+            lastTriggerMs = nowMs;
+        }
+
+        public boolean onCleanSecond(long nowMs) {
+            if (active && nowMs >= lastTriggerMs && (nowMs - lastTriggerMs) >= POOR_QUALITY_BANNER_CLEAR_MS) {
+                active = false;
+                lastTriggerMs = 0L;
+                return true;
+            }
+            return false;
+        }
+
+        public boolean onBitrateChanged(int prevMbps, int nextMbps) {
+            if (active && sanitizeBitrate(nextMbps) < sanitizeBitrate(prevMbps)) {
+                active = false;
+                lastTriggerMs = 0L;
+                return true;
+            }
+            return false;
+        }
+
+        public void reset() {
+            active = false;
+            lastTriggerMs = 0L;
+        }
+
+        public boolean isActive() {
+            return active;
+        }
+
+        public String message(int currentMbps) {
+            if (!active) return null;
+            String notice = poorQualityNotice(currentMbps);
+            return notice != null
+                    ? notice
+                    : "Unstable stream: try Wi-Fi Smooth in Peanuts TV settings.";
+        }
+    }
 
     /**
      * Pure-Java sender-side {@code PNID} cooldown, burst poor-quality detector, and event-ring
@@ -402,11 +452,19 @@ public final class CastPolicy {
         }
     }
 
+    /** Returns a static caution when Max (40 Mbps) is selected, or {@code null} for other presets. */
+    public static String highBitrateCaution(int mbps) {
+        if (sanitizeBitrate(mbps) >= 40) {
+            return "Max (40 Mbps) needs strong 5 GHz / Ethernet and a fast TV decoder; switch to Balanced (20 Mbps) if you see stutters.";
+        }
+        return null;
+    }
+
     /** Returns a one-time poor-Wi-Fi suggestion naming the next lower preset, or {@code null} at Low. */
     public static String poorQualityNotice(int mbps) {
         int next = nextLowerBitrate(mbps);
         if (next <= 0) return null;
-        return "Spotty Wi-Fi: try lowering Stream quality to " + qualitySummary(next) + " in Cast menu";
+        return "Unstable stream: try lowering Stream quality to " + qualitySummary(next) + " in Cast menu";
     }
 
     /**

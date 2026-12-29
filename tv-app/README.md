@@ -1,4 +1,4 @@
-# Peanuts TV receiver (prototype)
+# Peanuts TV receiver
 
 Standalone, zero-dependency Android TV receiver app for Peanuts TV Cast. It listens for low-latency H.264/HEVC video and 48 kHz stereo PCM16 audio over the local network and renders directly to a full-screen `SurfaceView` and low-latency `AudioTrack`.
 

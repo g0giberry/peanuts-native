@@ -28,6 +28,7 @@ final class CastPanelBridge {
             @Override public String connectingTarget() { return game.castConnectingTarget(); }
             @Override public String targetLabel() { return game.castTargetName(); }
             @Override public String statsSummary() { return game.castStatsSummary(); }
+            @Override public String poorQualityNote() { return game.castPoorQualityNote(); }
             @Override public CastHandheldOverlay.Mode handheldMode() { return game.castHandheldMode(); }
             @Override public boolean companionAvailable() { return Companion.hasCompanion(game); }
             @Override public boolean canAutoDocked() { return game.canAutoDocked(); }

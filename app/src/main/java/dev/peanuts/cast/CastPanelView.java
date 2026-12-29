@@ -38,6 +38,7 @@ import dev.peanuts.ui.Sheet;
  */
 public final class CastPanelView extends LinearLayout {
     private static final long DISCOVERY_TIPS_DELAY_MS = 5000L;
+    private static final long RES_SWITCH_DEBOUNCE_MS = 350L;
 
     public interface Host {
         boolean isCasting();
@@ -45,6 +46,7 @@ public final class CastPanelView extends LinearLayout {
         String connectingTarget();
         String targetLabel();
         String statsSummary();
+        String poorQualityNote();
         CastHandheldOverlay.Mode handheldMode();
         boolean companionAvailable();
         boolean canAutoDocked();
@@ -88,6 +90,14 @@ public final class CastPanelView extends LinearLayout {
     private boolean lastConnectingState;
     private int lastActiveBitrate;
     private boolean lastAuto720p;
+    private String lastPoorQualityNote;
+    private int pendingBitrateMbps = -1;
+
+    private final Runnable applyPendingBitrateTask = () -> {
+        int br = pendingBitrateMbps;
+        pendingBitrateMbps = -1;
+        if (br > 0) CastPanelView.this.host.setBitrateMbps(br);
+    };
 
     private final Runnable discoveryTipsTask = () -> {
         if (browsing && discovered.isEmpty() && !CastPanelView.this.host.isCasting()) {
@@ -121,6 +131,7 @@ public final class CastPanelView extends LinearLayout {
         lastConnectingState = host.isConnecting();
         lastActiveBitrate = host.activeBitrateMbps();
         lastAuto720p = host.isAuto720p();
+        lastPoorQualityNote = host.poorQualityNote();
         rebuild();
     }
 
@@ -143,9 +154,17 @@ public final class CastPanelView extends LinearLayout {
             else stopBrowsing();
             rebuild();
         } else {
+            flushPendingBitrate();
             host.setStateListener(null);
             stopBrowsing();
         }
+    }
+
+    private void flushPendingBitrate() {
+        ui.removeCallbacks(applyPendingBitrateTask);
+        int br = pendingBitrateMbps;
+        pendingBitrateMbps = -1;
+        if (br > 0) host.setBitrateMbps(br);
     }
 
     private void startBrowsing() {
@@ -171,13 +190,17 @@ public final class CastPanelView extends LinearLayout {
         boolean nowConnecting = host.isConnecting();
         int nowActiveBr = host.activeBitrateMbps();
         boolean nowAuto720p = host.isAuto720p();
+        String nowPoor = host.poorQualityNote();
         boolean activeMetaChanged = nowCasting
-                && (nowActiveBr != lastActiveBitrate || nowAuto720p != lastAuto720p);
+                && (nowActiveBr != lastActiveBitrate
+                        || nowAuto720p != lastAuto720p
+                        || !java.util.Objects.equals(nowPoor, lastPoorQualityNote));
         if (nowCasting != lastCastingState || nowConnecting != lastConnectingState || activeMetaChanged) {
             lastCastingState = nowCasting;
             lastConnectingState = nowConnecting;
             lastActiveBitrate = nowActiveBr;
             lastAuto720p = nowAuto720p;
+            lastPoorQualityNote = nowPoor;
             if (visible) {
                 if (nowCasting) stopBrowsing();
                 else startBrowsing();
@@ -278,6 +301,9 @@ public final class CastPanelView extends LinearLayout {
 
         if (!host.isConnecting() && host.isOn24GhzWifi() && bitrateMbps > 8) {
             cards.note("2.4 GHz Wi-Fi detected. Use Low (720p) for smoother casting, or switch to 5 GHz.");
+        } else if (!host.isConnecting()) {
+            String caution = CastPolicy.highBitrateCaution(bitrateMbps);
+            if (caution != null) cards.note(caution);
         }
 
         buildQualityRow(cards, bitrateMbps);
@@ -325,8 +351,14 @@ public final class CastPanelView extends LinearLayout {
             cards.note("720p TV detected: started at Low (720p) without changing your saved preference. Slide to override.");
         }
 
-        if (host.isOn24GhzWifi() && shownBr > 8) {
+        String poorNote = host.poorQualityNote();
+        if (poorNote != null) {
+            cards.note(poorNote);
+        } else if (host.isOn24GhzWifi() && shownBr > 8) {
             cards.note("2.4 GHz Wi-Fi detected. Use Low (720p) for smoother casting, or switch to 5 GHz.");
+        } else {
+            String caution = CastPolicy.highBitrateCaution(shownBr);
+            if (caution != null) cards.note(caution);
         }
 
         // Live stream quality notched slider (Low restarts encoder at 720p VBR)
@@ -379,9 +411,24 @@ public final class CastPanelView extends LinearLayout {
                 idx,
                 i -> CastPolicy.qualityValueLabel(CastPolicy.QUALITY_MBPS[i]),
                 i -> {
-                    bitrateMbps = CastPolicy.QUALITY_MBPS[i];
-                    CastPrefs.setBitrateMbps(act, bitrateMbps);
-                    host.setBitrateMbps(bitrateMbps);
+                    int nextBr = CastPolicy.QUALITY_MBPS[i];
+                    bitrateMbps = nextBr;
+                    CastPrefs.setBitrateMbps(act, nextBr);
+                    ui.removeCallbacks(applyPendingBitrateTask);
+                    pendingBitrateMbps = -1;
+                    if (host.isCasting()) {
+                        int activeBr = CastPolicy.sanitizeBitrate(host.activeBitrateMbps());
+                        boolean resChange = CastPolicy.streamHeight(nextBr) != CastPolicy.streamHeight(activeBr);
+                        if (resChange) {
+                            pendingBitrateMbps = nextBr;
+                            ui.postDelayed(applyPendingBitrateTask, RES_SWITCH_DEBOUNCE_MS);
+                        } else {
+                            host.setBitrateMbps(nextBr);
+                        }
+                    } else {
+                        host.setBitrateMbps(nextBr);
+                        rebuild();
+                    }
                 });
         registerFocus(q, "quality");
     }

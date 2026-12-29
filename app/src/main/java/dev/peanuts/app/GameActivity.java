@@ -141,6 +141,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (c != null) c.requestSyncFrame("resume-followup");
     };
     private String castStatsSummary = "";
+    private final dev.peanuts.cast.CastPolicy.PoorQualityBanner castPoorQualityBanner =
+            new dev.peanuts.cast.CastPolicy.PoorQualityBanner();
     private Runnable castPanelListener;
     private android.content.BroadcastReceiver castSpikeReceiver;
 
@@ -149,7 +151,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         activeInstance = this;
         dev.peanuts.ui.GameControls.host(controlsHost = peanutsControls());   // the stats page's console mode and frame rate cap pop-ups
         peanutsCtl = dev.peanuts.ctl.GameLink.register(this);   // the same controls for the adb control's game command, from the launcher's process
-        registerCastSpikeReceiver();
+        if (BuildConfig.DEBUG) registerCastSpikeReceiver();
         fitOrientation();
         // the game stays behind the lock screen (GitHub issue #198: after the lid closed it was drawn over the lock screen, which then had no way to the PIN
         // prompt). Only a control command asks for it (--ez show_when_locked true, as Ondevice's), for test runs on a phone that locks
@@ -2268,6 +2270,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     String castConnectingTarget() { return castConnectingName; }
     String castTargetName() { return castTargetName; }
     String castStatsSummary() { return castStatsSummary; }
+    String castPoorQualityNote() { return tvCast != null ? castPoorQualityBanner.message(castBitrateMbps) : null; }
     int castBitrateMbps() { return castBitrateMbps; }
     boolean isCastAuto720p() { return castAuto720p; }
     dev.peanuts.cast.CastHandheldOverlay.Mode castHandheldMode() {
@@ -2285,7 +2288,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (c != null) c.requestSyncFrame("panel");
     }
     void setCastBitrateMbps(int mbps) {
+        int prevBr = castBitrateMbps;
         int br = dev.peanuts.cast.CastPolicy.sanitizeBitrate(mbps);
+        castPoorQualityBanner.onBitrateChanged(prevBr, br);
         castBitrateMbps = br;
         castAuto720p = false;
         lastCastAuto720p = false;
@@ -2705,6 +2710,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String tvOp = tv.getOrDefault("tv_op_rate", "");
         if (!tvOp.isEmpty()) neg.append(" op=").append(tvOp);
         if (tv.containsKey("tv_vh")) neg.append(" vh=").append("true".equals(tv.get("tv_vh")) ? "1" : "0");
+        if (tv.containsKey("tv_1080p60")) neg.append(" 1080p60=").append("true".equals(tv.get("tv_1080p60")) ? "1" : "0");
         String tvDisp = tv.getOrDefault("tv_display", "");
         if (!tvDisp.isEmpty()) neg.append(" disp=").append(tvDisp);
         in.negotiated = neg.toString().trim();
@@ -2714,9 +2720,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         in.encFps = enc.fps;
         in.encMs = enc.encMs;
         in.idrCount = enc.idrCount;
+        in.txDrops = enc.txDrops;
         in.fps = parseDoubleOr(tv.get("tv_fps"), 0.0);
         in.decodeMs = parseDoubleOr(tv.get("decode_ms"), 0.0);
         in.drops = parseLongOr(tv.get("drops"), 0L);
+        in.netDrops = parseLongOr(tv.get("net_drops"), -1L);
+        in.decDrops = parseLongOr(tv.get("dec_drops"), -1L);
         in.tvPacer = tv.getOrDefault("tv_pacer", "");
         in.tvColor = tv.getOrDefault("tv_color", "");
         in.audioUnderruns = (int) parseLongOr(tv.get("audio_underruns"), 0L);
@@ -2875,6 +2884,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 new dev.peanuts.cast.TvCastSpike.Listener() {
                     @Override public void onStats(String summary) {
                         castStatsSummary = summary;
+                        castPoorQualityBanner.onCleanSecond(android.os.SystemClock.elapsedRealtime());
                         if (castOverlay != null) castOverlay.updateStats(summary);
                         notifyCastPanel();
                     }
@@ -2902,6 +2912,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     }
                     @Override public void onPoorQuality() {
                         if (tvCast != castRef[0]) return;
+                        castPoorQualityBanner.onTriggered(android.os.SystemClock.elapsedRealtime());
+                        notifyCastPanel();
                         if (castHandheldMode() == dev.peanuts.cast.CastHandheldOverlay.Mode.OLED) return;
                         String msg = dev.peanuts.cast.CastPolicy.poorQualityNotice(castBitrateMbps);
                         if (msg != null) showCastNotice(msg);
@@ -2933,6 +2945,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         lastCastAuto720p = auto720p;
         castSessionId = sessionId;
         castFirstFrameSent = false;
+        castPoorQualityBanner.reset();
         castStatsSummary = "Starting encoder...";
         dev.peanuts.cast.CastPrefs.saveLastTarget(this, host, videoPort, controlPort, audioPort, label, svc);
         dev.peanuts.cast.CastPrefs.setSessionActive(this, true);
@@ -2982,6 +2995,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         castTargetHost = "";
         castTargetService = "";
         castStatsSummary = "";
+        castPoorQualityBanner.reset();
         castAuto720p = false;
         castStoppedAt = 0;
         castWasScreenOff = false;
