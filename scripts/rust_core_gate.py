@@ -123,6 +123,7 @@ LF_CHECK_ROOTS = [
     "engine/include/pn_engine_config.h",
     "engine/include/pn_gpu_hal.h",
     "engine/include/pn_framegen.h",
+    "engine/include/pn_upscale.h",
     "engine/include/pn_scheduler.h",
     "engine/include/pn_pso.h",
     "engine/include/pn_memory.h",

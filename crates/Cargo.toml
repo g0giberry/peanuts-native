@@ -14,6 +14,7 @@ members = [
     "rt-memory",
     "rt-texture",
     "rt-framegen",
+    "rt-upscale",
     "rt-companion",
     "conformance",
     "nvn-ir-gen",

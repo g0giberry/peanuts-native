@@ -27,6 +27,7 @@ pub use rt_pso;
 pub use rt_rendergraph;
 pub use rt_scheduler;
 pub use rt_texture;
+pub use rt_upscale;
 pub use rt_vk_backend;
 
 mod nx_aes;

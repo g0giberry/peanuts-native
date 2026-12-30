@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LAYERS = {
     "rt-config": "base", "rt-gpu-hal": "base", "rt-ir": "base", "arm32-core": "base",
     "rt-memory": "runtime", "rt-rendergraph": "runtime", "rt-scheduler": "runtime", "rt-pso": "runtime", "rt-texture": "runtime",
-    "rt-framegen": "runtime", "rt-companion": "runtime", "rt-horizon": "runtime", "rt-multiplayer": "runtime",
+    "rt-framegen": "runtime", "rt-upscale": "runtime", "rt-companion": "runtime", "rt-horizon": "runtime", "rt-multiplayer": "runtime",
     "rt-vk-backend": "backend", "rt-nvn": "backend", "rt-arm32": "backend",
     "archives": "build", "shader-split": "build", "spv-passes": "build", "rewriter": "build", "android-pack-jni": "build",
     "peanuts-pack": "build", "golden": "build", "nx-romfs": "build", "arm32-xlate": "build",

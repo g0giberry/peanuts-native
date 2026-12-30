@@ -1,0 +1,97 @@
+// Peanuts Native - Tier 2 fused depth + camera-UBO reprojection + YCoCg convert pass
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx
+#version 450
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform highp sampler2D InputDepth;
+layout(set = 0, binding = 1) uniform highp sampler2D InputColor;
+#ifdef T2_YCC_RGB10A2
+layout(set = 0, binding = 4, rgb10_a2) uniform writeonly image2D YCoCgColor;
+#else
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D YCoCgColor;
+#endif
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D MotionDepthAlphaBuffer;
+
+layout(push_constant) uniform P {
+    vec4 m0;    // rows 0..3 of clipToPrevClip = prevVP * inv(curVP)
+    vec4 m1;
+    vec4 m2;
+    vec4 m3;
+    ivec4 info; // x=iw, y=ih, z=gl_depth (1=[-1,1], 0=[0,1]), w=rev_z (1=already revZ)
+    vec4 misc;  // x=yflip (1=neg vp height), y=cur_jx_uv, z=cur_jy_uv, w=reset
+    vec4 extra; // x=mv_sign, y=hdr_tm (1=Reinhard tonemap linear HDR), z=sx, w=sy
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lim = pc.info.xy - 1;
+    if (p.x >= pc.info.x || p.y >= pc.info.y) {
+        return;
+    }
+
+    ivec2 base = ivec2(pc.extra.zw);
+    vec3 raw = texelFetch(InputColor, base + p, 0).xyz;
+    vec3 c = mix(max(raw, vec3(0.0)), vec3(0.0),
+                 bvec3(isnan(raw.x) || isinf(raw.x), isnan(raw.y) || isinf(raw.y), isnan(raw.z) || isinf(raw.z)));
+    if (pc.extra.y > 0.5) {
+        c /= max(max(c.x, c.y), c.z) + 1.0;
+    } else {
+        c = clamp(c, vec3(0.0), vec3(1.0));
+    }
+    float Y = 0.25 * (c.x + 2.0 * c.y + c.z);
+    float Co = clamp(0.5 * c.x + 0.5 - 0.5 * c.z, 0.0, 1.0);
+    float Cg = clamp(Y + Co - c.x, 0.0, 1.0);
+#ifdef T2_YCC_RGB10A2
+    imageStore(YCoCgColor, p, vec4(Y, Co, Cg, 0.0));
+#else
+    imageStore(YCoCgColor, p, vec4(Y, Co - 0.5, Cg - 0.5, 0.0));
+#endif
+
+    float nz = 0.0;
+    float d_near = (pc.info.w != 0) ? 0.0 : 1.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float d = texelFetch(InputDepth, base + clamp(p + ivec2(dx, dy), ivec2(0), lim), 0).r;
+            if (isnan(d) || isinf(d)) {
+                continue;
+            }
+            float rd = (pc.info.w != 0) ? d : (1.0 - d);
+            if (rd >= nz) {
+                nz = rd;
+                d_near = d;
+            }
+        }
+    }
+
+    float ds = (pc.info.w != 0) ? max(d_near, 1.0e-5) : min(d_near, 0.99999);
+    float z_ndc = (pc.info.z != 0) ? (2.0 * ds - 1.0) : ds;
+
+    vec2 uv = (vec2(p) + vec2(0.5)) / vec2(pc.info.xy);
+    vec2 u_unjit = uv - pc.misc.yz;
+
+    float x_ndc = 2.0 * u_unjit.x - 1.0;
+    float y_ndc = (pc.misc.x > 0.5) ? (1.0 - 2.0 * u_unjit.y) : (2.0 * u_unjit.y - 1.0);
+
+    vec4 cur = vec4(x_ndc, y_ndc, z_ndc, 1.0);
+    vec4 prev = vec4(dot(pc.m0, cur), dot(pc.m1, cur), dot(pc.m2, cur), dot(pc.m3, cur));
+
+    vec2 vel = vec2(0.0);
+    if (pc.misc.w < 0.5 && abs(prev.w) > 1.0e-6) {
+        vec2 pndc = prev.xy / prev.w;
+        float py = (pc.misc.x > 0.5) ? (0.5 - 0.5 * pndc.y) : (0.5 * pndc.y + 0.5);
+        vec2 puv = vec2(0.5 * pndc.x + 0.5, py);
+        vel = puv - u_unjit;
+        if (any(isnan(vel)) || any(isinf(vel))) {
+            vel = vec2(0.0);
+        } else {
+            vel = clamp(vel, vec2(-2.0), vec2(2.0));
+        }
+    }
+
+    vec2 motion = -2.0 * vel * pc.extra.x;
+    imageStore(MotionDepthAlphaBuffer, p, vec4(motion, nz, 0.0));
+}

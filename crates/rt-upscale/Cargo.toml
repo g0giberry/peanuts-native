@@ -1,0 +1,15 @@
+[package]
+name = "rt-upscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+description = "Temporal upscaler planner, GSR 2 tunes, Tier 2 camera reprojection, SPIR-V modules, transform math, PNG capture, and profiler"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+crc32fast.workspace = true
+miniz_oxide.workspace = true
+rt-config = { path = "../rt-config" }

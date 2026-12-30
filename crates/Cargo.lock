@@ -691,6 +691,7 @@ dependencies = [
  "rt-rendergraph",
  "rt-scheduler",
  "rt-texture",
+ "rt-upscale",
  "rt-vk-backend",
 ]
 
@@ -760,6 +761,15 @@ version = "0.3.0-alpha.1"
 dependencies = [
  "rt-config",
  "rt-ir",
+]
+
+[[package]]
+name = "rt-upscale"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+ "rt-config",
 ]
 
 [[package]]
