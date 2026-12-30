@@ -284,7 +284,7 @@ public final class Prefs {
     /** The recommended frame rate cap as the launcher stores it (Recommend.cap), null for none */
     static Integer recCap(Context c, String titleId) { return Recommend.cap(rec(c, titleId, Recommend.FPS_CAP), limited(titleId)); }
     /** Game settings › Reset to defaults: every choice of the game's own back to the main screen's default (Extra environment's lines stay) */
-    static final String[] GAME_SETTINGS = {"window", "render_pct", "gfx_quality", "fps_cap", "gpu_driver", "gpu_ts", "pause_return", "ndsr_choice2", "ndsr_sharp", "drs2", "ram_saver", "decouple", "hold60", "full_vegetation", "gsr2_clarity", "dlss_sharp", "dlss_mode", "tupscale_sharp", "scene_res", "res_preset", "aspect", "cheats", "console_mode", "res_scale", "fg_choice", "lsfg"};   // console_mode (ScreenMode), res_scale (ResScale); fg_choice: the frame generator (Lsfg.choice), lsfg: its older on / off (moved by Lsfg.migrate)
+    static final String[] GAME_SETTINGS = {"window", "render_pct", "gfx_quality", "fps_cap", "gpu_driver", "gpu_ts", "pause_return", "ndsr_choice2", "ndsr_sharp", "drs2", "ram_saver", "decouple", "hold60", "full_vegetation", "gsr2_clarity", "dlss_sharp", "dlss_mode", "tupscale_sharp", "tupscale_res", "scene_res", "res_preset", "aspect", "cheats", "console_mode", "res_scale", "fg_choice", "lsfg"};   // console_mode (ScreenMode), res_scale (ResScale); fg_choice: the frame generator (Lsfg.choice), lsfg: its older on / off (moved by Lsfg.migrate)
     static void resetGame(Context c, String titleId) {
         SharedPreferences.Editor e = of(c).edit();
         for (String k : GAME_SETTINGS) e.remove(gameKey(k, titleId));

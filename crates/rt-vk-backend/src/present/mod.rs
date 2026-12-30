@@ -17,7 +17,7 @@ mod passes;
 mod scale;
 /// cbindgen:ignore
 mod shaders;
-mod swapchain;
+pub(crate) mod swapchain;
 /// cbindgen:ignore
 mod vk;
 

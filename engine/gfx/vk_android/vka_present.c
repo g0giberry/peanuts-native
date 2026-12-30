@@ -368,7 +368,7 @@ static int present_one(const pq_item *it) {
     vk.vkBeginCommandBuffer(cb, &bi);
     // DM_RES_SCALE (vka_tex.c vka_resscale.inc): from here to the command buffer's end the window texture's size, scale and handle are read under vka_rs_mu,
     // which a change of its scale on the recording thread only tries to take (the present holds the texture across frames, so its holds cannot stand for "in use now")
-    int rs_lock = vka_rs_on(); if (rs_lock) pthread_mutex_lock(&vka_rs_mu);
+    pthread_mutex_lock(&vka_rs_mu);
     const uint32_t order = vka_rt_cfg() ? vka_rt_cfg()->present.pacing & PN_SCHED_PRESENT_ORDER : 0;
     if (order) vka_barrier(cb);   // DM_VK_PRESENT_ORDER: the frame's writes, which no semaphore makes visible then (pn_sched_present_waits)
     int cx = 0, cy = 0, cw = im ? (int)im->w : 1, ch = im ? (int)im->h : 1;
@@ -453,7 +453,7 @@ static int present_one(const pq_item *it) {
     if (!it->src) pn_vkb_pane_record(g_vkp, cb, k, im, cx, cy, cw, ch, vka_present_origin_ll(), vka_swap_rb());
     if (rb) vka_rb_record(cb);   // texture readback: a companion's queued copies ride in this command buffer (above)
     vk.vkEndCommandBuffer(cb);
-    if (rs_lock) pthread_mutex_unlock(&vka_rs_mu);   // (above)
+    pthread_mutex_unlock(&vka_rs_mu);   // (above)
     VkSemaphore ws[2] = {g_fr[k].acq, V.tl}; uint64_t wv[2] = {0, it->fence}; VkPipelineStageFlags st[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};   // the image's first barrier is ALL_COMMANDS
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 2, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = wv};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = it->fence ? 2 : 1, .pWaitSemaphores = ws, .pWaitDstStageMask = st,
@@ -607,10 +607,10 @@ static void *present_main(void *arg) {
         vka_img *gen[VKA_FG_MAX];
         double hold = 0, out_period = 0;
         uint64_t fg_wait_ns = 0;   // frame generation: the images shown before this frame, each for hold seconds
-        if (vka_rs_on()) pthread_mutex_lock(&vka_rs_mu);   // DM_RES_SCALE: frame generation reads the window texture's size and handle too (present_one)
+        pthread_mutex_lock(&vka_rs_mu);   // DM_RES_SCALE: frame generation reads the window texture's size and handle too (present_one)
         int ng = g_sc.surface ? vka_fg_frame(it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence, (int)it.t.d.format,
                                        (double)prev_acq_ns / 1e9, (double)(pq_wait_ns + prev_gpu_ns) / 1e9, gen, &hold, &out_period, &fg_wait_ns) : 0;
-        if (vka_rs_on()) pthread_mutex_unlock(&vka_rs_mu);
+        pthread_mutex_unlock(&vka_rs_mu);
         double game_period = it.period;
         g_fg_on = out_period > 0;
         g_fg_n = ng;

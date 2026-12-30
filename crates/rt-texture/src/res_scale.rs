@@ -4,17 +4,88 @@
 //! scaled images and rectangles, and the shapes kept at 1x. What a shader module does with the scale is
 //! `crates/rt-pso/src/res_scale.rs`. Both were `vka_resscale.h`.
 //!
-//! The factor is kept in quarters (2 = 0.5x, 3 = 0.75x, 4 = 1x: off, 5 = 1.25x, 6 = 1.5x, 8 = 2x), so every size and
-//! rectangle is integer arithmetic and the same on every device. A scaled image is the texture's size times the factor,
-//! rounded down, at least 1 a side. A rectangle the game names in the texture's pixels (a scissor, a clear, a copy
-//! region, the present's crop) becomes the image's pixels by rounding both of its edges down: two rectangles that touch
-//! still touch, with neither a gap nor a doubled row between them, and one that covers the texture covers the image
-//! exactly.
+//! The factor is kept in quarters (2 = 0.5x, 3 = 0.75x, 4 = 1x: off, 5 = 1.25x, 6 = 1.5x, 8 = 2x) for `DM_RES_SCALE`,
+//! or packed as `(num << 12) | den` (`q >= 0x1000`, 12-bit reduced numerator and denominator, `1..=4095`) for arbitrary
+//! rational scales such as `6/5` (`1600x900 -> 1920x1080`) or `4/3` (`1080p -> 1440p`), so every size and rectangle is
+//! integer arithmetic and the same on every device. A scaled image is the texture's size times the factor, rounded down,
+//! at least 1 a side. A rectangle the game names in the texture's pixels (a scissor, a clear, a copy region, the present's
+//! crop) becomes the image's pixels by rounding both of its edges down: two rectangles that touch still touch, with
+//! neither a gap nor a doubled row between them, and one that covers the texture covers the image exactly.
 
+use crate::image::PnTexImg;
 use core::ffi::{c_char, c_int};
 
 /// The factor's unit: quarters.
 pub const PN_TEX_RS_ONE: u32 = 4;
+
+const NVN_TEXTURE_TARGET_2D: i32 = 0x1;
+const NVN_TEXTURE_FLAGS_VIDEO_DECODE: i32 = 0x2;
+const NVN_TEXTURE_FLAGS_IMAGE: i32 = 0x4;
+const NVN_TEXTURE_FLAGS_LINEAR: i32 = 0x10;
+const NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET: i32 = 0x40;
+const VK_IMAGE_USAGE_STORAGE_BIT: u32 = 0x8;
+const RATIONAL_MASK: u32 = 0xFFF;
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Decodes `q` into `(num, den)`: legacy quarter-steps `q < 0x1000` decode as `(q, 4)`;
+/// packed rationals `q >= 0x1000` decode as `((q >> 12) & 0xFFF, q & 0xFFF)`.
+#[inline]
+fn ratio(q: u32) -> (u32, u32) {
+    if q < 0x1000 {
+        (q.max(1), 4)
+    } else {
+        let num = (q >> 12) & RATIONAL_MASK;
+        let den = q & RATIONAL_MASK;
+        if num == 0 || den == 0 {
+            (1, 1)
+        } else {
+            (num, den)
+        }
+    }
+}
+
+/// Packs an arbitrary rational scale `num / den` into the `u32` scale word (`<= 24` bits).
+///
+/// Returns [`PN_TEX_RS_ONE`] (`4`) when `num == 0`, `den == 0`, or `num == den`.
+/// Reduced factors with `den == 4 && num <= 64` keep their legacy quarter encoding.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_rs_pack(mut num: u32, mut den: u32) -> u32 {
+    if num == 0 || den == 0 || num == den {
+        return PN_TEX_RS_ONE;
+    }
+    let g = gcd(num, den);
+    num /= g;
+    den /= g;
+    if den <= 4 && 4 % den == 0 {
+        let q = num.saturating_mul(4 / den);
+        if q <= 64 {
+            return q;
+        }
+    }
+    while num > RATIONAL_MASK || den > RATIONAL_MASK {
+        num = (num >> 1).max(1);
+        den = (den >> 1).max(1);
+    }
+    if num == den {
+        return PN_TEX_RS_ONE;
+    }
+    (num << 12) | den
+}
+
+/// Returns the floating-point scale factor for `q` (`1.0` when `num == den`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_rs_float(q: u32) -> f32 {
+    let (n, d) = ratio(q);
+    if n == d { 1.0 } else { n as f32 / d as f32 }
+}
 
 unsafe extern "C" {
     fn strtod(s: *const c_char, end: *mut *mut c_char) -> f64;
@@ -44,14 +115,16 @@ pub unsafe extern "C" fn pn_tex_rs_parse(s: *const c_char) -> u32 {
 /// An image side of a texture side `v`: rounded down, at least 1.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_rs_dim(v: u32, q: u32) -> u32 {
-    let r = (u64::from(v) * u64::from(q)) >> 2;
+    let (n, d) = ratio(q);
+    let r = (u64::from(v) * u64::from(n)) / u64::from(d);
     if r != 0 { r as u32 } else { 1 }
 }
 
 /// An edge at texture pixel `v` as the image's pixel: rounded down (toward minus infinity, for the negative origins a
 /// scissor may have).
 fn px(v: i64, q: u32) -> i64 {
-    v.wrapping_mul(i64::from(q)) >> 2
+    let (n, d) = ratio(q);
+    v.wrapping_mul(i64::from(n)).div_euclid(i64::from(d))
 }
 
 /// The span `x0..x1` of texture pixels as image pixels: both edges rounded down. A span that was not empty keeps at least
@@ -128,7 +201,10 @@ pub unsafe extern "C" fn pn_tex_rs_region(
 /// question).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_rs_bytes(bytes: u64, q: u32) -> u64 {
-    bytes.wrapping_mul(q.into()).wrapping_mul(q.into()) / 16
+    let (n, d) = ratio(q);
+    let n128 = u128::from(n);
+    let d128 = u128::from(d);
+    ((u128::from(bytes) * n128 * n128) / (d128 * d128)) as u64
 }
 
 pub const PN_TEX_RS_DENY_MAX: usize = 256;
@@ -208,6 +284,79 @@ pub unsafe extern "C" fn pn_tex_rs_deny(
     };
     t.n += 1;
     1
+}
+
+/// Checks whether `im` satisfies all permanent resolution-scale eligibility rules (`rs_can_locked` in `vka_resscale.inc`).
+///
+/// # Safety
+/// `im` and `deny`, when non-null, must point to valid readable structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_tex_rs_can_image(
+    im: *const PnTexImg,
+    q: u32,
+    pot: bool,
+    max_dim: u32,
+    color_blit_ok: bool,
+    deny: *const PnTexRsDeny,
+) -> bool {
+    if im.is_null() {
+        return false;
+    }
+    // SAFETY: valid per contract.
+    let im = unsafe { &*im };
+    if im.rs_no != 0 || im.inited == 0 {
+        return false;
+    }
+    let d = &im.d;
+    if im.mode != 0
+        || im.from_mem != 0
+        || im.track != 0
+        || im.vtrack != 0
+        || im.wt != 0
+        || im.is_video != 0
+        || !im.rs.is_null()
+        || !im.vpool.is_null()
+        || im.soft != 0
+        || im.base != 0
+        || im.gl_ahb != 0
+    {
+        return false;
+    }
+    if d.target != NVN_TEXTURE_TARGET_2D
+        || im.layers != 1
+        || im.levels != 1
+        || im.samples != 1
+        || im.depth != 1
+        || im.f.bw > 1
+    {
+        return false;
+    }
+    if (d.flags
+        & (NVN_TEXTURE_FLAGS_LINEAR
+            | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET
+            | NVN_TEXTURE_FLAGS_VIDEO_DECODE))
+        != 0
+    {
+        return false;
+    }
+    if !pot && d.width == d.height && (d.width & (d.width.wrapping_sub(1))) == 0 {
+        return false;
+    }
+    if pn_tex_rs_dim(d.width, q) > max_dim || pn_tex_rs_dim(d.height, q) > max_dim {
+        return false;
+    }
+    if im.f.kind <= 2 && !color_blit_ok {
+        return false;
+    }
+    if !deny.is_null()
+        && unsafe { pn_tex_rs_denied(deny, d.width, d.height, im.f.vk as u32, d.flags as u32) }
+    {
+        return false;
+    }
+    if (im.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 && (d.flags & NVN_TEXTURE_FLAGS_IMAGE) == 0 {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -393,5 +542,115 @@ mod tests {
         assert_eq!(t.n as usize, PN_TEX_RS_DENY_MAX);
         assert_eq!(deny(&mut t, 1280, 720, 37, 8, 0), 0);
         assert!(denied(&t, 255, 1, 1, 0));
+    }
+
+    #[test]
+    fn rational_scales_pack_roundtrip_and_tile() {
+        let q_6_5 = pn_tex_rs_pack(6, 5);
+        assert!((0x1000..=0x00FF_FFFF).contains(&q_6_5));
+        assert_eq!(
+            (pn_tex_rs_dim(1600, q_6_5), pn_tex_rs_dim(900, q_6_5)),
+            (1920, 1080)
+        );
+        assert!((pn_tex_rs_float(q_6_5) - 1.2).abs() < 1e-6);
+
+        let q_4_3 = pn_tex_rs_pack(4, 3);
+        assert_eq!(
+            (pn_tex_rs_dim(1920, q_4_3), pn_tex_rs_dim(1080, q_4_3)),
+            (2560, 1440)
+        );
+        assert!((pn_tex_rs_float(q_4_3) - (4.0 / 3.0)).abs() < 1e-6);
+
+        let q_8_5 = pn_tex_rs_pack(8, 5);
+        assert_eq!(
+            (pn_tex_rs_dim(1600, q_8_5), pn_tex_rs_dim(900, q_8_5)),
+            (2560, 1440)
+        );
+
+        let q_12_5 = pn_tex_rs_pack(12, 5);
+        assert_eq!(
+            (pn_tex_rs_dim(1600, q_12_5), pn_tex_rs_dim(900, q_12_5)),
+            (3840, 2160)
+        );
+
+        // Legacy quarter encoding preserved for exact quarter factors.
+        assert_eq!(pn_tex_rs_pack(2, 1), 8);
+        assert_eq!(pn_tex_rs_pack(3, 2), 6);
+        assert_eq!(pn_tex_rs_pack(1920, 1920), PN_TEX_RS_ONE);
+        assert_eq!(pn_tex_rs_pack(0, 5), PN_TEX_RS_ONE);
+        assert_eq!(pn_tex_rs_pack(5, 0), PN_TEX_RS_ONE);
+        assert_eq!(pn_tex_rs_float(PN_TEX_RS_ONE), 1.0);
+        assert_eq!(pn_tex_rs_float(8), 2.0);
+        assert_eq!(
+            (pn_tex_rs_dim(1920, 8), pn_tex_rs_dim(1080, 8)),
+            (3840, 2160)
+        );
+
+        // Bytes scale quadratically with rational factor.
+        assert_eq!(pn_tex_rs_bytes(1000, q_6_5), 1440);
+        assert_eq!(pn_tex_rs_bytes(900, q_4_3), 1600);
+
+        // Negative scissor edges round toward minus infinity.
+        assert_eq!(px(-1, q_6_5), -2);
+        assert_eq!(px(-5, q_6_5), -6);
+        assert_eq!(px(-1, q_4_3), -2);
+
+        // Touching spans tile without gaps for rational factors.
+        for q in [q_6_5, q_4_3, q_8_5, q_12_5] {
+            let side = 120i64;
+            let lim = i64::from(pn_tex_rs_dim(side as u32, q));
+            let mut prev = 0;
+            let mut x = 0;
+            while x < side {
+                let (a, b) = span(x, (x + 7).min(side), q);
+                assert_eq!(a, prev, "gap or overlap at {x} q={q:#x}");
+                assert!(b > a);
+                prev = b;
+                x += 7;
+            }
+            assert_eq!(prev, lim);
+            assert_eq!(
+                region(0, side as i32, side as u32, q),
+                Some((0, lim as i32))
+            );
+        }
+    }
+
+    #[test]
+    fn can_image_checks_permanent_eligibility() {
+        let mut im: PnTexImg = unsafe { core::mem::zeroed() };
+        im.inited = 1;
+        im.d.target = NVN_TEXTURE_TARGET_2D;
+        im.d.width = 1600;
+        im.d.height = 900;
+        im.d.flags = 0;
+        im.layers = 1;
+        im.levels = 1;
+        im.samples = 1;
+        im.depth = 1;
+        im.f.bw = 1;
+        im.f.kind = 0;
+        im.f.vk = 64;
+        let deny = PnTexRsDeny {
+            n: 0,
+            e: [PnTexRsShape::default(); PN_TEX_RS_DENY_MAX],
+        };
+        let q = pn_tex_rs_pack(6, 5);
+        assert!(unsafe { pn_tex_rs_can_image(&im, q, false, 16384, true, &deny) });
+        assert!(!unsafe { pn_tex_rs_can_image(&im, q, false, 16384, false, &deny) });
+        assert!(!unsafe { pn_tex_rs_can_image(&im, q, false, 1024, true, &deny) });
+        im.gl_ahb = 1;
+        assert!(!unsafe { pn_tex_rs_can_image(&im, q, false, 16384, true, &deny) });
+        im.gl_ahb = 0;
+        im.d.width = 1024;
+        im.d.height = 1024;
+        assert!(!unsafe { pn_tex_rs_can_image(&im, q, false, 16384, true, &deny) });
+        assert!(unsafe { pn_tex_rs_can_image(&im, q, true, 16384, true, &deny) });
+        im.d.width = 1600;
+        im.d.height = 900;
+        im.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        assert!(!unsafe { pn_tex_rs_can_image(&im, q, false, 16384, true, &deny) });
+        im.d.flags = NVN_TEXTURE_FLAGS_IMAGE;
+        assert!(unsafe { pn_tex_rs_can_image(&im, q, false, 16384, true, &deny) });
     }
 }

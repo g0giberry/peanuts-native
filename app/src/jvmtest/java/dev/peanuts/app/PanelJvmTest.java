@@ -57,10 +57,12 @@ public final class PanelJvmTest {
         for (int c = -1; c < 7; c++) for (String l : DlssTune.lines(0, 2, 3, c, 0.25f)) check(!l.startsWith("DM_VK_NDSR"), "no NDSR line");
         // Switch 1 Tier 2 temporal upscaling (TupscaleTune): sharpness off by default (0), clamped
         check(TupscaleTune.SHARP_DEFAULT == 0, "tupscale default sharpness");
-        check(TupscaleTune.lines(false, 2, 0).equals(java.util.List.of("DM_VK_TUPSCALE=0", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0")), "tupscale off lines");
-        check(TupscaleTune.lines(true, 3, 2).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=3", "DM_VK_TUPSCALE_SHARP=10")), "tupscale on lines (safe no-jitter default)");
-        check(TupscaleTune.lines(false, 9, -1).equals(TupscaleTune.lines(false, 2, 0)), "tupscale off out of range: defaults");
-        check(TupscaleTune.lines(true, 9, -1).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0")), "tupscale on out of range: defaults");
+        check(TupscaleTune.RES_DEFAULT == 0 && TupscaleTune.RES_VALUES[0].equals("auto") && TupscaleTune.RES_VALUES[3].equals("1440"), "tupscale default output target");
+        check(TupscaleTune.lines(false, 2, 0).equals(java.util.List.of("DM_VK_TUPSCALE=0", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0", "DM_VK_TUPSCALE_RES=auto")), "tupscale off lines");
+        check(TupscaleTune.lines(true, 3, 2).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=3", "DM_VK_TUPSCALE_SHARP=10", "DM_VK_TUPSCALE_RES=auto")), "tupscale on lines (safe no-jitter default)");
+        check(TupscaleTune.lines(true, 2, 0, 3).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0", "DM_VK_TUPSCALE_RES=1440")), "tupscale 1440p target");
+        check(TupscaleTune.lines(false, 9, -1, 99).equals(TupscaleTune.lines(false, 2, 0, 0)), "tupscale off out of range: defaults");
+        check(TupscaleTune.lines(true, 9, -1, -1).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0", "DM_VK_TUPSCALE_RES=auto")), "tupscale on out of range: defaults");
         // The panel's presets: Normal is the panel as it was (420 dp, at most 55 % of the width), each larger one wider, taller rows and larger text
         check(PanelLook.widthPx(1, 3f, 2400) == 1260, "normal: 420 dp: " + PanelLook.widthPx(1, 3f, 2400));
         check(PanelLook.widthPx(1, 3f, 1600) == 880, "normal: 55 % of a narrow screen: " + PanelLook.widthPx(1, 3f, 1600));

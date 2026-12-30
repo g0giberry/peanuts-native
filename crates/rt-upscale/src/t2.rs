@@ -636,6 +636,128 @@ pub unsafe extern "C" fn pn_upscale_t2_should_hook(
     }
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Resolve the target output height for Switch 1 Tier 2 selective-`dst` upscaling.
+///
+/// `res_setting`: `0` = auto (panel height capped at 1080p), `1` = game native (disabled, returns `0`),
+/// `2` = match display (`panel_h` clamped to `720..=2160`), `720..=2160` = explicit height,
+/// `> 2160` = clamped to `2160`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_upscale_t2_target_height(res_setting: u32, panel_h: u32) -> u32 {
+    match res_setting {
+        1 => 0,
+        0 => {
+            if panel_h > 0 {
+                panel_h.min(1080)
+            } else {
+                1080
+            }
+        }
+        2 => {
+            if panel_h > 0 {
+                panel_h.clamp(720, 2160)
+            } else {
+                1080
+            }
+        }
+        720..=2160 => res_setting,
+        n if n > 2160 => 2160,
+        _ => 0,
+    }
+}
+
+/// Compute the reduced rational scale `out_num / out_den` to promote a `(guest_w, guest_h)`
+/// destination target up to `target_h` (capped at `4x` and `max_dim`).
+///
+/// Returns `1` when promotion should be applied, or `0` (writing `1/1`) when disabled, invalid,
+/// already at/above `target_h`, over `4x`, or over `max_dim`.
+///
+/// # Safety
+/// `out_num` and `out_den`, when non-null, must be writable for one `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_upscale_t2_dst_ratio(
+    guest_w: u32,
+    guest_h: u32,
+    target_h: u32,
+    max_dim: u32,
+    out_num: *mut u32,
+    out_den: *mut u32,
+) -> c_int {
+    let write = |n: u32, d: u32| {
+        if !out_num.is_null() {
+            unsafe { *out_num = n };
+        }
+        if !out_den.is_null() {
+            unsafe { *out_den = d };
+        }
+    };
+    if target_h == 0 || guest_w < 400 || guest_h < 225 || guest_h >= target_h {
+        write(1, 1);
+        return 0;
+    }
+    if target_h > guest_h.saturating_mul(4) {
+        write(1, 1);
+        return 0;
+    }
+    let g = gcd_u32(target_h, guest_h);
+    let num = target_h / g;
+    let den = guest_h / g;
+    if max_dim > 0 {
+        let scaled_w = (u64::from(guest_w) * u64::from(num)) / u64::from(den);
+        let scaled_h = (u64::from(guest_h) * u64::from(num)) / u64::from(den);
+        if scaled_w > u64::from(max_dim) || scaled_h > u64::from(max_dim) {
+            write(1, 1);
+            return 0;
+        }
+    }
+    write(num, den);
+    1
+}
+
+/// Record a successful Tier 2 hook (`iw x ih -> ow x oh`) where the guest draw was `gdw x gdh`.
+///
+/// Only latches `seen_upscale` when the **guest** draw is an upscale (`gdw > iw || gdh > ih`),
+/// so selectively promoted `1:1` games (e.g. SMO `900p -> 1080p`) do not lock out their other
+/// swapchain buffers on subsequent frames.
+///
+/// # Safety
+/// `st` must be a valid writable pointer to `PnT2State`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_upscale_t2_note_hooked_scaled(
+    st: *mut PnT2State,
+    iw: c_int,
+    ih: c_int,
+    gdw: c_int,
+    gdh: c_int,
+    ow: c_int,
+    oh: c_int,
+) {
+    if st.is_null() || iw <= 0 || ih <= 0 || ow < iw || oh < ih {
+        return;
+    }
+    let s = unsafe { &mut *st };
+    s.hooked_this_frame = true;
+    s.last_ow = ow;
+    s.last_oh = oh;
+    if gdw > iw || gdh > ih {
+        s.seen_upscale = true;
+        s.missed_upscale_frames = 0;
+    }
+    s.lod_bias = if s.jitter_on {
+        (-((ow as f32) / (iw as f32)).log2()).clamp(-2.0, 0.0)
+    } else {
+        0.0
+    };
+}
+
 /// Record a successful Tier 2 hook (`iw x ih -> ow x oh`) for the current frame.
 ///
 /// # Safety
@@ -648,22 +770,7 @@ pub unsafe extern "C" fn pn_upscale_t2_note_hooked(
     ow: c_int,
     oh: c_int,
 ) {
-    if st.is_null() || iw <= 0 || ih <= 0 || ow < iw || oh < ih {
-        return;
-    }
-    let s = unsafe { &mut *st };
-    s.hooked_this_frame = true;
-    s.last_ow = ow;
-    s.last_oh = oh;
-    if ow > iw || oh > ih {
-        s.seen_upscale = true;
-        s.missed_upscale_frames = 0;
-    }
-    s.lod_bias = if s.jitter_on {
-        (-((ow as f32) / (iw as f32)).log2()).clamp(-2.0, 0.0)
-    } else {
-        0.0
-    };
+    unsafe { pn_upscale_t2_note_hooked_scaled(st, iw, ih, ow, oh, ow, oh) };
 }
 
 /// Return the negative mip LOD bias for active Tier 2 jittering, falling back to a `1.5x`

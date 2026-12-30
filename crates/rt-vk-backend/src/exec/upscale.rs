@@ -33,16 +33,19 @@ use rt_texture::format::{
     },
 };
 use rt_texture::image::PnTexImg;
+use rt_texture::res_scale::{PN_TEX_RS_ONE, pn_tex_rs_pack, pn_tex_rs_region};
 use rt_upscale::{
     PnGsr2Graph, PnGsr2Input, PnT2State, PnUpscaleShaderId, pn_upscale_check_packed,
-    pn_upscale_gsr2_build_graph, pn_upscale_gsr2_fill_live, pn_upscale_t2_fmt_mode,
-    pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked, pn_upscale_t2_rect, pn_upscale_t2_reproj,
-    pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook, pn_upscale_t2_should_log,
-    pn_upscale_t2_step_jitter, spv_words,
+    pn_upscale_gsr2_build_graph, pn_upscale_gsr2_fill_live, pn_upscale_t2_dst_ratio,
+    pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked_scaled,
+    pn_upscale_t2_rect, pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook,
+    pn_upscale_t2_should_log, pn_upscale_t2_step_jitter, pn_upscale_t2_target_height, spv_words,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 const HERE: &CStr = c"upscale.rs";
@@ -519,6 +522,8 @@ pub struct PnVkbT2Host {
         file: *const c_char,
         line: c_int,
     ),
+    /// Promotes `img` (or demotes all selective-`dst` images when `q == PN_TEX_RS_ONE`) for Tier 2.
+    pub rs_t2_set: unsafe extern "C" fn(img: *mut PnTexImg, cmd: *mut c_void, q: u32) -> c_int,
 }
 
 /// Snapdragon GSR2 3-pass tuning parameters.
@@ -1854,6 +1859,7 @@ impl T2State {
         self.has_cam = false;
         self.depth_serial = 0;
         self.done_frame = false;
+        T2_RS.done_frame.store(false, Relaxed);
         self.jit_w = if mode == 1 && self.iw > 0 { self.iw } else { 0 };
         self.jit_h = if mode == 1 && self.ih > 0 { self.ih } else { 0 };
         if self.iw > 0 {
@@ -1888,6 +1894,27 @@ impl T2State {
     }
 }
 
+/// Lock-free selective-`dst` state read from `vka_resscale.inc:rs_can_locked` without locking `T2`.
+struct T2RsState {
+    promoting: AtomicUsize,
+    sel_q: AtomicU32,
+    done_frame: AtomicBool,
+    dst_guest_w: AtomicU32,
+    dst_guest_h: AtomicU32,
+    depth_serial: AtomicU64,
+    src_serial: AtomicU64,
+}
+
+static T2_RS: T2RsState = T2RsState {
+    promoting: AtomicUsize::new(0),
+    sel_q: AtomicU32::new(PN_TEX_RS_ONE),
+    done_frame: AtomicBool::new(false),
+    dst_guest_w: AtomicU32::new(0),
+    dst_guest_h: AtomicU32::new(0),
+    depth_serial: AtomicU64::new(0),
+    src_serial: AtomicU64::new(0),
+};
+
 static T2: Mutex<T2State> = Mutex::new(T2State::new());
 
 fn t2_mode() -> i32 {
@@ -1895,6 +1922,41 @@ fn t2_mode() -> i32 {
         .and_then(|h| h.live())
         .map_or(0, |l| l.tupscale_mode.load(Relaxed));
     if m == 1 || m == 2 { m } else { 0 }
+}
+
+fn tupscale_res() -> u32 {
+    exec_host()
+        .and_then(|h| h.live())
+        .map_or(0, |l| l.tupscale_res.load(Relaxed))
+}
+
+/// Returns `true` when Tier 2 is active and selective-`dst` target scaling is not set to `native` (`1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_vkb_t2_may_scale() -> bool {
+    t2_mode() != 0 && tupscale_res() != 1
+}
+
+/// Lock-free check for whether `im` may be selectively scaled by Tier 2 (`vka_resscale.inc:rs_can_locked`).
+///
+/// # Safety
+/// `im`, when non-null, must point to a valid readable `PnTexImg`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_t2_rs_allow(im: *const PnTexImg) -> bool {
+    if im.is_null() {
+        return false;
+    }
+    if T2_RS.promoting.load(Relaxed) == im as usize {
+        return true;
+    }
+    if T2_RS.sel_q.load(Relaxed) == PN_TEX_RS_ONE || !T2_RS.done_frame.load(Relaxed) {
+        return false;
+    }
+    // SAFETY: valid per contract.
+    let im = unsafe { &*im };
+    im.serial != T2_RS.depth_serial.load(Relaxed)
+        && im.serial != T2_RS.src_serial.load(Relaxed)
+        && im.d.width as u32 == T2_RS.dst_guest_w.load(Relaxed)
+        && im.d.height as u32 == T2_RS.dst_guest_h.load(Relaxed)
 }
 
 /// Returns the Tier 2 Halton(2,3) viewport jitter `(jx, jy)` for the current draw when `DM_VK_TUPSCALE=1`.
@@ -1999,13 +2061,55 @@ pub unsafe extern "C" fn pn_vkb_t2_note_draw(
             )
         };
         if found > 0 {
+            let (mut d_tw, mut d_th, mut d_sx, mut d_sy, mut d_iw, mut d_ih) =
+                (w as i32, height as i32, sx, sy, iw, ih);
+            // SAFETY: `depth.serial` is a live texture serial.
+            let dimg = unsafe { (t2h.tex_acquire)(depth.serial) };
+            if !dimg.is_null() {
+                // SAFETY: `dimg` is acquired and live.
+                let (rsc, aw, ah) = unsafe { ((*dimg).rsc, (*dimg).w, (*dimg).h) };
+                if rsc != 0 && (aw != w || ah != height) {
+                    let fx = aw as f32 / w as f32;
+                    let fy = ah as f32 / height as f32;
+                    let svp = if !vp.is_null() {
+                        let v = unsafe { core::slice::from_raw_parts(vp, 4) };
+                        Some([v[0] * fx, v[1] * fy, v[2] * fx, v[3] * fy])
+                    } else {
+                        None
+                    };
+                    let svp_ptr = svp.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+                    let (mut nsx, mut nsy, mut niw, mut nih) = (0, 0, 0, 0);
+                    if unsafe {
+                        pn_upscale_t2_rect(
+                            aw as c_int,
+                            ah as c_int,
+                            svp_ptr,
+                            &mut nsx,
+                            &mut nsy,
+                            &mut niw,
+                            &mut nih,
+                        )
+                    } > 0
+                    {
+                        d_tw = aw as i32;
+                        d_th = ah as i32;
+                        d_sx = nsx;
+                        d_sy = nsy;
+                        d_iw = niw;
+                        d_ih = nih;
+                    }
+                }
+                // SAFETY: balances `tex_acquire`.
+                unsafe { (t2h.tex_drop)(dimg) };
+            }
+            T2_RS.depth_serial.store(depth.serial, Relaxed);
             t2.depth_serial = depth.serial;
-            t2.tw = w as i32;
-            t2.th = height as i32;
-            t2.sx = sx;
-            t2.sy = sy;
-            t2.iw = iw;
-            t2.ih = ih;
+            t2.tw = d_tw;
+            t2.th = d_th;
+            t2.sx = d_sx;
+            t2.sy = d_sy;
+            t2.iw = d_iw;
+            t2.ih = d_ih;
             t2.rev_z =
                 i32::from(depth_op == T2_DEPTH_FUNC_GREATER || depth_op == T2_DEPTH_FUNC_GEQUAL);
             t2.gl_depth = gl_hint;
@@ -2037,7 +2141,21 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
     nf: c_int,
 ) -> c_int {
     let mode = t2_mode();
-    if mode == 0 || dt != 0 || blend != 0 || count <= 0 || count > 6 || dst_t.is_null() {
+    if mode == 0 {
+        if T2_RS.sel_q.load(Relaxed) != PN_TEX_RS_ONE {
+            if let Some(t2h) = unsafe { t2h.as_ref() } {
+                unsafe {
+                    (t2h.rp_end)(T2_RP_END_UPSCALE);
+                    if (t2h.rs_t2_set)(null_mut(), cmd, PN_TEX_RS_ONE) > 0 {
+                        T2_RS.sel_q.store(PN_TEX_RS_ONE, Relaxed);
+                        T2_RS.done_frame.store(false, Relaxed);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if dt != 0 || blend != 0 || count <= 0 || count > 6 || dst_t.is_null() {
         return 0;
     }
     // SAFETY: documented by caller.
@@ -2052,23 +2170,23 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
     if frame != t2.frame || !t2.has_cam || t2.depth_serial == 0 || t2.done_frame {
         return 0;
     }
-    let (mut dx, mut dy, mut dw, mut dh) = (0i32, 0i32, 0i32, 0i32);
+    let (mut gdx, mut gdy, mut gdw, mut gdh) = (0i32, 0i32, 0i32, 0i32);
     // SAFETY: `vp` is either null or points to 4 floats.
     if unsafe {
         pn_upscale_t2_rect(
             dst_t.d.width as c_int,
             dst_t.d.height as c_int,
             vp,
-            &mut dx,
-            &mut dy,
-            &mut dw,
-            &mut dh,
+            &mut gdx,
+            &mut gdy,
+            &mut gdw,
+            &mut gdh,
         )
     } <= 0
     {
         return 0;
     }
-    if unsafe { pn_upscale_t2_should_hook(&t2.st, t2.iw, t2.ih, dw, dh) } == 0 {
+    if unsafe { pn_upscale_t2_should_hook(&t2.st, t2.iw, t2.ih, gdw, gdh) } == 0 {
         return 0;
     }
     // SAFETY: `dst_t` is a live guest texture descriptor.
@@ -2104,7 +2222,8 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
         }
     }
     // SAFETY: `dst` is non-null and live.
-    if unsafe { (*dst).f.kind } != 0 || src.is_null() || (dw == t2.iw && dh == t2.ih && ntex > 2) {
+    if unsafe { (*dst).f.kind } != 0 || src.is_null() || (gdw == t2.iw && gdh == t2.ih && ntex > 2)
+    {
         return 0;
     }
     let mut dlss = DLSS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2143,15 +2262,15 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
             }
         }
     };
-    // SAFETY: valid out pointer.
+    // SAFETY: valid out pointer. Check HDR/LDR on guest dimensions so 1:1 HDR passes are never hooked.
     let fm = unsafe {
         pn_upscale_t2_fmt_mode(
             src_vk as u32,
             dst_vk as u32,
             t2.iw,
             t2.ih,
-            dw,
-            dh,
+            gdw,
+            gdh,
             &mut cv_fmt,
         )
     };
@@ -2177,11 +2296,53 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
         unsafe { (t2h.tex_drop)(depth) };
         return 0;
     }
-    // SAFETY: ends the open render pass before compute dispatches.
-    unsafe {
-        (t2h.rp_end)(T2_RP_END_UPSCALE);
-        (t2h.tex_own)(dst, cmd);
+    // SAFETY: ends the open render pass before selective-`dst` promotion and compute dispatches.
+    unsafe { (t2h.rp_end)(T2_RP_END_UPSCALE) };
+    let target_h =
+        pn_upscale_t2_target_height(tupscale_res(), crate::present::swapchain::panel_extent().1);
+    let (mut rnum, mut rden) = (1u32, 1u32);
+    let want_q = if unsafe {
+        pn_upscale_t2_dst_ratio(
+            dst_t.d.width as u32,
+            dst_t.d.height as u32,
+            target_h,
+            0,
+            &mut rnum,
+            &mut rden,
+        )
+    } != 0
+    {
+        pn_tex_rs_pack(rnum, rden)
+    } else {
+        PN_TEX_RS_ONE
+    };
+    if want_q != PN_TEX_RS_ONE {
+        T2_RS.promoting.store(dst as usize, Relaxed);
+        let r = unsafe { (t2h.rs_t2_set)(dst, cmd, want_q) };
+        T2_RS.promoting.store(0, Relaxed);
+        if r > 0 {
+            T2_RS.sel_q.store(want_q, Relaxed);
+        }
+    } else if T2_RS.sel_q.load(Relaxed) != PN_TEX_RS_ONE
+        && unsafe { (t2h.rs_t2_set)(null_mut(), cmd, PN_TEX_RS_ONE) } > 0
+    {
+        T2_RS.sel_q.store(PN_TEX_RS_ONE, Relaxed);
     }
+    unsafe { (t2h.tex_own)(dst, cmd) };
+    let (mut dx, mut dy, mut dw, mut dh) = (gdx, gdy, gdw, gdh);
+    let (dst_rsc, dst_aw, dst_ah) = unsafe { ((*dst).rsc, (*dst).w, (*dst).h) };
+    if dst_rsc != 0 && (dst_aw != dst_t.d.width as u32 || dst_ah != dst_t.d.height as u32) {
+        let qx = pn_tex_rs_pack(dst_aw, dst_t.d.width as u32);
+        let qy = pn_tex_rs_pack(dst_ah, dst_t.d.height as u32);
+        let (mut rx, mut rw, mut ry, mut rh) = (gdx, gdw, gdy, gdh);
+        if unsafe {
+            pn_tex_rs_region(&mut rx, &mut rw, dst_t.d.width as u32, qx) != 0
+                && pn_tex_rs_region(&mut ry, &mut rh, dst_t.d.height as u32, qy) != 0
+        } {
+            (dx, dy, dw, dh) = (rx, ry, rw, rh);
+        }
+    }
+    let sel_dst = i32::from(dst_rsc != 0 && (dw != gdw || dh != gdh));
     let now = exec_host().map_or(0, |eh| (eh.now)());
     let mut pc_mv = [0u32; 32];
     // SAFETY: all pointers live under `T2` lock.
@@ -2373,10 +2534,14 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
         }
         // SAFETY: `dst` was written on `cmd`.
         unsafe { (t2h.img_written)(dst, -1, HERE.as_ptr(), line!() as c_int) };
+        T2_RS.src_serial.store(unsafe { (*src).serial }, Relaxed);
+        T2_RS.dst_guest_w.store(dst_t.d.width as u32, Relaxed);
+        T2_RS.dst_guest_h.store(dst_t.d.height as u32, Relaxed);
+        T2_RS.done_frame.store(true, Relaxed);
         t2.lmode = 3;
         t2.done_frame = true;
         unsafe {
-            pn_upscale_t2_note_hooked(&mut t2.st, t2.iw, t2.ih, dw, dh);
+            pn_upscale_t2_note_hooked_scaled(&mut t2.st, t2.iw, t2.ih, gdw, gdh, dw, dh);
             if pn_upscale_t2_should_log(
                 &mut t2.st,
                 t2.iw,
@@ -2388,11 +2553,11 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
             ) != 0
             {
                 ExecDlssLog.log(&format!(
-                    "T2 upscale: {}x{} -> {}x{} (src {}x{}+{}+{}, dst +{}+{}, gl_depth={}, rev_z={}, yflip={}, sfmt={}->dfmt={}, hdr={}, packed={}, direct={}, dst_u={:#x})",
+                    "T2 upscale: {}x{} -> {}x{} (src {}x{}+{}+{}, dst +{}+{}, gl_depth={}, rev_z={}, yflip={}, sfmt={}->dfmt={}, hdr={}, packed={}, direct={}, sel_dst={}, dst_u={:#x})",
                     t2.iw, t2.ih, dw, dh, t2.tw, t2.th, t2.sx, t2.sy, dx, dy,
                     t2.gl_depth, t2.rev_z, t2.yflip, src_vk, dst_vk,
                     i32::from(fm == 2), i32::from(fm == 1 && packed_ok),
-                    i32::from(dd != 0), dst_ref.usage
+                    i32::from(dd != 0), sel_dst, dst_ref.usage
                 ));
             }
         }
@@ -4425,7 +4590,15 @@ mod tests {
         let mut cv = 0u32;
         assert_eq!(
             unsafe {
-                pn_upscale_t2_fmt_mode(64, t2_nvn_view_vk(0x37) as u32, 1280, 720, 1280, 720, &mut cv)
+                pn_upscale_t2_fmt_mode(
+                    64,
+                    t2_nvn_view_vk(0x37) as u32,
+                    1280,
+                    720,
+                    1280,
+                    720,
+                    &mut cv,
+                )
             },
             0
         );

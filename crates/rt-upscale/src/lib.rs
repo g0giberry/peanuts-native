@@ -24,8 +24,9 @@ pub use png::{
 pub use prof::{PN_UPSCALE_PROF_N, PnUpscaleProfWindow, pn_upscale_prof_record};
 pub use spv::{PnUpscaleShaderId, pn_upscale_spv, spv_words};
 pub use t2::{
-    PnT2State, inv_4x4_f64, mul_4x4_f64, pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias,
-    pn_upscale_t2_note_hooked, pn_upscale_t2_rect, pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo,
-    pn_upscale_t2_should_hook, pn_upscale_t2_should_log, pn_upscale_t2_step_jitter,
+    PnT2State, inv_4x4_f64, mul_4x4_f64, pn_upscale_t2_dst_ratio, pn_upscale_t2_fmt_mode,
+    pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked, pn_upscale_t2_note_hooked_scaled,
+    pn_upscale_t2_rect, pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook,
+    pn_upscale_t2_should_log, pn_upscale_t2_step_jitter, pn_upscale_t2_target_height,
 };
 pub use xform::{pn_upscale_letterbox_turn, pn_upscale_rot_xform};

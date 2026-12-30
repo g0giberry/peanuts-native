@@ -908,6 +908,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(uint32_t) tupscale_sharp;
     /**
+     * `DM_VK_TUPSCALE_RES`: Switch 1 Tier 2 selective-`dst` target resolution (`0` = auto up to 1080p, `1` = game native, `2` = match display, `720..=2160` = target height).
+     */
+    PN_ATOMIC(uint32_t) tupscale_res;
+    /**
      * `DM_VK_CRT`: CRT filter mode (0 = off, 1..5).
      */
     PN_ATOMIC(uint32_t) crt_mode;

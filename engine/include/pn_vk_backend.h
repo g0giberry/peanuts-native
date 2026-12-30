@@ -3727,6 +3727,10 @@ typedef struct PnVkbT2Host {
     void (*tex_own)(vka_img *img, void *cmd);
     void (*rp_end)(uint32_t why);
     void (*img_written)(vka_img *img, int color_level, const char *file, int line);
+    /**
+     * Promotes `img` (or demotes all selective-`dst` images when `q == PN_TEX_RS_ONE`) for Tier 2.
+     */
+    int (*rs_t2_set)(vka_img *img, void *cmd, uint32_t q);
 } PnVkbT2Host;
 
 /**
@@ -8232,6 +8236,19 @@ int pn_vkb_upscale_run(const struct PnVkbDlssHost *h,
                        int dy,
                        int ow,
                        int oh);
+
+/**
+ * Returns `true` when Tier 2 is active and selective-`dst` target scaling is not set to `native` (`1`).
+ */
+bool pn_vkb_t2_may_scale(void);
+
+/**
+ * Lock-free check for whether `im` may be selectively scaled by Tier 2 (`vka_resscale.inc:rs_can_locked`).
+ *
+ * # Safety
+ * `im`, when non-null, must point to a valid readable `PnTexImg`.
+ */
+bool pn_vkb_t2_rs_allow(const vka_img *im);
 
 /**
  * Scans vertex UBO bindings on depth-writing draws to latch the frame's camera matrix for Tier 2 reprojection.

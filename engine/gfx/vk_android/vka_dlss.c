@@ -118,7 +118,6 @@ static uint64_t dlss_src_view(vka_img *im, uint32_t lv, uint32_t asp, int fmt) {
     if (im->samples > 1 || !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return 0;
     return (uint64_t)(uintptr_t)vka_view(im, fmt ? fmt : im->f.view ? im->f.view : im->f.vk, VK_IMAGE_VIEW_TYPE_2D, asp, lv, 1, 0, 1, NULL);
 }
-static vka_img *dlss_tex_image(const PnNvnTexture *t, void *cb) { return vka_tex_get((const tex_t *)t, cb); }
 static const PnVkbDlssHost dlss_host = {
     .shaders = {
         {vka_dlss_prep, sizeof vka_dlss_prep}, {vka_dlss_easu, sizeof vka_dlss_easu},
@@ -126,8 +125,7 @@ static const PnVkbDlssHost dlss_host = {
         {vka_gsr2_activate, sizeof vka_gsr2_activate}, {vka_gsr2_upscale, sizeof vka_gsr2_upscale},
         {vka_dlss_copy, sizeof vka_dlss_copy},
     },
-    .push_desc = dlss_push_desc,
-    .ext_storage_fmt = dlss_ext_fmt,
+    .push_desc = dlss_push_desc, .ext_storage_fmt = dlss_ext_fmt,
     .init = dlss_init,
     .format_features = dlss_format_features,
     .wimg_get = dlss_wimg_get,
@@ -135,9 +133,10 @@ static const PnVkbDlssHost dlss_host = {
     .blit = dlss_blit,
     .barrier = dlss_barrier,
     .src_view = dlss_src_view,
-    .tex_image = dlss_tex_image,
+    .tex_image = (vka_img *(*)(const PnNvnTexture *, void *))vka_tex_get,
 };
-static const PnVkbT2Host t2_host = {vka_cpu_read, (vka_img *(*)(int, void *))vka_tex_id_img, vka_tex_acquire, vka_tex_drop, (void (*)(vka_img *, void *))vka_tex_own, vka_rp_end_why, vka_img_written_at};
+int vka_tex_rs_t2_set(vka_img *im, void *cb, uint32_t q);
+static const PnVkbT2Host t2_host = {vka_cpu_read, (vka_img *(*)(int, void *))vka_tex_id_img, vka_tex_acquire, vka_tex_drop, (void (*)(vka_img *, void *))vka_tex_own, vka_rp_end_why, vka_img_written_at, vka_tex_rs_t2_set};
 void vka_t2_note_draw(uint64_t f, const tex_t *d, uint32_t w, uint32_t h, const float *vp, int op, int gl, int yf, const void *vr, int nr) {
     pn_vkb_t2_note_draw(&dlss_host, &t2_host, f, (const PnNvnTexture *)d, w, h, vp, op, gl, yf, (const PnVkbRes *)vr, nr);
 }

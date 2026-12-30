@@ -215,6 +215,7 @@ public final class GameSettings {
             if (um == GameUpscaler.MODE_SGSR2) {   // only with SGSR 2 chosen
                 picture.add(new Ui.Setting(a, "🌀", "Motion clarity", v -> clarity(a, g, again)).value(dflt(GameUpscaler.ownClarity(a, id), DlssTune.clarityName(GameUpscaler.clarity(a, id)))).chevron(a).sub());
                 picture.add(new Ui.Setting(a, "✨", "Temporal sharpness", v -> tupscaleSharp(a, g, again)).value(dflt(GameUpscaler.ownTupscaleSharp(a, id), DlssTune.sharpName(GameUpscaler.tupscaleSharp(a, id)))).chevron(a).sub());
+                picture.add(new Ui.Setting(a, "📺", "Output target", v -> tupscaleRes(a, g, again)).value(dflt(GameUpscaler.ownTupscaleRes(a, id), TupscaleTune.resName(GameUpscaler.tupscaleRes(a, id)))).chevron(a).sub());
             }
         }
         picture.add(new Ui.Setting(a, "📺", "Display", v -> display(a, g, again)).value(displayLabel(a, g)).chevron(a));   // displayLabel (Fill; the opened card's, #701 review)
@@ -966,8 +967,19 @@ public final class GameSettings {
                           DlssTune.sharpName(DlssTune.SHARP_DEFAULT), GameUpscaler.ownDlssSharp(a, g.titleId), v -> GameUpscaler.dlssSharp(a, g.titleId, v), done);
     }
     private static void tupscaleSharp(MainActivity a, Game g, Runnable done) {   // Switch 1 Tier 2 SGSR 2 RCAS (TupscaleTune, DM_VK_TUPSCALE_SHARP)
-        StepSlider.dialog(a, "Temporal sharpness", " · " + g.name, DlssTune.sharpNames(), GameUpscaler.tupscaleSharp(a, g.titleId), "Softer", "Sharper",
+        StepSlider.dialog(a, "Temporal sharpness", " \u00b7 " + g.name, DlssTune.sharpNames(), GameUpscaler.tupscaleSharp(a, g.titleId), "Softer", "Sharper",
                           DlssTune.sharpName(GameUpscaler.tupscaleSharp(a)), GameUpscaler.ownTupscaleSharp(a, g.titleId), v -> GameUpscaler.tupscaleSharp(a, g.titleId, v), done);
+    }
+    private static void tupscaleRes(MainActivity a, Game g, Runnable done) {   // Switch 1 Tier 2 selective-dst output target (TupscaleTune, DM_VK_TUPSCALE_RES)
+        String[] choices = new String[TupscaleTune.RES_NAMES.length + 1];
+        choices[0] = "Default (" + TupscaleTune.resName(GameUpscaler.tupscaleRes(a)) + ")";
+        System.arraycopy(TupscaleTune.RES_NAMES, 0, choices, 1, TupscaleTune.RES_NAMES.length);
+        int cur = GameUpscaler.ownTupscaleRes(a, g.titleId) ? GameUpscaler.tupscaleRes(a, g.titleId) + 1 : 0;
+        new dev.peanuts.ui.Sheet(a).setTitle("Output target \u00b7 " + g.name).setSingleChoiceItems(choices, cur, (d, w) -> {
+            GameUpscaler.tupscaleRes(a, g.titleId, w == 0 ? null : w - 1);
+            d.dismiss();
+            done.run();
+        }).setNegativeButton("Cancel", null).show();
     }
 
     private static void motionSens(MainActivity a, Game g, Runnable done) {   // the phone's gyro scale (Prefs.MOTION_PCT, DM_MOTION_SENS); read when the game starts

@@ -22,6 +22,23 @@ use crate::vulkan::{
     PN_DBG_TEX_STATS, PN_DBG_TEX_STATS_TABLE, PN_DBG_TL_POLL, PN_DBG_XP_TS,
 };
 
+fn parse_tupscale_res(s: &str) -> u32 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "0" => 0,
+        "native" | "off" | "1" => 1,
+        "display" | "panel" | "2" => 2,
+        "1080" | "1080p" => 1080,
+        "1440" | "1440p" => 1440,
+        "2160" | "2160p" | "4k" => 2160,
+        other => other
+            .strip_suffix('p')
+            .unwrap_or(other)
+            .parse::<u32>()
+            .map(|h| h.clamp(720, 2160))
+            .unwrap_or(0),
+    }
+}
+
 /// Lock-free atomic state shared between the Android quick-menu JNI bridge, `vka_ctl.c`, and render/host threads.
 ///
 /// 8-byte atomics precede 4-byte atomics, which precede 1-byte atomics, keeping the C ABI layout hole-free.
@@ -75,6 +92,8 @@ pub struct PnLiveControls {
     pub dlss_sharp: AtomicU32,
     /// `DM_VK_TUPSCALE_SHARP`: Switch 1 pre-HUD temporal upscaler RCAS sharpness `0..=100` (default `0` = off).
     pub tupscale_sharp: AtomicU32,
+    /// `DM_VK_TUPSCALE_RES`: Switch 1 Tier 2 selective-`dst` target resolution (`0` = auto up to 1080p, `1` = game native, `2` = match display, `720..=2160` = target height).
+    pub tupscale_res: AtomicU32,
     /// `DM_VK_CRT`: CRT filter mode (0 = off, 1..5).
     pub crt_mode: AtomicU32,
     /// `DM_VK_CRT_LINES`: IEEE-754 f32 bits for scanline count (0.0 = mode default).
@@ -667,6 +686,7 @@ impl PnLiveControls {
             dlss_enabled: AtomicBool::new(false),
             dlss_sharp: AtomicU32::new(15),
             tupscale_sharp: AtomicU32::new(0),
+            tupscale_res: AtomicU32::new(0),
             present_nearest: AtomicBool::new(false),
             present_sgsr: AtomicBool::new(false),
             // Display / CRT / Overlay (8)
@@ -1052,6 +1072,10 @@ impl PnLiveControls {
             }
             "DM_VK_TUPSCALE_SHARP" => {
                 self.tupscale_sharp.store(v.and_then(parse_c_u32).unwrap_or(0), Ordering::Release);
+            }
+            "DM_VK_TUPSCALE_RES" => {
+                let res = parse_tupscale_res(v.unwrap_or("auto"));
+                self.tupscale_res.store(res, Ordering::Release);
             }
             "DM_VK_PRESENT_NEAREST" => {
                 self.present_nearest.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
@@ -2070,6 +2094,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_DLSS_SHARP",
     "DM_VK_TUPSCALE",
     "DM_VK_TUPSCALE_SHARP",
+    "DM_VK_TUPSCALE_RES",
     "DM_VK_PRESENT_NEAREST",
     "DM_VK_PRESENT_SGSR",
     "DM_VK_CRT",

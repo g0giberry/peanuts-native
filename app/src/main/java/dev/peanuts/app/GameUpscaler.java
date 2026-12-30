@@ -70,6 +70,14 @@ public final class GameUpscaler {
         if (v == null) Prefs.of(c).edit().remove(Prefs.gameKey("tupscale_sharp", titleId)).commit(); else Prefs.of(c).edit().putInt(Prefs.gameKey("tupscale_sharp", titleId), v).commit();
         push(c, titleId);
     }
+    static int tupscaleRes(Context c) { return DlssTune.clamp(Prefs.of(c).getInt("tupscale_res", TupscaleTune.RES_DEFAULT), TupscaleTune.RES_VALUES.length, TupscaleTune.RES_DEFAULT); }
+    static void tupscaleResDefault(Context c, int v) { Prefs.of(c).edit().putInt("tupscale_res", v).commit(); }
+    static boolean ownTupscaleRes(Context c, String titleId) { return Prefs.of(c).contains(Prefs.gameKey("tupscale_res", titleId)); }
+    static int tupscaleRes(Context c, String titleId) { return DlssTune.clamp(Prefs.of(c).getInt(Prefs.gameKey("tupscale_res", titleId), tupscaleRes(c)), TupscaleTune.RES_VALUES.length, tupscaleRes(c)); }
+    static void tupscaleRes(Context c, String titleId, Integer v) {
+        if (v == null) Prefs.of(c).edit().remove(Prefs.gameKey("tupscale_res", titleId)).commit(); else Prefs.of(c).edit().putInt(Prefs.gameKey("tupscale_res", titleId), v).commit();
+        push(c, titleId);
+    }
     static boolean ownDlssSharp(Context c, String titleId) { return Prefs.of(c).contains(Prefs.gameKey("dlss_sharp", titleId)); }
     /** The index into DlssTune.SHARPS */
     static int dlssSharp(Context c, String titleId) { return DlssTune.clamp(Prefs.of(c).getInt(Prefs.gameKey("dlss_sharp", titleId), DlssTune.SHARP_DEFAULT), DlssTune.SHARPS.length, DlssTune.SHARP_DEFAULT); }
@@ -100,7 +108,7 @@ public final class GameUpscaler {
         if (Prefs.dlssGame(titleId)) return DlssTune.lines(dlssMode(c, titleId), clarity(c, titleId), dlssSharp(c, titleId), m, s);   // the stand-in's row; the stored choice: the present alone
         java.util.List<String> out = new java.util.ArrayList<>(java.util.Arrays.asList("DM_VK_NDSR=" + NDSR[m], "DM_VK_NDSR_SHARP=" + s, "DM_VK_FSR=" + (m == MODE_FSR ? 1 : 0), "DM_VK_FSR_SHARP=" + s,
                                        "DM_VK_PRESENT_NEAREST=" + (NDSR[m] == 3 ? 1 : 0), "DM_VK_PRESENT_SGSR=" + (NDSR[m] == 4 ? 1 : 0)));   // SGSR 1 at the present too
-        out.addAll(TupscaleTune.lines(m == MODE_SGSR2, clarity(c, titleId), tupscaleSharp(c, titleId)));
+        out.addAll(TupscaleTune.lines(m == MODE_SGSR2, clarity(c, titleId), tupscaleSharp(c, titleId), tupscaleRes(c, titleId)));
         return out;
     }
     static void env(Context c, String titleId, List<String> env) { env.addAll(lines(c, titleId)); }

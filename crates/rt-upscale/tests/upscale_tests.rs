@@ -12,10 +12,11 @@ use rt_upscale::{
     pn_upscale_fsr1_easu_pc, pn_upscale_gsr2_build_graph, pn_upscale_gsr2_params,
     pn_upscale_gsr2_tune, pn_upscale_gsr2_tune_name, pn_upscale_letterbox_turn,
     pn_upscale_live_i32, pn_upscale_prof_record, pn_upscale_rot_xform, pn_upscale_spv,
-    pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked, pn_upscale_t2_rect,
+    pn_upscale_t2_dst_ratio, pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias,
+    pn_upscale_t2_note_hooked, pn_upscale_t2_note_hooked_scaled, pn_upscale_t2_rect,
     pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook,
-    pn_upscale_t2_should_log, pn_upscale_t2_step_jitter, pn_upscale_write_png_pixels,
-    pn_upscale_write_png_rgb,
+    pn_upscale_t2_should_log, pn_upscale_t2_step_jitter, pn_upscale_t2_target_height,
+    pn_upscale_write_png_pixels, pn_upscale_write_png_rgb,
 };
 
 fn find_cbindgen() -> Option<PathBuf> {
@@ -575,6 +576,74 @@ fn t2_hook_priority_prefers_upscale_and_falls_back_to_dlaa() {
     );
     unsafe { pn_upscale_t2_note_hooked(&mut drs, 1600, 900, 1920, 1080) };
     assert!((drs.lod_bias - (-(1920.0f32 / 1600.0).log2())).abs() < 1e-4);
+}
+
+#[test]
+fn t2_target_height_and_dst_ratio() {
+    // 0 = auto (capped at 1080p), 1 = native (0), 2 = match display, explicit clamped.
+    assert_eq!(pn_upscale_t2_target_height(0, 0), 1080);
+    assert_eq!(pn_upscale_t2_target_height(0, 720), 720);
+    assert_eq!(pn_upscale_t2_target_height(0, 1080), 1080);
+    assert_eq!(pn_upscale_t2_target_height(0, 1440), 1080);
+    assert_eq!(pn_upscale_t2_target_height(1, 1440), 0);
+    assert_eq!(pn_upscale_t2_target_height(2, 1440), 1440);
+    assert_eq!(pn_upscale_t2_target_height(2, 2160), 2160);
+    assert_eq!(pn_upscale_t2_target_height(2, 3200), 2160);
+    assert_eq!(pn_upscale_t2_target_height(2, 480), 720);
+    assert_eq!(pn_upscale_t2_target_height(1440, 1080), 1440);
+    assert_eq!(pn_upscale_t2_target_height(3000, 1080), 2160);
+
+    let (mut num, mut den) = (0u32, 0u32);
+    // SMO 1600x900 -> 1080p (6/5)
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1600, 900, 1080, 16384, &mut num, &mut den) },
+        1
+    );
+    assert_eq!((num, den), (6, 5));
+    // BotW 1920x1080 -> 1440p (4/3)
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1920, 1080, 1440, 16384, &mut num, &mut den) },
+        1
+    );
+    assert_eq!((num, den), (4, 3));
+    // SMO 1600x900 -> 1440p (8/5)
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1600, 900, 1440, 16384, &mut num, &mut den) },
+        1
+    );
+    assert_eq!((num, den), (8, 5));
+    // Already at or above target height -> disabled.
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1920, 1080, 1080, 16384, &mut num, &mut den) },
+        0
+    );
+    assert_eq!((num, den), (1, 1));
+    // Exceeds max_dim -> disabled.
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1920, 1080, 2160, 3000, &mut num, &mut den) },
+        0
+    );
+    // Disabled target -> 0.
+    assert_eq!(
+        unsafe { pn_upscale_t2_dst_ratio(1600, 900, 0, 16384, &mut num, &mut den) },
+        0
+    );
+
+    // Promoted 1:1 game (SMO 900p guest, 1080p promoted dst) must NOT latch seen_upscale.
+    let mut promo = PnT2State::default();
+    unsafe {
+        pn_upscale_t2_step_jitter(&mut promo, true, 1600, 900, 0, 0);
+        pn_upscale_t2_step_jitter(&mut promo, true, 1600, 900, 0, 0);
+        pn_upscale_t2_step_jitter(&mut promo, true, 1600, 900, 0, 0);
+        pn_upscale_t2_note_hooked_scaled(&mut promo, 1600, 900, 1600, 900, 1920, 1080);
+    }
+    assert!(!promo.seen_upscale);
+    assert_eq!((promo.last_ow, promo.last_oh), (1920, 1080));
+    assert!((promo.lod_bias - (-(1920.0f32 / 1600.0).log2())).abs() < 1e-4);
+    assert_eq!(
+        unsafe { pn_upscale_t2_should_hook(&promo, 1600, 900, 1600, 900) },
+        1
+    );
 }
 
 #[test]

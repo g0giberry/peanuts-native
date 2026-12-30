@@ -125,7 +125,7 @@ int vka_static(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
     pthread_mutex_unlock(&g_mu);
     return 1;
 }
-static bool shader_scaled(void) { return vka_rs_on() != 0; }
+static bool shader_scaled(void) { return vka_rs_on() != 0 || pn_vkb_t2_may_scale(); }
 static bool shader_constants(const uint8_t *bytes, uint64_t n, PnVkbConstants *out) {   // a shader's c1 bytes: a uniform buffer of their own
     vka_span *o = (vka_span *)out;
     if (!vka_static(n, V.ub_align, o)) return false;

@@ -2490,6 +2490,19 @@ void pn_tex_relist_age(struct PnTexRelist *t,
                        uint64_t now);
 
 /**
+ * Packs an arbitrary rational scale `num / den` into the `u32` scale word (`<= 24` bits).
+ *
+ * Returns [`PN_TEX_RS_ONE`] (`4`) when `num == 0`, `den == 0`, or `num == den`.
+ * Reduced factors with `den == 4 && num <= 64` keep their legacy quarter encoding.
+ */
+uint32_t pn_tex_rs_pack(uint32_t num, uint32_t den);
+
+/**
+ * Returns the floating-point scale factor for `q` (`1.0` when `num == den`).
+ */
+float pn_tex_rs_float(uint32_t q);
+
+/**
  * `DM_RES_SCALE`'s value as quarters: one of the factors offered, else 1x (an unknown value changes nothing rather than
  * guessing).
  *
@@ -2557,6 +2570,19 @@ int pn_tex_rs_deny(struct PnTexRsDeny *t,
                    uint32_t fmt,
                    uint32_t flags,
                    uint8_t why);
+
+/**
+ * Checks whether `im` satisfies all permanent resolution-scale eligibility rules (`rs_can_locked` in `vka_resscale.inc`).
+ *
+ * # Safety
+ * `im` and `deny`, when non-null, must point to valid readable structs.
+ */
+bool pn_tex_rs_can_image(const struct vka_img *im,
+                         uint32_t q,
+                         bool pot,
+                         uint32_t max_dim,
+                         bool color_blit_ok,
+                         const struct PnTexRsDeny *deny);
 
 /**
  * The entry of `serial`, or null. It holds until the map's next change.

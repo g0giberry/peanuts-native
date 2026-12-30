@@ -58,6 +58,7 @@ public final class SettingsHelp {
         put(m, "FSR sharpness", "How strongly FSR sharpens the picture. Higher is crisper and can show hard edges.", "Default");
         put(m, "Motion clarity", "How much of earlier frames is kept. Steady hides shimmer, Clear shows less ghosting.", "Balanced");
         put(m, "Temporal sharpness", "How strongly temporal sharpening is applied. Higher is crisper and can show hard edges.", "Off");
+        put(m, "Output target", "Target output height for selective SGSR 2 upscaling while leaving 3D rendering native. Higher targets cost more GPU time.", "Auto (1080p)");
         put(m, "CRT filter", "Draws the picture as a CRT shows it: scanlines, and for the CRT looks an aperture-grille mask and a vignette, curved as well. A game can have its own, and the quick menu changes it live.", "Off");
         put(m, "CRT filter on the bottom screen", "Draws the same CRT filter look on a game's companion screen on the bottom screen too, live. Android 13 and later; not on the companion beside the game.", "Off");
         put(m, "Dynamic resolution", "Lets a game draw smaller while a scene is heavy, so its frame rate holds.", "40%");

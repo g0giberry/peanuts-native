@@ -18,7 +18,16 @@ use rt_scheduler::{PN_VK_PRESENT_MODE_MAILBOX_KHR, pn_sched_pick_present_mode};
 use std::ffi::{CStr, c_void};
 use std::mem::transmute;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Oriented landscape panel extent `(max(w, h), min(w, h))` packed as `(w << 32) | h`.
+static PANEL_EXTENT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the real panel's oriented landscape dimensions `(w, h)`, or `(0, 0)` before swapchain creation.
+pub(crate) fn panel_extent() -> (u32, u32) {
+    let packed = PANEL_EXTENT.load(Ordering::Relaxed);
+    ((packed >> 32) as u32, packed as u32)
+}
 
 /// The most images a swapchain has here: as many as an Android window has buffers (`NUM_BUFFER_SLOTS`). PanVK on a Mali phone
 /// makes more than 8.
@@ -752,6 +761,8 @@ impl PnVkbPresent {
         (sc.format, [sc.width, sc.height], sc.turn) = (pick.format, size, turn);
         (sc.fsr, sc.mailbox) = (fsr, mailbox);
         (sc.panel_w, sc.panel_h) = (panel[0], panel[1]);
+        let (pw, ph) = (panel[0].max(panel[1]), panel[0].min(panel[1]));
+        PANEL_EXTENT.store((u64::from(pw) << 32) | u64::from(ph), Ordering::Relaxed);
         (sc.cap_min_w, sc.cap_min_h) = (caps.min_size[0], caps.min_size[1]);
         (sc.cap_max_w, sc.cap_max_h) = (caps.max_size[0], caps.max_size[1]);
         sc.scaled_w = if device_active { sc.scale_w } else { 0 };

@@ -661,6 +661,14 @@ final class SidePanel extends FrameLayout {
             k.notches(0, "clarity", "Motion clarity", "Clear shows more in motion and may flicker.", c, GameUpscaler.clarity(act, g), i -> DlssTune.CLARITY_NAMES[i], i -> GameUpscaler.clarity(act, g, i));
         }
         boolean sgsr2 = !dlss && at == GameUpscaler.MODE_SGSR2;
+        if (sgsr2) {
+            int rt = GameUpscaler.tupscaleRes(act, g);
+            k.open(0, "display", "Output target", "Target height for selective SGSR 2 upscaling (3D stays native).", TupscaleTune.resName(rt), () ->
+                    choose(act, "display", "Output target", TupscaleTune.RES_NAMES, GameUpscaler.tupscaleRes(act, g), i -> {
+                        GameUpscaler.tupscaleRes(act, g, i);
+                        restyle(ID_UP);
+                    }));
+        }
         if (dlss ? !DlssTune.showsSharp(at) : (at != GameUpscaler.MODE_FSR && !sgsr2)) return;
         String[] names = (dlss || sgsr2) ? DlssTune.sharpNames() : GameUpscaler.SHARP_NAMES;
         int max = names.length - 1, s = dlss ? GameUpscaler.dlssSharp(act, g) : sgsr2 ? GameUpscaler.tupscaleSharp(act, g) : GameUpscaler.sharpIndex(GameUpscaler.sharp(act, g));

@@ -50,7 +50,7 @@ public final class MainActivity extends Activity {
     private LinearLayout gameBox;   // the game cards (refresh)
     private PeanutBackgroundView bananas;   // the drifting bananas behind the screen
     private TextView poppedText;   // Settings › About: "Bananas Popped: n" (null when Settings is not shown)
-    private Ui.Setting overlayRow, resRow, capRow, upsRow, sharpRow, clarityRow, tupscaleSharpRow, drsRow, lsfgRow, fgOptionsRow, gpuRow, updateRow, timeRow;
+    private Ui.Setting overlayRow, resRow, capRow, upsRow, sharpRow, clarityRow, tupscaleSharpRow, tupscaleResRow, drsRow, lsfgRow, fgOptionsRow, gpuRow, updateRow, timeRow;
     private boolean resumed;
     public boolean settingsPage;
     public boolean advancedOpen;   // the Advanced page (AdvancedPage) is open over Settings or a game's page
@@ -406,6 +406,9 @@ public final class MainActivity extends Activity {
         tupscaleSharpRow = new Ui.Setting(this, "✨", "Temporal sharpness", v -> StepSlider.dialog(this, "Temporal sharpness", "", DlssTune.sharpNames(), GameUpscaler.tupscaleSharp(this),
                 "Softer", "Sharper", null, true, w -> GameUpscaler.tupscaleSharpDefault(this, w), this::refreshSettings)).chevron(this);
         perf.addView(tupscaleSharpRow.view);
+        tupscaleResRow = new Ui.Setting(this, "📺", "Output target", v -> pick("Output target", TupscaleTune.RES_NAMES, GameUpscaler.tupscaleRes(this),
+                w -> GameUpscaler.tupscaleResDefault(this, w))).chevron(this);
+        perf.addView(tupscaleResRow.view);
         Ui.Setting crt = new Ui.Setting(this, "📼", "CRT filter", null).chevron(this);   // the default for every game (CrtFilter)
         crt.view.setOnClickListener(v -> new dev.peanuts.ui.Sheet(this).setTitle("CRT filter")
                 .setSingleChoiceItems(CrtFilter.MODES, CrtFilter.mode(this), (d, w) -> { CrtFilter.modeDefault(this, w); crt.value(CrtFilter.label(w)); d.dismiss(); })
@@ -549,6 +552,8 @@ public final class MainActivity extends Activity {
         clarityRow.view.setVisibility(sgsr2 ? View.VISIBLE : View.GONE);
         tupscaleSharpRow.value(DlssTune.sharpName(GameUpscaler.tupscaleSharp(this)));
         tupscaleSharpRow.view.setVisibility(sgsr2 ? View.VISIBLE : View.GONE);
+        tupscaleResRow.value(TupscaleTune.resName(GameUpscaler.tupscaleRes(this)));
+        tupscaleResRow.view.setVisibility(sgsr2 ? View.VISIBLE : View.GONE);
         drsRow.value(Prefs.DRS_NAMES[Prefs.drs(this)]);
         lsfgRow.value(dev.peanuts.ui.FrameGenSheet.summaryText(Lsfg.state(this)));
 

@@ -717,6 +717,7 @@ DM_VK_TL_POLL	developer	Diagnostics			text			both
 DM_VK_TS_GAIN	developer	Graphics			text		100 (10..400)	both						
 DM_VK_TS_LOG	developer	Diagnostics			text			both						
 DM_VK_TUPSCALE	developer	Graphics			text			both						
+DM_VK_TUPSCALE_RES	developer	Graphics			text			both						
 DM_VK_TUPSCALE_SHARP	developer	Graphics			text			both						
 DM_VK_TU_FLUSHALL	developer	Graphics			text			both						
 DM_VK_TU_UBWC_HINT	developer	Graphics			text			both						

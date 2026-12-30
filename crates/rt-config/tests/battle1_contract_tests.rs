@@ -1265,6 +1265,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_DLSS_SHARP", "50"),
         ("DM_VK_TUPSCALE", "1"),
         ("DM_VK_TUPSCALE_SHARP", "15"),
+        ("DM_VK_TUPSCALE_RES", "1440"),
         ("DM_VK_PRESENT_NEAREST", "1"),
         ("DM_VK_PRESENT_SGSR", "1"),
         ("DM_VK_CRT", "3"),

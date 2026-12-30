@@ -420,6 +420,51 @@ void pn_upscale_t2_step_jitter(struct PnT2State *st,
 int pn_upscale_t2_should_hook(const struct PnT2State *st, int iw, int ih, int dw, int dh);
 
 /**
+ * Resolve the target output height for Switch 1 Tier 2 selective-`dst` upscaling.
+ *
+ * `res_setting`: `0` = auto (panel height capped at 1080p), `1` = game native (disabled, returns `0`),
+ * `2` = match display (`panel_h` clamped to `720..=2160`), `720..=2160` = explicit height,
+ * `> 2160` = clamped to `2160`.
+ */
+uint32_t pn_upscale_t2_target_height(uint32_t res_setting,
+                                     uint32_t panel_h);
+
+/**
+ * Compute the reduced rational scale `out_num / out_den` to promote a `(guest_w, guest_h)`
+ * destination target up to `target_h` (capped at `4x` and `max_dim`).
+ *
+ * Returns `1` when promotion should be applied, or `0` (writing `1/1`) when disabled, invalid,
+ * already at/above `target_h`, over `4x`, or over `max_dim`.
+ *
+ * # Safety
+ * `out_num` and `out_den`, when non-null, must be writable for one `u32`.
+ */
+int pn_upscale_t2_dst_ratio(uint32_t guest_w,
+                            uint32_t guest_h,
+                            uint32_t target_h,
+                            uint32_t max_dim,
+                            uint32_t *out_num,
+                            uint32_t *out_den);
+
+/**
+ * Record a successful Tier 2 hook (`iw x ih -> ow x oh`) where the guest draw was `gdw x gdh`.
+ *
+ * Only latches `seen_upscale` when the **guest** draw is an upscale (`gdw > iw || gdh > ih`),
+ * so selectively promoted `1:1` games (e.g. SMO `900p -> 1080p`) do not lock out their other
+ * swapchain buffers on subsequent frames.
+ *
+ * # Safety
+ * `st` must be a valid writable pointer to `PnT2State`.
+ */
+void pn_upscale_t2_note_hooked_scaled(struct PnT2State *st,
+                                      int iw,
+                                      int ih,
+                                      int gdw,
+                                      int gdh,
+                                      int ow,
+                                      int oh);
+
+/**
  * Record a successful Tier 2 hook (`iw x ih -> ow x oh`) for the current frame.
  *
  * # Safety
