@@ -716,7 +716,11 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
 
     let is_t2 = !t2_pc.is_null();
     let packed = inp.ldr != 0 && packed_ok != 0 && is_t2;
-    let skip_rcas = packed && inp.sharp <= 0.0 && inp.enc == 0;
+    let skip_rcas = if is_t2 {
+        inp.sharp <= 0.0 && inp.enc == 0
+    } else {
+        packed && inp.sharp <= 0.0 && inp.enc == 0
+    };
     let direct = has_direct_dst != 0 && packed;
     let yf = if packed { 2u8 } else { 1u8 };
     let of = if packed { 3u8 } else { 1u8 };
@@ -727,7 +731,13 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
     let hc_next = hc ^ 1;
 
     let mut g = PnGsr2Graph {
-        n_pass: if skip_rcas { 3 } else { 4 },
+        n_pass: if is_t2 {
+            if skip_rcas { 2 } else { 3 }
+        } else if skip_rcas {
+            3
+        } else {
+            4
+        },
         out_slot: if direct {
             DIRECT
         } else if skip_rcas {
@@ -740,10 +750,19 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
         ..PnGsr2Graph::default()
     };
 
-    for idx in [W_YCC, W_MDA0, W_MDA0 + 1, W_MDC, W_LUMA0, W_LUMA0 + 1] {
-        g.slot_w[idx] = iw;
-        g.slot_h[idx] = ih;
-        g.slot_fmt[idx] = if idx == W_YCC { yf } else { 1 };
+    if is_t2 {
+        g.slot_w[W_YCC] = iw;
+        g.slot_h[W_YCC] = ih;
+        g.slot_fmt[W_YCC] = yf;
+        g.slot_w[W_MDC] = iw;
+        g.slot_h[W_MDC] = ih;
+        g.slot_fmt[W_MDC] = 1;
+    } else {
+        for idx in [W_YCC, W_MDA0, W_MDA0 + 1, W_MDC, W_LUMA0, W_LUMA0 + 1] {
+            g.slot_w[idx] = iw;
+            g.slot_h[idx] = ih;
+            g.slot_fmt[idx] = if idx == W_YCC { yf } else { 1 };
+        }
     }
     for idx in [W_H0, W_H0 + 1] {
         g.slot_w[idx] = ow;
@@ -768,15 +787,45 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
             pc[23] = 1.0f32.to_bits();
         }
         pc[25] = if inp.ldr == 0 { 1.0f32.to_bits() } else { 0u32 };
+        if inp.ldr == 0 && skip_rcas {
+            pl.pc_up[14] = 2u32;
+        }
         g.pass[0] = PnGsr2Pass {
             pipe: if packed { 8 } else { 7 },
             in_slot: [DV, CV, -1, -1],
             in_lin: [0; 4],
-            out_slot: [W_YCC as i32, W_MDA0 as i32 + m],
+            out_slot: [W_YCC as i32, W_MDC as i32],
             w: iw,
             h: ih,
             pc,
         };
+        g.pass[1] = PnGsr2Pass {
+            pipe: if packed { 9 } else { 6 },
+            in_slot: [W_H0 as i32 + hc, W_MDC as i32, W_YCC as i32, W_YCC as i32],
+            in_lin: [1, 0, 0, 0],
+            out_slot: [
+                W_H0 as i32 + hc_next,
+                if skip_rcas && direct {
+                    DIRECT
+                } else {
+                    W_E as i32
+                },
+            ],
+            w: ow,
+            h: oh,
+            pc: pl.pc_up,
+        };
+        if !skip_rcas {
+            g.pass[2] = PnGsr2Pass {
+                pipe: if packed { 10 } else { 2 },
+                in_slot: [W_E as i32, -1, -1, -1],
+                in_lin: [0; 4],
+                out_slot: [if direct { DIRECT } else { W_R as i32 }, -1],
+                w: ow,
+                h: oh,
+                pc: pl.pc_rcas,
+            };
+        }
     } else {
         g.pass[0] = PnGsr2Pass {
             pipe: 4,
@@ -787,50 +836,40 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
             h: ih,
             pc: pl.pc_conv_act,
         };
-    }
-
-    g.pass[1] = PnGsr2Pass {
-        pipe: 5,
-        in_slot: [
-            W_LUMA0 as i32 + m_prev,
-            W_MDA0 as i32 + m,
-            W_YCC as i32,
-            W_MDA0 as i32 + m_prev,
-        ],
-        in_lin: [0; 4],
-        out_slot: [W_MDC as i32, W_LUMA0 as i32 + m],
-        w: iw,
-        h: ih,
-        pc: pl.pc_conv_act,
-    };
-
-    g.pass[2] = PnGsr2Pass {
-        pipe: if packed { 9 } else { 6 },
-        in_slot: [W_H0 as i32 + hc, W_MDC as i32, W_YCC as i32, W_YCC as i32],
-        in_lin: [1, 1, 0, 0],
-        out_slot: [
-            W_H0 as i32 + hc_next,
-            if skip_rcas && direct {
-                DIRECT
-            } else {
-                W_E as i32
-            },
-        ],
-        w: ow,
-        h: oh,
-        pc: pl.pc_up,
-    };
-
-    if !skip_rcas {
-        g.pass[3] = PnGsr2Pass {
-            pipe: if packed { 10 } else { 2 },
-            in_slot: [W_E as i32, -1, -1, -1],
+        g.pass[1] = PnGsr2Pass {
+            pipe: 5,
+            in_slot: [
+                W_LUMA0 as i32 + m_prev,
+                W_MDA0 as i32 + m,
+                W_YCC as i32,
+                W_MDA0 as i32 + m_prev,
+            ],
             in_lin: [0; 4],
-            out_slot: [if direct { DIRECT } else { W_R as i32 }, -1],
+            out_slot: [W_MDC as i32, W_LUMA0 as i32 + m],
+            w: iw,
+            h: ih,
+            pc: pl.pc_conv_act,
+        };
+        g.pass[2] = PnGsr2Pass {
+            pipe: 6,
+            in_slot: [W_H0 as i32 + hc, W_MDC as i32, W_YCC as i32, W_YCC as i32],
+            in_lin: [1, 1, 0, 0],
+            out_slot: [W_H0 as i32 + hc_next, W_E as i32],
             w: ow,
             h: oh,
-            pc: pl.pc_rcas,
+            pc: pl.pc_up,
         };
+        if !skip_rcas {
+            g.pass[3] = PnGsr2Pass {
+                pipe: 2,
+                in_slot: [W_E as i32, -1, -1, -1],
+                in_lin: [0; 4],
+                out_slot: [if direct { DIRECT } else { W_R as i32 }, -1],
+                w: ow,
+                h: oh,
+                pc: pl.pc_rcas,
+            };
+        }
     }
 
     unsafe { *out = g };

@@ -618,20 +618,25 @@ fn gsr2_build_graph_selects_packed_and_skip_rcas() {
     assert_eq!(pn_upscale_check_packed(1, 0x1008, 0x4409), 0);
 
     unsafe { pn_upscale_gsr2_build_graph(&gi, t2_pc.as_ptr(), 3, 1.0, 1, 0, 0, 0, &mut g) };
-    assert_eq!(g.n_pass, 4);
+    assert_eq!(g.n_pass, 3);
     assert_eq!(g.slot_fmt[3], 2);
     assert_eq!(g.slot_fmt[1], 3);
+    assert_eq!(g.slot_fmt[4], 0);
+    assert_eq!(g.slot_fmt[5], 0);
+    assert_eq!(g.slot_fmt[6], 1);
+    assert_eq!(g.slot_fmt[7], 0);
+    assert_eq!(g.slot_fmt[8], 0);
     assert_eq!(g.pass[0].pipe, 8);
-    assert_eq!(g.pass[2].pipe, 9);
-    assert_eq!(g.pass[3].pipe, 10);
+    assert_eq!(g.pass[1].pipe, 9);
+    assert_eq!(g.pass[2].pipe, 10);
     assert_eq!(g.out_slot, 2);
 
     gi.sharp = 0.0;
     gi.reset = 1;
     unsafe { pn_upscale_gsr2_build_graph(&gi, t2_pc.as_ptr(), 3, 1.0, 1, 1, 0, 0, &mut g) };
-    assert_eq!(g.n_pass, 3);
+    assert_eq!(g.n_pass, 2);
     assert_eq!(g.pass[0].pc[23], 1.0f32.to_bits());
-    assert_eq!(g.pass[2].out_slot[1], 14);
+    assert_eq!(g.pass[1].out_slot[1], 14);
     assert_eq!(g.out_slot, 14);
     assert_eq!(g.slot_fmt[1], 0);
     assert_eq!(g.slot_fmt[2], 0);
@@ -640,6 +645,8 @@ fn gsr2_build_graph_selects_packed_and_skip_rcas() {
     unsafe { pn_upscale_gsr2_build_graph(&gi, core::ptr::null(), 3, 1.0, 1, 1, 0, 0, &mut g) };
     assert_eq!(g.n_pass, 4);
     assert_eq!(g.slot_fmt[3], 1);
+    assert_eq!(g.slot_fmt[7], 1);
+    assert_eq!(g.slot_fmt[8], 1);
     assert_eq!(g.pass[0].pipe, 4);
     assert_eq!(g.pass[2].pipe, 6);
     assert_eq!(g.pass[3].pipe, 2);
@@ -1106,6 +1113,15 @@ fn t2_fmt_mode_classifies_ldr_and_hdr_upscales() {
         1
     );
     assert_eq!(cv, 44);
+    // Mixed linear format-converting draws (e.g. BotW Handheld 64 -> 37) must be rejected.
+    assert_eq!(
+        unsafe { pn_upscale_t2_fmt_mode(64, 37, 1280, 720, 1280, 720, &mut cv) },
+        0
+    );
+    assert_eq!(
+        unsafe { pn_upscale_t2_fmt_mode(64, 37, 1280, 720, 1920, 1080, &mut cv) },
+        0
+    );
     // Mixed linear <-> sRGB rejected (never replace a gamma conversion pass).
     assert_eq!(
         unsafe { pn_upscale_t2_fmt_mode(64, 43, 1280, 720, 1920, 1080, &mut cv) },
@@ -1139,7 +1155,7 @@ fn t2_fmt_mode_classifies_ldr_and_hdr_upscales() {
 
 #[test]
 fn t2_hdr_build_graph_uses_fp16_tonemap_and_rcas_itm() {
-    let inp = PnGsr2Input {
+    let mut inp = PnGsr2Input {
         iw: 1600,
         ih: 896,
         ow: 1920,
@@ -1173,14 +1189,25 @@ fn t2_hdr_build_graph_uses_fp16_tonemap_and_rcas_itm() {
     let t2_pc = [0u32; 32];
     let mut g = PnGsr2Graph::default();
     unsafe { pn_upscale_gsr2_build_graph(&inp, t2_pc.as_ptr(), 3, 0.0, 1, 1, 0, 0, &mut g) };
-    assert_eq!(g.n_pass, 4);
+    assert_eq!(g.n_pass, 2);
     assert_eq!(g.pass[0].pipe, 7); // T2CONV (RGBA16F)
     assert_eq!(g.pass[0].pc[25], 1.0f32.to_bits()); // hdr_tm = 1
-    assert_eq!(g.pass[1].pipe, 5); // GACT
-    assert_eq!(g.pass[2].pipe, 6); // GUP (RGBA16F)
-    assert_eq!(g.pass[3].pipe, 2); // RCAS (RGBA16F, never skipped for HDR)
-    assert_eq!(g.pass[3].pc[6], 1); // itm = 1
+    assert_eq!(g.pass[1].pipe, 6); // GUP (RGBA16F, inline inverse tonemap)
+    assert_eq!(g.pass[1].pc[14], 2); // tm = 2
     assert_eq!(g.slot_fmt[3], 1); // YCC = RGBA16F
+    assert_eq!(g.slot_fmt[4], 0); // MDA0 unused
+    assert_eq!(g.slot_fmt[5], 0); // MDA1 unused
+    assert_eq!(g.slot_fmt[6], 1); // MDC = RGBA16F
+    assert_eq!(g.slot_fmt[7], 0); // LUMA0 unused
+    assert_eq!(g.slot_fmt[8], 0); // LUMA1 unused
     assert_eq!(g.slot_fmt[9], 1); // H0 = RGBA16F
+    assert_eq!(g.out_slot, 1); // W_E
+
+    inp.sharp = 0.15;
+    unsafe { pn_upscale_gsr2_build_graph(&inp, t2_pc.as_ptr(), 3, 0.0, 1, 1, 0, 0, &mut g) };
+    assert_eq!(g.n_pass, 3);
+    assert_eq!(g.pass[1].pc[14], 1); // tm = 1 (RCAS undoes tonemap)
+    assert_eq!(g.pass[2].pipe, 2); // RCAS (RGBA16F)
+    assert_eq!(g.pass[2].pc[6], 1); // itm = 1
     assert_eq!(g.out_slot, 2); // W_R
 }

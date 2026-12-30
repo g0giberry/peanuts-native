@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SHADERS = [
     ("GSR2_CONVERT_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_convert.comp", []),
     ("GSR2_ACTIVATE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_activate.comp", []),
-    ("GSR2_UPSCALE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", []),
+    ("GSR2_UPSCALE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_FAST_T2=1"]),
     ("T2_MV_SPV", ROOT / "crates/rt-upscale/shaders/tupscale_mv.comp", []),
     ("T2_CONV_PACKED_SPV", ROOT / "crates/rt-upscale/shaders/tupscale_mv.comp", ["-DT2_YCC_RGB10A2=1"]),
-    ("GSR2_UPSCALE_PACKED_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_PACKED_LDR=1"]),
+    ("GSR2_UPSCALE_PACKED_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_PACKED_LDR=1", "-DGSR2_FAST_T2=1"]),
     ("RCAS_RGBA8_SPV", ROOT / "engine/gfx/vk_android/fsr/dlss_rcas.comp", ["-DRCAS_OUT_RGBA8=1"]),
 ]
 OUT = ROOT / "crates/rt-upscale/src/spv.rs"
