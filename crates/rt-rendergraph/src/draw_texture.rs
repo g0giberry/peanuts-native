@@ -11,6 +11,20 @@ pub struct PnDrawAxis {
     pub bias: f32,
 }
 
+fn rs_ratio(q: u32) -> (u32, u32) {
+    if q < 0x1000 {
+        (q.max(1), 4)
+    } else {
+        let num = (q >> 12) & 0xFFF;
+        let den = q & 0xFFF;
+        if num == 0 || den == 0 {
+            (1, 1)
+        } else {
+            (num, den)
+        }
+    }
+}
+
 /// Integer edges follow scaled scissor coverage. Fractional edges preserve the
 /// physical-to-guest ratio. A zero quarter-scale means an unscaled destination.
 #[unsafe(no_mangle)]
@@ -30,14 +44,15 @@ pub extern "C" fn pn_rg_draw_axis(
         return PnDrawAxis::default();
     }
     if q != 0 {
+        let (n, d) = rs_ratio(q);
         if a.fract() != 0.0 || b.fract() != 0.0 {
             let ratio = physical as f64 / guest as f64;
             a *= ratio;
             b *= ratio;
-        } else if guest != 1 || q >= 4 {
+        } else if guest != 1 || n >= d {
             let reversed = a > b;
             let (x, y) = (a.min(b), a.max(b));
-            let factor = q as f64 / 4.0;
+            let factor = f64::from(n) / f64::from(d);
             let (mut lo, mut hi) = ((x * factor).floor(), (y * factor).floor());
             if x < guest as f64 && y > 0.0 {
                 lo = lo.min((physical - 1) as f64);
@@ -82,6 +97,39 @@ fn scaled_clipped_and_mirrored() {
     assert_eq!(axis(0.25, 3.75).len, 2);
     let clipped = pn_rg_draw_axis(0., 8., 0., 8., 8, 8, 8, 0, 2, 4);
     assert_eq!((clipped.scale, clipped.bias), (0.5, 0.25));
+}
+
+#[test]
+fn rational_packed_scales_match_exact_edges() {
+    // 6/5 = 0x6005: SMO 1600x900 -> 1920x1080
+    let q_6_5 = (6 << 12) | 5;
+    let w = pn_rg_draw_axis(0., 1600., 0., 1600., 1600, 1920, 1600, q_6_5, 0, 1920);
+    assert_eq!((w.start, w.len), (0, 1920));
+    let h = pn_rg_draw_axis(0., 900., 0., 900., 900, 1080, 900, q_6_5, 0, 1080);
+    assert_eq!((h.start, h.len), (0, 1080));
+
+    // 4/3 = 0x4003: 1920x1080 -> 2560x1440
+    let q_4_3 = (4 << 12) | 3;
+    let w = pn_rg_draw_axis(0., 1920., 0., 1920., 1920, 2560, 1920, q_4_3, 0, 2560);
+    assert_eq!((w.start, w.len), (0, 2560));
+    let h = pn_rg_draw_axis(0., 1080., 0., 1080., 1080, 1440, 1080, q_4_3, 0, 1440);
+    assert_eq!((h.start, h.len), (0, 1440));
+
+    // 12/5 = 0xC005: 1600x900 -> 3840x2160
+    let q_12_5 = (12 << 12) | 5;
+    let w = pn_rg_draw_axis(0., 1600., 0., 1600., 1600, 3840, 1600, q_12_5, 0, 3840);
+    assert_eq!((w.start, w.len), (0, 3840));
+    let h = pn_rg_draw_axis(0., 900., 0., 900., 900, 2160, 900, q_12_5, 0, 2160);
+    assert_eq!((h.start, h.len), (0, 2160));
+
+    // Sub-rect and negative origin under 6/5
+    let sub = pn_rg_draw_axis(100., 200., 0., 100., 1600, 1920, 100, q_6_5, 0, 1920);
+    assert_eq!((sub.start, sub.len), (120, 120));
+    let neg = pn_rg_draw_axis(-5., 5., 0., 10., 1600, 1920, 10, q_6_5, 0, 1920);
+    assert_eq!((neg.start, neg.len), (0, 6));
+    // Reversed edge order under 6/5
+    let rev = pn_rg_draw_axis(200., 100., 0., 100., 1600, 1920, 100, q_6_5, 0, 1920);
+    assert_eq!((rev.start, rev.len), (120, 120));
 }
 
 #[repr(C)]
