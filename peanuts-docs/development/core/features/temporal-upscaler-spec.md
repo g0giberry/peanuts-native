@@ -120,7 +120,7 @@ If killed, keep Phase 0's thread-safe GSR 2 / DRS fixes and proceed directly to 
 
 ### Gate 0.5 Measured Outcome (NO-GO: Pivot to Tier 2)
 
-Measured on an Odin 3 (Adreno 840-class SoC, Turnip Gen8 V41, Super Mario Odyssey, `DM_LSFG=0`, `DM_VK_GPUPROF=60`, locked 59.8 FPS, zero upscaler `[RED]` lines) using the `vk-present` `VkQueryPool` profiler and pre-`ovl_draw()` upright burst captures:
+Measured on an Odin 3 (Adreno 830 SoC, Turnip Gen8 V41, Super Mario Odyssey, `DM_LSFG=0`, `DM_VK_GPUPROF=60`, locked 59.8 FPS, zero upscaler `[RED]` lines) using the `vk-present` `VkQueryPool` profiler and pre-`ovl_draw()` upright burst captures:
 
 | Scale (input -> output) | `SGSR 1` (mean / p95) | Tier 1 `DIS + GSR 2` (mean / p95) | Breakdown (`flow` / `upscale` / `copy`, mean / p95) | Ratio |
 |---|---|---|---|---|
@@ -321,8 +321,9 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 ### 11.1 Gate 0.5 & Architecture Pivot
 
 - **Tier 1 present-time DIS optical flow was killed (NO-GO) and stripped cleanly.**
-- **Tier 2 pre-HUD depth + camera-UBO `f64` reprojection** is implemented in `crates/rt-upscale` (`gsr2.rs`, `t2.rs`, `spv.rs`, `png.rs`, `prof.rs`, `xform.rs`) with packed LDR GSR 2 (`rgb10_a2` history + `rgba8` opaque output + optional RCAS skip), Halton(2, 3) sub-pixel jitter, and negative `mipLodBias`.
+- **Tier 2 pre-HUD depth + camera-UBO `f64` reprojection** is implemented in `crates/rt-upscale` (`gsr2.rs`, `t2.rs`, `spv.rs`, `png.rs`) with packed LDR GSR 2 (`rgb10_a2` history + `rgba8` opaque output + optional RCAS skip), Halton(2, 3) sub-pixel jitter, and negative `mipLodBias`. Dead Phase 0 modules (`prof.rs`, `xform.rs`), unused `Gsr2Convert`/`Gsr2Activate` Tier 2 pipelines, and the duplicate `G_TUNES` table in `rt-vk-backend` have been pruned.
 - On `9f970b3a2`, Tier 2 orchestration, viewport jitter, sampler mip LOD bias, and post-upscale burst PNG capture live in `crates/rt-vk-backend` (`exec/upscale.rs`, `dynamic.rs`, `texture/samplers.rs`, `present/burst.rs`) backed by `crates/rt-upscale`, leaving only thin C forwarders under `engine/gfx/vk_android/` with zero new C subsystems and zero `c_subsystem_baseline.json` exceptions.
+- `vka_dlss.c` restores the `DM_VK_PUSH_DESC=0` (`vka_aux_desc_alloc`) descriptor-set fallback, `VkPipelineCache`, and `vka_mem_grew()` accounting; `exec/upscale.rs` adds a lock-free `T2_NEEDS_CLEANUP` fast path on `pn_vkb_t2_note_draw`, critical OS trim teardown (`pn_hal_os_trim_level() >= 15`), and a `T2_RS.shaders_unscaled` guard deferring live `0 -> 2` selective-`dst` promotion until the next start when shaders loaded without res-scale.
 - `python3 packer/vk_android_build.py --digest` remains unchanged at `df9ea1d5d178` on `9f970b3a2` (`a1e5a4fe0612` on the earlier `acb9a1be5` base).
 - All 18 `rt-upscale` unit tests, `clippy -D warnings`, `check_no_new_c_subsystems`, `check_c_density`, `check_function_ledger`, and `check_copyright_headers` pass.
 
@@ -350,9 +351,9 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 
 ### 11.3 Honest Gaps & Post-v1 Follow-Up Backlog
 
-1. **Linear HDR upscale path (`B10G11R11_UFLOAT_PACK32` / `RGBA16F`):** Implemented in Phase D (`tupscale_mv.comp` optional Reinhard tonemap when `hdr_tm == 1`, `pn_upscale_t2_fmt_mode` allowing matching HDR pairs only on true upscales `dw > iw || dh > ih`, unpacked `RGBA16F` GSR 2 + `dlss_rcas.comp` `itm = 1` un-tonemap). Verify exposure and timing on Tears of the Kingdom in Phase D.
+1. **Linear HDR upscale path (`B10G11R11_UFLOAT_PACK32` / `RGBA16F`):** *Implemented & verified in Phase D* (`tupscale_mv.comp` optional Reinhard tonemap when `hdr_tm == 1`, `pn_upscale_t2_fmt_mode` allowing matching HDR pairs only on true upscales `dw > iw || dh > ih`, unpacked `RGBA16F` GSR 2 + `dlss_rcas.comp` `itm = 1` or inline `params.tm == 2` un-tonemap). Verified on Tears of the Kingdom (title and in-game, 1080p and 1440p).
 2. **Avoid double-jitter on native-TAA engines:** Skip injecting host Halton(2, 3) viewport jitter whenever `pn_upscale_t2_scan_ubo` detects non-zero projection-matrix jitter (`|p[2]| > 1e-4 || |p[6]| > 1e-4`, such as UE4 TAA titles).
-3. **`mediump` / FP16 ALU optimization in `gsr2_upscale.comp`:** Hardware profiling showed `gsr2_upscale.comp` is **ALU-bound** (`1.11 ms` at `660 MHz` Turnip vs `0.71 ms` at `1100 MHz` System Qualcomm), while `t2conv` and `copy` are bandwidth-bound. Moving color math to `mediump`/`fp16` (keeping UVs and motion `highp`) is a high-leverage win (`sharp=0` is now the Phase D default).
+3. **`mediump` / FP16 ALU optimization in `gsr2_upscale.comp`:** *Implemented & verified in the 2-pass optimization pass* (`#ifdef GSR2_FAST_T2` uses `mediump` ALU with `highp` UVs/motion, 5-tap cross, and factored `exp2`). Non-Tier-2 stock NVN2 paths remain isolated in `#else` matching `vka_gsr2_spv.h` / `vka_dlss_fsr.h`.
 4. **Metroid Dread post-`dl_ready()` rejection audit:** Add a one-line rejection reason log/counter to confirm which filter (`fmt_mode` vs `cv`/`dv`) skipped its `1600x900` pass.
 5. **Additional non-Nintendo engine validation:** Test Next Level Games and UE4.27 titles once packs are staged on the test device.
 
@@ -400,14 +401,14 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 
 | Configuration (BotW Great Plateau, `60 fps`, `Turnip_Gen8_V41`) | Pass 1 (`tupscale_mv`) | Pass 2 (`gsr2_upscale`) | Blit (`dlss_blit`) | Total Tier 2 | vs 2-Pass Baseline | GPU Clock | FPS / Power |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Baseline 2-pass `1080p`** (`beat0_botw60.log`) | `0.361 ms` | `0.859 ms` | `0.15 ms` | `1.37 ms` | — | `660 MHz` | `59.8 fps` / `6.1-7.5 W` |
-| **Fused 1-pass `1080p`** *(reverted)* | — | `1.61-1.79 ms` | `0.15-0.16 ms` | `1.75-1.95 ms` | `+28% to +42%` | `660 MHz` | `59.8 fps` |
-| **Optimized 2-pass `1080p`** (`opt2p_botw60.log`) | `0.360 ms` | **`0.748-0.752 ms`** | `0.15-0.16 ms` | **`1.27 ms`** | **`-0.10 ms` (`-7.3%`)** | `660 MHz` | `59.8 fps` / `6.0-6.9 W` |
-| **Baseline 2-pass `1440p`** (`beat0_botw60.log`) | `0.327-0.335 ms` | `1.364-1.376 ms` | `0.24 ms` | `1.94 ms` | — | `734 MHz` | `59.8 fps` / `7.6-8.3 W` |
-| **Fused 1-pass `1440p`** *(reverted)* | — | `2.17-2.26 ms` | `0.24-0.26 ms` | `2.41-2.52 ms` | `+24% to +30%` | `832 MHz` | `59.8 fps` / `8.5-9.2 W` |
-| **Optimized 2-pass `1440p`** (`opt2p_botw60.log`) | `0.324-0.325 ms` | **`1.186-1.199 ms`** | `0.25-0.26 ms` | **`1.77 ms`** | **`-0.17 ms` (`-8.8%`)** | `734 MHz` | `59.8-60.0 fps` / `8.0-8.6 W` |
+| **Baseline 2-pass `1080p`** (unoptimized 2-pass) | `0.361 ms` | `0.859 ms` | `0.15 ms` | `1.37 ms` | - | `660 MHz` | `59.8 fps` / `6.1-7.5 W` |
+| **Fused 1-pass `1080p`** *(reverted)* | - | `1.61-1.79 ms` | `0.15-0.16 ms` | `1.75-1.95 ms` | `+28% to +42%` | `660 MHz` | `59.8 fps` |
+| **Optimized 2-pass `1080p`** (optimized 2-pass) | `0.360 ms` | **`0.748-0.752 ms`** | `0.15-0.16 ms` | **`1.27 ms`** | **`-0.10 ms` (`-7.3%`)** | `660 MHz` | `59.8 fps` / `6.0-6.9 W` |
+| **Baseline 2-pass `1440p`** (unoptimized 2-pass) | `0.327-0.335 ms` | `1.364-1.376 ms` | `0.24 ms` | `1.94 ms` | - | `734 MHz` | `59.8 fps` / `7.6-8.3 W` |
+| **Fused 1-pass `1440p`** *(reverted)* | - | `2.17-2.26 ms` | `0.24-0.26 ms` | `2.41-2.52 ms` | `+24% to +30%` | `832 MHz` | `59.8 fps` / `8.5-9.2 W` |
+| **Optimized 2-pass `1440p`** (optimized 2-pass) | `0.324-0.325 ms` | **`1.186-1.199 ms`** | `0.25-0.26 ms` | **`1.77 ms`** | **`-0.17 ms` (`-8.8%`)** | `734 MHz` | `59.8-60.0 fps` / `8.0-8.6 W` |
 
-  - `0` upscaler/ctl/fps `[RED]` lines; screenshots visually identical to baseline at `1080p` and `1440p` (`opt2p_botw60_1080p.png`, `opt2p_botw60_1440p.png`).
+  - `0` upscaler/ctl/fps `[RED]` lines; screenshots visually identical to baseline at `1080p` and `1440p`.
 
 ## Back to feature index
 

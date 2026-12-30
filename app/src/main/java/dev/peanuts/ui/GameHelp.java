@@ -27,7 +27,7 @@ public final class GameHelp {
         m.put("Motion clarity", "How much of the frames before the upscaler keeps. Steady hides shimmer, Clear shows less ghosting.");
         m.put("Sharpness", "How strongly the upscaler sharpens the picture. Higher is crisper and can show hard edges.");
         m.put("Temporal sharpness", "How strongly the upscaler sharpens the picture. Higher is crisper and can show hard edges.");
-        m.put("Output target", "Target output resolution for selective SGSR 2 upscaling while keeping 3D rendering native. Auto caps at 1080p.");
+        m.put("Output target", "Target output resolution for selective SGSR 2 upscaling while keeping 3D rendering native. Auto caps at 1080p. From the next start when enabling SGSR 2 live.");
         m.put("FSR sharpness", "How strongly FSR sharpens the picture. Higher is crisper and can show hard edges.");
         m.put("Display", "Fit keeps the game's shape with bars at its sides, Stretch fills the screen, and Fill lets a game that can draw for this screen's shape fill it.");
         m.put("Aspect ratio", "A wider picture where the game can draw one. From the next start.");

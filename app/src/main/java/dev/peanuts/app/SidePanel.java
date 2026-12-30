@@ -663,7 +663,7 @@ final class SidePanel extends FrameLayout {
         boolean sgsr2 = !dlss && at == GameUpscaler.MODE_SGSR2;
         if (sgsr2) {
             int rt = GameUpscaler.tupscaleRes(act, g);
-            k.open(0, "display", "Output target", "Target height for selective SGSR 2 upscaling (3D stays native).", TupscaleTune.resName(rt), () ->
+            k.open(0, "display", "Output target", "Target height for selective SGSR 2 upscaling (3D stays native). From the next start when enabling live.", TupscaleTune.resName(rt), () ->
                     choose(act, "display", "Output target", TupscaleTune.RES_NAMES, GameUpscaler.tupscaleRes(act, g), i -> {
                         GameUpscaler.tupscaleRes(act, g, i);
                         restyle(ID_UP);
