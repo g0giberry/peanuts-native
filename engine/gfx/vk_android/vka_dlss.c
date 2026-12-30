@@ -137,7 +137,7 @@ static const PnVkbDlssHost dlss_host = {
     .src_view = dlss_src_view,
     .tex_image = dlss_tex_image,
 };
-static const PnVkbT2Host t2_host = {vka_cpu_read, vka_tex_id_img, vka_tex_acquire, vka_tex_drop, vka_tex_own, vka_rp_end_why, vka_img_written_at};
+static const PnVkbT2Host t2_host = {vka_cpu_read, (vka_img *(*)(int, void *))vka_tex_id_img, vka_tex_acquire, vka_tex_drop, (void (*)(vka_img *, void *))vka_tex_own, vka_rp_end_why, vka_img_written_at};
 void vka_t2_note_draw(uint64_t f, const tex_t *d, uint32_t w, uint32_t h, const float *vp, int op, int gl, int yf, const void *vr, int nr) {
     pn_vkb_t2_note_draw(&dlss_host, &t2_host, f, (const PnNvnTexture *)d, w, h, vp, op, gl, yf, (const PnVkbRes *)vr, nr);
 }
