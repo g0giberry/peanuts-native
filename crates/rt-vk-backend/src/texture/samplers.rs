@@ -46,6 +46,13 @@ fn make(t: &Tex, made: usize, s: &PnTexSampler) -> u64 {
         minmax: t.dev.minmax,
     };
     let p = plan(s, &limits);
+    let mut bias = p.bias;
+    if s.min >= 2 {
+        let extra = crate::exec::upscale::t2_lod_bias();
+        if extra != 0.0 {
+            bias = (bias + extra).clamp(-limits.max_bias, limits.max_bias);
+        }
+    }
     let mode = s.reduction;
     match p.refused {
         Some(NoReduction::Device) => t.red_once(&NO_MINMAX, || {
@@ -72,7 +79,7 @@ fn make(t: &Tex, made: usize, s: &PnTexSampler) -> u64 {
         min: p.min,
         mip: p.mip,
         wrap: p.wrap,
-        bias: p.bias,
+        bias,
         aniso_on: (p.aniso > 1.0).into(),
         aniso: p.aniso,
         compare_on: p.compare.into(),

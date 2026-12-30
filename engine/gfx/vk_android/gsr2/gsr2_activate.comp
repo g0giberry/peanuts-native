@@ -16,7 +16,7 @@ layout(set = 0, binding = 2) uniform highp sampler2D YCoCgColor;
 layout(set = 0, binding = 3) uniform highp sampler2D PrevMotionDepthAlphaBuffer;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D MotionDepthClipAlphaBuffer;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D LumaHistory;
-layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; } p;
+layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; int ldr; int synth_dc; int yflip; int ih; } p;
 float PD(ivec2 q) { return texelFetch(PrevMotionDepthAlphaBuffer, clamp(q, ivec2(0), ivec2(p.renderSize) - 1), 0).z; }
 void main()
 {
@@ -29,7 +29,9 @@ void main()
     vec2 PrevUV = vec2(-0.5 * motion.x + ViewportUV.x, -0.5 * motion.y + ViewportUV.y);
     vec2 pf = PrevUV * p.renderSize - 0.5; ivec2 ib = ivec2(floor(pf)); vec2 fr = pf - floor(pf);
     float depthclip = 0.0;
-    if (depth > 1.0e-05 && p.reset == 0.0) {
+    if (p.synth_dc != 0) {
+        depthclip = p.reset != 0.0 ? 1.0 : clamp(mda.z, 0.0, 1.0);
+    } else if (depth > 1.0e-05 && p.reset == 0.0) {
         float w0 = (1.0 - fr.x) * (1.0 - fr.y), w1 = fr.x * (1.0 - fr.y), w2 = (1.0 - fr.x) * fr.y, w3 = fr.x * fr.y;
         float Ds = 1.37e-05 * p.kfov * length(p.renderSize);
         const float EPS = 1.19e-07;
@@ -64,7 +66,8 @@ void main()
         current_luma_diff.x = luma_reference;
         current_luma_diff.y = (prev_luma_diff.y != 0.0) ? ((sign(luma_diff) == sign(prev_luma_diff.y)) ? (sign(luma_diff) * min(abs(prev_luma_diff.y), abs(luma_diff))) : prev_luma_diff.y) : luma_diff;
     }
-    alphamask = floor(alphamask) + 0.5 * float((current_luma_diff.x != 0.0) && (abs(current_luma_diff.y) != abs(luma_diff)));
+    bool flick = (current_luma_diff.x != 0.0) && (abs(current_luma_diff.y) != abs(luma_diff));
+    alphamask = clamp(alphamask, 0.0, 0.999) + (flick ? 2.0 : 0.0);
     imageStore(LumaHistory, ip, vec4(current_luma_diff, 0.0, 0.0));
     imageStore(MotionDepthClipAlphaBuffer, ip, vec4(motion, depthclip, alphamask));
 }

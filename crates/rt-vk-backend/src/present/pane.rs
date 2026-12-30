@@ -49,11 +49,11 @@ const STAGING_BYTES: u64 = (PANE_SIDE as u64) * (PANE_SIDE as u64) * 4;
 /// `VkImageSubresourceLayers`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SubresourceLayers {
-    aspect: u32,
-    level: u32,
-    layer: u32,
-    layers: u32,
+pub(super) struct SubresourceLayers {
+    pub(super) aspect: u32,
+    pub(super) level: u32,
+    pub(super) layer: u32,
+    pub(super) layers: u32,
 }
 
 /// `VkImageBlit`.
@@ -70,12 +70,12 @@ pub(super) struct BlitRegion {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct BufferCopyRegion {
-    offset: u64,
-    row_length: u32,
-    image_height: u32,
-    subresource: SubresourceLayers,
-    at: [i32; 3],
-    extent: [u32; 3],
+    pub(super) offset: u64,
+    pub(super) row_length: u32,
+    pub(super) image_height: u32,
+    pub(super) subresource: SubresourceLayers,
+    pub(super) at: [i32; 3],
+    pub(super) extent: [u32; 3],
 }
 
 const _: () = {

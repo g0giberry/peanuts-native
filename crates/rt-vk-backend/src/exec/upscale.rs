@@ -17,21 +17,30 @@ use super::clears::{PN_VKB_CLEAR_UNSCALED, format, image_level, level_size};
 use super::copies::{Address, Copying, PN_VKB_UNSCALE_STANDIN, Scale, copying, some};
 use super::vk::*;
 use super::{PnVkbSpirv, host as exec_host};
+use crate::diag::{PN_VKB_RES_BUF, PnVkbRes};
 use crate::texture::pn_vkb_tex_image_features;
+use crate::texture::registry::pn_vkb_reg_format;
 use crate::texture::vk::{ImageBlit, Layers};
 use rt_config::PnLiveControls;
 use rt_ir::objects::PnNvnTexture;
 use rt_ir::{DLSS_COLOR, DLSS_DEPTH, DLSS_MOTION, DLSS_OUTPUT, PDlss};
 use rt_rendergraph::t2t_path::{PnRgRectPair, pn_rg_clamp_rect_pair};
 use rt_texture::format::{
-    FEAT_BLIT_DST, FEAT_BLIT_SRC, FEAT_SAMPLED_IMAGE, FEAT_STORAGE_IMAGE,
+    FEAT_BLIT_DST, FEAT_BLIT_SRC, FEAT_SAMPLED_IMAGE, FEAT_STORAGE_IMAGE, nvn_vk,
     vk::{
         R8_UNORM, R8G8B8A8_UNORM, R16_SFLOAT, R16_SNORM, R16G16_SFLOAT, R16G16B16A16_SFLOAT,
         R32_SFLOAT, R32_UINT, R32G32B32A32_SFLOAT,
     },
 };
 use rt_texture::image::PnTexImg;
-use std::ffi::{CStr, c_int, c_void};
+use rt_upscale::{
+    PnGsr2Graph, PnGsr2Input, PnT2State, PnUpscaleShaderId, pn_upscale_check_packed,
+    pn_upscale_gsr2_build_graph, pn_upscale_gsr2_fill_live, pn_upscale_t2_fmt_mode,
+    pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked, pn_upscale_t2_rect, pn_upscale_t2_reproj,
+    pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook, pn_upscale_t2_should_log,
+    pn_upscale_t2_step_jitter, spv_words,
+};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -426,7 +435,17 @@ pub const PN_VKB_DLSS_PIPE_GUP: usize = 5;
 pub const PN_VKB_DLSS_PIPE_COPY: usize = 6;
 pub const PN_VKB_DLSS_NPIPE: usize = 7;
 
-/// Work-image slot indices owned by C's `vka_dlss.c`.
+/// Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..14` `rt-upscale` Tier 2 shaders).
+pub const PN_VKB_DLSS_TOTAL_PIPES: usize = 14;
+const PIPE_T2_MV: usize = 7;
+const PIPE_T2_CONV_P: usize = 8;
+const PIPE_GUP_P: usize = 9;
+const PIPE_RCAS_8: usize = 10;
+const PIPE_T2_GCONV: usize = 11;
+const PIPE_T2_GACT: usize = 12;
+const PIPE_T2_GUP: usize = 13;
+
+/// Work-image slot indices owned by C's `vka_dlss.c` (`0..11` DLSS stand-in, `11..22` Tier 2).
 pub const PN_VKB_DLSS_W_T: u32 = 0;
 pub const PN_VKB_DLSS_W_E: u32 = 1;
 pub const PN_VKB_DLSS_W_R: u32 = 2;
@@ -438,7 +457,57 @@ pub const PN_VKB_DLSS_W_LUMA0: u32 = 7;
 pub const PN_VKB_DLSS_W_LUMA1: u32 = 8;
 pub const PN_VKB_DLSS_W_H0: u32 = 9;
 pub const PN_VKB_DLSS_W_H1: u32 = 10;
-pub const PN_VKB_DLSS_W_COUNT: u32 = 11;
+pub const PN_VKB_DLSS_W_T2_BASE: u32 = 11;
+pub const PN_VKB_DLSS_W_COUNT: u32 = 22;
+
+const T2_NWIMG: usize = 11;
+const T2_RES_TEX: u8 = 5;
+const T2_FMT_A2B10G10R10_UNORM_PACK32: i32 = 64;
+const T2_USAGE_STORAGE: u32 = 8;
+const T2_DEPTH_FUNC_GREATER: i32 = 5;
+const T2_DEPTH_FUNC_GEQUAL: i32 = 7;
+const T2_RP_END_UPSCALE: u32 = 3;
+const T2_FMTS: [i32; 4] = [
+    0,
+    R16G16B16A16_SFLOAT,
+    T2_FMT_A2B10G10R10_UNORM_PACK32,
+    R8G8B8A8_UNORM,
+];
+
+fn map_t2_pipe(pipe: i32) -> c_int {
+    match pipe {
+        0 => PN_VKB_DLSS_PIPE_PREP as c_int,
+        1 => PN_VKB_DLSS_PIPE_EASU as c_int,
+        2 => PN_VKB_DLSS_PIPE_RCAS as c_int,
+        3 => PN_VKB_DLSS_PIPE_COPY as c_int,
+        4 => PIPE_T2_GCONV as c_int,
+        5 => PIPE_T2_GACT as c_int,
+        6 => PIPE_T2_GUP as c_int,
+        7 => PIPE_T2_MV as c_int,
+        8 => PIPE_T2_CONV_P as c_int,
+        9 => PIPE_GUP_P as c_int,
+        10 => PIPE_RCAS_8 as c_int,
+        _ => PN_VKB_DLSS_PIPE_COPY as c_int,
+    }
+}
+
+/// Thin Vulkan callbacks used only by Switch 1 Tier 2 pre-HUD temporal upscaling.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PnVkbT2Host {
+    pub cpu_read: unsafe extern "C" fn(addr: u64, out: *mut c_void, len: usize) -> c_int,
+    pub tex_id_img: unsafe extern "C" fn(id: c_int, cmd: *mut c_void) -> *mut PnTexImg,
+    pub tex_acquire: unsafe extern "C" fn(serial: u64) -> *mut PnTexImg,
+    pub tex_drop: unsafe extern "C" fn(img: *mut PnTexImg),
+    pub tex_own: unsafe extern "C" fn(img: *mut PnTexImg, cmd: *mut c_void),
+    pub rp_end: unsafe extern "C" fn(why: u32),
+    pub img_written: unsafe extern "C" fn(
+        img: *mut PnTexImg,
+        color_level: c_int,
+        file: *const c_char,
+        line: c_int,
+    ),
+}
 
 /// Snapdragon GSR2 3-pass tuning parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -923,17 +992,20 @@ pub struct PnVkbDlssHost {
     pub shaders: [PnVkbSpirv; PN_VKB_DLSS_NPIPE],
     /// Whether `VK_KHR_push_descriptor` is enabled on the device.
     pub push_desc: extern "C" fn() -> bool,
+    /// Whether `shaderStorageImageExtendedFormats` is enabled (for packed `rgb10_a2` GSR 2 history).
+    pub ext_storage_fmt: extern "C" fn() -> bool,
     /// Creates descriptor set layout, pipeline layout, nearest/linear samplers, and the `count` compute pipelines; returns `VkResult`.
     pub init: unsafe extern "C" fn(shaders: *const PnVkbSpirv, count: usize) -> c_int,
     /// Returns `VkFormatProperties::optimalTilingFeatures` for `fmt`.
     pub format_features: extern "C" fn(fmt: i32) -> u32,
-    /// Ensures work-image `slot` (`PN_VKB_DLSS_W_*`) is `width` x `height` RGBA16F in `GENERAL`.
+    /// Ensures work-image `slot` (`PN_VKB_DLSS_W_*`) is `width` x `height` in `fmt` (0 = RGBA16F) in `GENERAL`; `width == 0` retires it.
     /// Returns 2 when newly allocated & cleared, 1 when reused, or negative `VkResult` on failure.
     pub wimg_get: unsafe extern "C" fn(
         cmd: *mut c_void,
         slot: u32,
         width: u32,
         height: u32,
+        fmt: i32,
         view: *mut u64,
         img: *mut u64,
     ) -> c_int,
@@ -1001,6 +1073,7 @@ impl DlssLog for ExecDlssLog {
 
 struct DlssState {
     state: i32,
+    packed_ok: bool,
     blit_ok: bool,
     blit_fmt: i32,
     m: usize,
@@ -1014,6 +1087,7 @@ impl DlssState {
     const fn new() -> Self {
         Self {
             state: 0,
+            packed_ok: false,
             blit_ok: false,
             blit_fmt: 0,
             m: 0,
@@ -1033,20 +1107,50 @@ impl DlssState {
             log.red("DLSS stand-in: no push descriptors: the bilinear blit instead");
             return false;
         }
-        // SAFETY: `host.shaders` holds `PN_VKB_DLSS_NPIPE` entries pointing at static SPIR-V arrays in C.
-        let r = unsafe { (host.init)(host.shaders.as_ptr(), host.shaders.len()) };
+        let features = (host.format_features)(R16G16B16A16_SFLOAT);
+        if features & FEAT_STORAGE_IMAGE == 0 || features & FEAT_BLIT_SRC == 0 {
+            log.red("DLSS stand-in: RGBA16F is no storage image / blit source here: the bilinear blit instead");
+            return false;
+        }
+        self.packed_ok = pn_upscale_check_packed(
+            i32::from((host.ext_storage_fmt)()),
+            (host.format_features)(T2_FMT_A2B10G10R10_UNORM_PACK32),
+            (host.format_features)(R8G8B8A8_UNORM),
+        ) != 0;
+        let spirv = |id: PnUpscaleShaderId| {
+            let words = spv_words(id);
+            PnVkbSpirv {
+                words: words.as_ptr(),
+                bytes: size_of_val(words),
+            }
+        };
+        let empty = PnVkbSpirv {
+            words: std::ptr::null(),
+            bytes: 0,
+        };
+        let mut all = [empty; PN_VKB_DLSS_TOTAL_PIPES];
+        all[..PN_VKB_DLSS_NPIPE].copy_from_slice(&host.shaders);
+        all[PIPE_T2_MV] = spirv(PnUpscaleShaderId::T2MotionVec);
+        if self.packed_ok {
+            all[PIPE_T2_CONV_P] = spirv(PnUpscaleShaderId::T2ConvPacked);
+            all[PIPE_GUP_P] = spirv(PnUpscaleShaderId::Gsr2UpscalePacked);
+            all[PIPE_RCAS_8] = spirv(PnUpscaleShaderId::RcasRgba8);
+        }
+        all[PIPE_T2_GCONV] = spirv(PnUpscaleShaderId::Gsr2Convert);
+        all[PIPE_T2_GACT] = spirv(PnUpscaleShaderId::Gsr2Activate);
+        all[PIPE_T2_GUP] = spirv(PnUpscaleShaderId::Gsr2Upscale);
+        // SAFETY: `all` holds static SPIR-V slices from C and `rt-upscale`.
+        let r = unsafe { (host.init)(all.as_ptr(), all.len()) };
         if r != 0 {
             log.red(&format!(
                 "DLSS stand-in: pipelines {r}: the bilinear blit instead"
             ));
             return false;
         }
-        let features = (host.format_features)(R16G16B16A16_SFLOAT);
-        if features & FEAT_STORAGE_IMAGE == 0 || features & FEAT_BLIT_SRC == 0 {
-            log.red("DLSS stand-in: RGBA16F is no storage image / blit source here: the bilinear blit instead");
-            return false;
-        }
-        log.log("DLSS stand-in: FSR 1 and Snapdragon GSR2 3-pass pipelines ready (GSR2: BSD-3-Clause, engine/gfx/vk_android/gsr2/LICENSE)");
+        log.log(&format!(
+            "DLSS stand-in: ready (packed_ldr={})",
+            i32::from(self.packed_ok)
+        ));
         self.state = 1;
         true
     }
@@ -1065,6 +1169,26 @@ impl DlssState {
         self.blit_ok
     }
 
+    fn wimg_get_fmt(
+        host: &PnVkbDlssHost,
+        cmd: *mut c_void,
+        slot: u32,
+        w: u32,
+        h: u32,
+        fmt: i32,
+        log: &impl DlssLog,
+    ) -> Option<(i32, u64, u64)> {
+        static SAID: AtomicI32 = AtomicI32::new(0);
+        let (mut view, mut img) = (0u64, 0u64);
+        // SAFETY: `cmd` is the active command buffer; `view` and `img` are valid out pointers.
+        let rc = unsafe { (host.wimg_get)(cmd, slot, w, h, fmt, &mut view, &mut img) };
+        if rc <= 0 {
+            log.red_once(&SAID, || format!("DLSS stand-in: work image {w}x{h}: {rc}"));
+            return None;
+        }
+        Some((rc, view, img))
+    }
+
     fn wimg_get(
         host: &PnVkbDlssHost,
         cmd: *mut c_void,
@@ -1073,15 +1197,7 @@ impl DlssState {
         h: u32,
         log: &impl DlssLog,
     ) -> Option<(i32, u64, u64)> {
-        static SAID: AtomicI32 = AtomicI32::new(0);
-        let (mut view, mut img) = (0u64, 0u64);
-        // SAFETY: `cmd` is the active command buffer; `view` and `img` are valid out pointers.
-        let rc = unsafe { (host.wimg_get)(cmd, slot, w, h, &mut view, &mut img) };
-        if rc <= 0 {
-            log.red_once(&SAID, || format!("DLSS stand-in: work image {w}x{h}: {rc}"));
-            return None;
-        }
-        Some((rc, view, img))
+        Self::wimg_get_fmt(host, cmd, slot, w, h, 0, log)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1637,6 +1753,625 @@ pub unsafe extern "C" fn pn_vkb_upscale_run(
         oh,
         &ExecDlssLog,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Switch 1 Tier 2 pre-HUD depth + camera-UBO f64 reprojection -> GSR 2
+// ---------------------------------------------------------------------------
+
+struct T2State {
+    frame: u64,
+    depth_serial: u64,
+    tw: i32,
+    th: i32,
+    sx: i32,
+    sy: i32,
+    iw: i32,
+    ih: i32,
+    jit_w: i32,
+    jit_h: i32,
+    rev_z: i32,
+    gl_depth: i32,
+    yflip: i32,
+    has_cam: bool,
+    done_frame: bool,
+    vp: [f64; 16],
+    pos: [f64; 3],
+    fwd: [f64; 3],
+    st: PnT2State,
+    m: usize,
+    hc: usize,
+    lmode: i32,
+    has_wimg: bool,
+}
+
+impl T2State {
+    const fn new() -> Self {
+        Self {
+            frame: 0,
+            depth_serial: 0,
+            tw: 0,
+            th: 0,
+            sx: 0,
+            sy: 0,
+            iw: 0,
+            ih: 0,
+            jit_w: 0,
+            jit_h: 0,
+            rev_z: 0,
+            gl_depth: 0,
+            yflip: 0,
+            has_cam: false,
+            done_frame: false,
+            vp: [0.0; 16],
+            pos: [0.0; 3],
+            fwd: [0.0; 3],
+            st: PnT2State {
+                prev_vp: [0.0; 16],
+                prev_pos: [0.0; 3],
+                prev_fwd: [0.0; 3],
+                has_prev: false,
+                jitter_on: false,
+                cur_jx: 0.0,
+                cur_jy: 0.0,
+                lod_bias: 0.0,
+                last_iw: 0,
+                last_ih: 0,
+                last_ow: 0,
+                last_oh: 0,
+                seen_upscale: false,
+                missed_upscale_frames: 0,
+                hooked_this_frame: false,
+                frame_idx: 0,
+                last_ns: 0,
+                log_sig: 0,
+                log_count: 0,
+            },
+            m: 0,
+            hc: 0,
+            lmode: 0,
+            has_wimg: false,
+        }
+    }
+
+    fn begin_frame(&mut self, frame: u64, mode: i32) {
+        if frame == self.frame {
+            return;
+        }
+        self.frame = frame;
+        self.has_cam = false;
+        self.depth_serial = 0;
+        self.done_frame = false;
+        self.jit_w = if mode == 1 && self.iw > 0 { self.iw } else { 0 };
+        self.jit_h = if mode == 1 && self.ih > 0 { self.ih } else { 0 };
+        if self.iw > 0 {
+            // SAFETY: valid mutable reference to `self.st`.
+            unsafe {
+                pn_upscale_t2_step_jitter(&mut self.st, mode == 1, self.iw, self.ih, 0, 0);
+            }
+        }
+    }
+
+    fn trim_wimg(&mut self, h: &PnVkbDlssHost) {
+        if !self.has_wimg {
+            return;
+        }
+        for i in 0..T2_NWIMG {
+            let (mut view, mut img) = (0u64, 0u64);
+            // SAFETY: `width == 0` retires slot `PN_VKB_DLSS_W_T2_BASE + i` without touching `cmd`.
+            unsafe {
+                (h.wimg_get)(
+                    null_mut(),
+                    PN_VKB_DLSS_W_T2_BASE + i as u32,
+                    0,
+                    0,
+                    0,
+                    &mut view,
+                    &mut img,
+                );
+            }
+        }
+        self.lmode = 0;
+        self.has_wimg = false;
+    }
+}
+
+static T2: Mutex<T2State> = Mutex::new(T2State::new());
+
+fn t2_mode() -> i32 {
+    let m = exec_host()
+        .and_then(|h| h.live())
+        .map_or(0, |l| l.tupscale_mode.load(Relaxed));
+    if m == 1 || m == 2 { m } else { 0 }
+}
+
+/// Returns the Tier 2 Halton(2,3) viewport jitter `(jx, jy)` for the current draw when `DM_VK_TUPSCALE=1`.
+pub(crate) fn t2_jitter(vp_w: f32, vp_h: f32, depth_test: bool) -> Option<(f32, f32)> {
+    if !depth_test || t2_mode() != 1 {
+        return None;
+    }
+    let t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
+    if t2.jit_w <= 0 || vp_w.round() as i32 != t2.jit_w || vp_h.round() as i32 != t2.jit_h {
+        return None;
+    }
+    Some((t2.st.cur_jx, t2.st.cur_jy))
+}
+
+/// Returns the Tier 2 negative mip LOD bias when `DM_VK_TUPSCALE=1`, or `0.0` immediately when off.
+pub(crate) fn t2_lod_bias() -> f32 {
+    if t2_mode() != 1 {
+        return 0.0;
+    }
+    let t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `t2.st` is locked and valid.
+    unsafe { pn_upscale_t2_lod_bias(&t2.st, true) }
+}
+
+/// Scans vertex UBO bindings on depth-writing draws to latch the frame's camera matrix for Tier 2 reprojection.
+///
+/// # Safety
+///
+/// `h`, `t2h`, `depth`, and `vp` (if non-null) are live; `vr` points to `nr` valid [`PnVkbRes`] entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_t2_note_draw(
+    h: *const PnVkbDlssHost,
+    t2h: *const PnVkbT2Host,
+    frame: u64,
+    depth: *const PnNvnTexture,
+    w: u32,
+    height: u32,
+    vp: *const f32,
+    depth_op: c_int,
+    gl_depth: c_int,
+    yflip: c_int,
+    vr: *const PnVkbRes,
+    nr: c_int,
+) {
+    let mode = t2_mode();
+    let mut t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
+    if mode == 0 {
+        t2.st.has_prev = false;
+        // SAFETY: `h` is static in `vka_dlss.c`.
+        if let Some(h) = unsafe { h.as_ref() } {
+            t2.trim_wimg(h);
+        }
+        return;
+    }
+    t2.begin_frame(frame, mode);
+    if t2.has_cam || depth.is_null() || vr.is_null() || nr <= 0 {
+        return;
+    }
+    let (mut sx, mut sy, mut iw, mut ih) = (0i32, 0i32, 0i32, 0i32);
+    // SAFETY: `vp` is either null or points to 4 floats.
+    if unsafe {
+        pn_upscale_t2_rect(
+            w as c_int,
+            height as c_int,
+            vp,
+            &mut sx,
+            &mut sy,
+            &mut iw,
+            &mut ih,
+        )
+    } <= 0
+    {
+        return;
+    }
+    // SAFETY: documented by caller.
+    let (Some(t2h), Some(depth)) = (unsafe { t2h.as_ref() }, unsafe { depth.as_ref() }) else {
+        return;
+    };
+    let mut buf = [0u8; 2048];
+    for i in 0..(nr as usize) {
+        // SAFETY: `vr` holds `nr` valid entries.
+        let r = unsafe { *vr.add(i) };
+        if r.what != PN_VKB_RES_BUF || r.size < 112 || r.addr == 0 {
+            continue;
+        }
+        let n = (r.size as usize).min(buf.len());
+        let mut gl_hint = gl_depth;
+        // SAFETY: `cpu_read` safely reads guest memory into `buf[..n]`.
+        let ok = unsafe { (t2h.cpu_read)(r.addr, buf.as_mut_ptr().cast(), n) } != 0;
+        if !ok {
+            continue;
+        }
+        // SAFETY: valid slices and out pointers.
+        let found = unsafe {
+            pn_upscale_t2_scan_ubo(
+                buf.as_ptr(),
+                n,
+                t2.vp.as_mut_ptr(),
+                t2.pos.as_mut_ptr(),
+                t2.fwd.as_mut_ptr(),
+                &mut gl_hint,
+            )
+        };
+        if found > 0 {
+            t2.depth_serial = depth.serial;
+            t2.tw = w as i32;
+            t2.th = height as i32;
+            t2.sx = sx;
+            t2.sy = sy;
+            t2.iw = iw;
+            t2.ih = ih;
+            t2.rev_z =
+                i32::from(depth_op == T2_DEPTH_FUNC_GREATER || depth_op == T2_DEPTH_FUNC_GEQUAL);
+            t2.gl_depth = gl_hint;
+            t2.yflip = yflip;
+            t2.has_cam = true;
+            break;
+        }
+    }
+}
+
+/// Attempts to replace a full-screen post-3D blit draw with Switch 1 Tier 2 GSR 2 temporal upscaling.
+/// Returns `1` when the draw was replaced, `0` to let the normal draw proceed.
+///
+/// # Safety
+///
+/// `h`, `t2h`, `cmd`, `dst_t`, `vp` (if non-null), and `fr[..nf]` are live on the replay thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
+    h: *const PnVkbDlssHost,
+    t2h: *const PnVkbT2Host,
+    cmd: *mut c_void,
+    frame: u64,
+    dst_t: *const PnNvnTexture,
+    vp: *const f32,
+    dt: c_int,
+    blend: c_int,
+    count: c_int,
+    fr: *const PnVkbRes,
+    nf: c_int,
+) -> c_int {
+    let mode = t2_mode();
+    if mode == 0 || dt != 0 || blend != 0 || count <= 0 || count > 6 || dst_t.is_null() {
+        return 0;
+    }
+    // SAFETY: documented by caller.
+    let (Some(h), Some(t2h), Some(dst_t)) =
+        (unsafe { h.as_ref() }, unsafe { t2h.as_ref() }, unsafe {
+            dst_t.as_ref()
+        })
+    else {
+        return 0;
+    };
+    let mut t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
+    if frame != t2.frame || !t2.has_cam || t2.depth_serial == 0 || t2.done_frame {
+        return 0;
+    }
+    let (mut dx, mut dy, mut dw, mut dh) = (0i32, 0i32, 0i32, 0i32);
+    // SAFETY: `vp` is either null or points to 4 floats.
+    if unsafe {
+        pn_upscale_t2_rect(
+            dst_t.d.width as c_int,
+            dst_t.d.height as c_int,
+            vp,
+            &mut dx,
+            &mut dy,
+            &mut dw,
+            &mut dh,
+        )
+    } <= 0
+    {
+        return 0;
+    }
+    if unsafe { pn_upscale_t2_should_hook(&t2.st, t2.iw, t2.ih, dw, dh) } == 0 {
+        return 0;
+    }
+    // SAFETY: `dst_t` is a live guest texture descriptor.
+    let dst = unsafe { (h.tex_image)(dst_t, cmd) };
+    if dst.is_null() {
+        return 0;
+    }
+    let mut src: *mut PnTexImg = null_mut();
+    let mut sfmt: i32 = 0;
+    let mut ntex = 0i32;
+    if !fr.is_null() && nf > 0 {
+        for i in 0..(nf as usize) {
+            // SAFETY: `fr` holds `nf` valid entries.
+            let r = unsafe { *fr.add(i) };
+            if r.what != T2_RES_TEX || r.tid == 0 {
+                continue;
+            }
+            // SAFETY: `cmd` is recording.
+            let img = unsafe { (t2h.tex_id_img)(r.tid, cmd) };
+            if img.is_null() || img == dst {
+                continue;
+            }
+            // SAFETY: `img` is live.
+            let (aspect, samples, iw, ih) =
+                unsafe { ((*img).aspect, (*img).samples, (*img).w, (*img).h) };
+            if aspect == ASPECT_COLOR && samples <= 1 {
+                ntex += 1;
+                if src.is_null() && iw == t2.tw as u32 && ih == t2.th as u32 {
+                    src = img;
+                    sfmt = pn_vkb_reg_format(r.tid);
+                }
+            }
+        }
+    }
+    // SAFETY: `dst` is non-null and live.
+    if unsafe { (*dst).f.kind } != 0 || src.is_null() || (dw == t2.iw && dh == t2.ih && ntex > 2) {
+        return 0;
+    }
+    let mut dlss = DLSS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !dlss.ready(h, &ExecDlssLog) {
+        return 0;
+    }
+    let packed_ok = dlss.packed_ok;
+    // SAFETY: `t2.depth_serial` is a live texture serial.
+    let depth = unsafe { (t2h.tex_acquire)(t2.depth_serial) };
+    if depth.is_null() {
+        return 0;
+    }
+    let mut cv_fmt = 0u32;
+    let src_vk = if sfmt != 0 {
+        sfmt
+    } else {
+        // SAFETY: `src` is live.
+        unsafe { (*src).f.vk }
+    };
+    let dst_nvn_vk = nvn_vk(dst_t.d.format).0;
+    let dst_vk = if dst_nvn_vk != 0 {
+        dst_nvn_vk
+    } else {
+        // SAFETY: `dst` is live.
+        unsafe { (*dst).f.vk }
+    };
+    // SAFETY: valid out pointer.
+    let fm = unsafe {
+        pn_upscale_t2_fmt_mode(
+            src_vk as u32,
+            dst_vk as u32,
+            t2.iw,
+            t2.ih,
+            dw,
+            dh,
+            &mut cv_fmt,
+        )
+    };
+    if fm == 0 || !dlss.blit_dst_ok(h, unsafe { (*dst).f.vk }, &ExecDlssLog) {
+        // SAFETY: balances `tex_acquire`.
+        unsafe { (t2h.tex_drop)(depth) };
+        return 0;
+    }
+    // SAFETY: `src` and `depth` are live.
+    let cv = unsafe { (h.src_view)(src, 0, ASPECT_COLOR, cv_fmt as i32) };
+    let depth_ref = unsafe { &*depth };
+    let dv = if depth_ref.aspect & ASPECT_DEPTH != 0 {
+        if let Some(dlv) = image_level(depth_ref, 0) {
+            unsafe { (h.src_view)(depth, dlv, ASPECT_DEPTH, 0) }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if cv == 0 || dv == 0 {
+        // SAFETY: balances `tex_acquire`.
+        unsafe { (t2h.tex_drop)(depth) };
+        return 0;
+    }
+    // SAFETY: ends the open render pass before compute dispatches.
+    unsafe {
+        (t2h.rp_end)(T2_RP_END_UPSCALE);
+        (t2h.tex_own)(dst, cmd);
+    }
+    let now = exec_host().map_or(0, |eh| (eh.now)());
+    let mut pc_mv = [0u32; 32];
+    // SAFETY: all pointers live under `T2` lock.
+    let reset = unsafe {
+        pn_upscale_t2_reproj(
+            &mut t2.st,
+            t2.vp.as_ptr(),
+            t2.pos.as_ptr(),
+            t2.fwd.as_ptr(),
+            t2.sx,
+            t2.sy,
+            t2.iw,
+            t2.ih,
+            t2.gl_depth,
+            t2.rev_z,
+            t2.yflip,
+            now,
+            pc_mv.as_mut_ptr(),
+        )
+    };
+    let (jx, jy) = if t2.jit_w == t2.iw && t2.jit_h == t2.ih {
+        (t2.st.cur_jx, t2.st.cur_jy)
+    } else {
+        (0.0, 0.0)
+    };
+    let live_ptr = exec_host()
+        .and_then(|eh| eh.live())
+        .map_or(std::ptr::null(), |l| {
+            (l as *const PnLiveControls).cast::<c_void>()
+        });
+    let mut gi = std::mem::MaybeUninit::<PnGsr2Input>::uninit();
+    // SAFETY: `live_ptr` is either null or a live `PnLiveControls`; `gi` is written completely.
+    unsafe {
+        pn_upscale_gsr2_fill_live(
+            live_ptr,
+            t2.iw,
+            t2.ih,
+            dw,
+            dh,
+            t2.sx,
+            t2.sy,
+            t2.iw as f32,
+            t2.ih as f32,
+            jx,
+            jy,
+            reset,
+            fm,
+            0,
+            0,
+            0,
+            gi.as_mut_ptr(),
+        );
+    }
+    let gi = unsafe { gi.assume_init() };
+    // SAFETY: `dst` is live.
+    let dst_ref = unsafe { &*dst };
+    let dd = if packed_ok
+        && (dst_ref.usage & (T2_USAGE_STORAGE | USAGE_SAMPLED))
+            == (T2_USAGE_STORAGE | USAGE_SAMPLED)
+        && dst_ref.f.vk == R8G8B8A8_UNORM
+        && dx == 0
+        && dy == 0
+        && dst_ref.w == dw as u32
+        && dst_ref.h == dh as u32
+    {
+        unsafe { (h.src_view)(dst, 0, ASPECT_COLOR, R8G8B8A8_UNORM) }
+    } else {
+        0
+    };
+    let mut gr = std::mem::MaybeUninit::<PnGsr2Graph>::uninit();
+    // SAFETY: `gr` is written completely.
+    unsafe {
+        pn_upscale_gsr2_build_graph(
+            &gi,
+            pc_mv.as_ptr(),
+            3,
+            0.0,
+            i32::from(packed_ok),
+            i32::from(dd != 0),
+            t2.m as c_int,
+            t2.hc as c_int,
+            gr.as_mut_ptr(),
+        );
+    }
+    let mut gr = unsafe { gr.assume_init() };
+    let mut views = [0u64; T2_NWIMG];
+    let mut imgs = [0u64; T2_NWIMG];
+    let mut force_reset = t2.lmode != 3;
+    let mut ok = true;
+    for i in 0..T2_NWIMG {
+        let sf = gr.slot_fmt[i] as usize;
+        if sf == 0 {
+            continue;
+        }
+        let Some((rc, v, im)) = DlssState::wimg_get_fmt(
+            h,
+            cmd,
+            PN_VKB_DLSS_W_T2_BASE + i as u32,
+            gr.slot_w[i],
+            gr.slot_h[i],
+            T2_FMTS[sf],
+            &ExecDlssLog,
+        ) else {
+            ok = false;
+            break;
+        };
+        t2.has_wimg = true;
+        views[i] = v;
+        imgs[i] = im;
+        if rc == 2 {
+            force_reset = true;
+        }
+    }
+    if ok {
+        if force_reset {
+            let mut li = gi;
+            li.reset = 1;
+            let mut gr2 = std::mem::MaybeUninit::<PnGsr2Graph>::uninit();
+            // SAFETY: `gr2` is written completely.
+            unsafe {
+                pn_upscale_gsr2_build_graph(
+                    &li,
+                    pc_mv.as_ptr(),
+                    3,
+                    0.0,
+                    i32::from(packed_ok),
+                    i32::from(dd != 0),
+                    t2.m as c_int,
+                    t2.hc as c_int,
+                    gr2.as_mut_ptr(),
+                );
+            }
+            gr = unsafe { gr2.assume_init() };
+        }
+        // SAFETY: `cmd` is recording outside a pass.
+        unsafe { (h.barrier)(cmd) };
+        let slot_view = |s: i32| -> u64 {
+            if s < 0 {
+                0
+            } else if (s as usize) < T2_NWIMG {
+                views[s as usize]
+            } else if s == 11 {
+                cv
+            } else if s == 12 {
+                dv
+            } else if s == 13 {
+                0
+            } else {
+                dd
+            }
+        };
+        for k in 0..(gr.n_pass as usize) {
+            let ps = &gr.pass[k];
+            // SAFETY: `cmd` is recording; all views are valid.
+            unsafe {
+                crate::diag::gpu_marks::pn_vkb_gp_mark(cmd, HERE.as_ptr(), line!() as c_int);
+                let in_v = [
+                    slot_view(ps.in_slot[0]),
+                    slot_view(ps.in_slot[1]),
+                    slot_view(ps.in_slot[2]),
+                    slot_view(ps.in_slot[3]),
+                ];
+                (h.dpass)(
+                    cmd,
+                    map_t2_pipe(ps.pipe),
+                    in_v.as_ptr(),
+                    ps.in_lin.as_ptr(),
+                    slot_view(ps.out_slot[0]),
+                    slot_view(ps.out_slot[1]),
+                    ps.pc.as_ptr(),
+                    ps.w,
+                    ps.h,
+                );
+            }
+        }
+        // SAFETY: `cmd` is recording.
+        unsafe {
+            crate::diag::gpu_marks::pn_vkb_gp_mark(cmd, HERE.as_ptr(), line!() as c_int);
+        }
+        t2.m = gr.next_m as usize;
+        t2.hc = gr.next_hc as usize;
+        if gr.out_slot != 14 {
+            let out_img = imgs[gr.out_slot as usize];
+            // SAFETY: `out_img` and `dst` are live.
+            unsafe { (h.blit)(cmd, out_img, dst, 0, dx, dy, dw, dh) };
+        }
+        // SAFETY: `dst` was written on `cmd`.
+        unsafe { (t2h.img_written)(dst, -1, HERE.as_ptr(), line!() as c_int) };
+        t2.lmode = 3;
+        t2.done_frame = true;
+        unsafe {
+            pn_upscale_t2_note_hooked(&mut t2.st, t2.iw, t2.ih, dw, dh);
+            if pn_upscale_t2_should_log(
+                &mut t2.st,
+                t2.iw,
+                t2.ih,
+                dw,
+                dh,
+                src_vk as u32,
+                dst_vk as u32,
+            ) != 0
+            {
+                ExecDlssLog.log(&format!(
+                    "T2 upscale: {}x{} -> {}x{} (src {}x{}+{}+{}, dst +{}+{}, gl_depth={}, rev_z={}, yflip={}, sfmt={}->dfmt={}, hdr={}, packed={})",
+                    t2.iw, t2.ih, dw, dh, t2.tw, t2.th, t2.sx, t2.sy, dx, dy,
+                    t2.gl_depth, t2.rev_z, t2.yflip, src_vk, dst_vk,
+                    i32::from(fm == 2), i32::from(dd != 0)
+                ));
+            }
+        }
+    }
+    // SAFETY: balances `tex_acquire`.
+    unsafe { (t2h.tex_drop)(depth) };
+    c_int::from(ok)
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,11 +3179,15 @@ mod tests {
         FAKE.with(|f| f.borrow().push_desc)
     }
 
+    extern "C" fn fake_ext_storage_fmt() -> bool {
+        false
+    }
+
     unsafe extern "C" fn fake_init(_shaders: *const PnVkbSpirv, count: usize) -> c_int {
         FAKE.with(|f| {
             let mut f = f.borrow_mut();
             f.init_count += 1;
-            if count != PN_VKB_DLSS_NPIPE {
+            if count != PN_VKB_DLSS_TOTAL_PIPES {
                 -1
             } else {
                 f.init_rc
@@ -2472,11 +3211,16 @@ mod tests {
         slot: u32,
         w: u32,
         h: u32,
+        _fmt: i32,
         view: *mut u64,
         img: *mut u64,
     ) -> c_int {
         FAKE.with(|f| {
             let mut f = f.borrow_mut();
+            if w == 0 {
+                f.wimg_sizes[slot as usize] = (0, 0);
+                return 1;
+            }
             f.wimg_calls.push((slot, w, h));
             if f.fail_wimg_slot == Some(slot) {
                 return -2;
@@ -2597,6 +3341,7 @@ mod tests {
         PnVkbDlssHost {
             shaders: [empty; PN_VKB_DLSS_NPIPE],
             push_desc: fake_push_desc,
+            ext_storage_fmt: fake_ext_storage_fmt,
             init: fake_init,
             format_features: fake_format_features,
             wimg_get: fake_wimg_get,

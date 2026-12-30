@@ -677,7 +677,12 @@ extern int g_vattr_clear;
 #define PN_VKB_DLSS_NPIPE 7
 
 /**
- * Work-image slot indices owned by C's `vka_dlss.c`.
+ * Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..14` `rt-upscale` Tier 2 shaders).
+ */
+#define PN_VKB_DLSS_TOTAL_PIPES 14
+
+/**
+ * Work-image slot indices owned by C's `vka_dlss.c` (`0..11` DLSS stand-in, `11..22` Tier 2).
  */
 #define PN_VKB_DLSS_W_T 0
 
@@ -701,7 +706,9 @@ extern int g_vattr_clear;
 
 #define PN_VKB_DLSS_W_H1 10
 
-#define PN_VKB_DLSS_W_COUNT 11
+#define PN_VKB_DLSS_W_T2_BASE 11
+
+#define PN_VKB_DLSS_W_COUNT 22
 
 /**
  * FSR 3.1 compute pass indices (matching `g_kinds` / `g_code` in `vka_fsr3.c`).
@@ -3649,6 +3656,10 @@ typedef struct PnVkbDlssHost {
      */
     bool (*push_desc)(void);
     /**
+     * Whether `shaderStorageImageExtendedFormats` is enabled (for packed `rgb10_a2` GSR 2 history).
+     */
+    bool (*ext_storage_fmt)(void);
+    /**
      * Creates descriptor set layout, pipeline layout, nearest/linear samplers, and the `count` compute pipelines; returns `VkResult`.
      */
     int (*init)(const struct PnVkbSpirv *shaders, size_t count);
@@ -3657,13 +3668,14 @@ typedef struct PnVkbDlssHost {
      */
     uint32_t (*format_features)(int32_t fmt);
     /**
-     * Ensures work-image `slot` (`PN_VKB_DLSS_W_*`) is `width` x `height` RGBA16F in `GENERAL`.
+     * Ensures work-image `slot` (`PN_VKB_DLSS_W_*`) is `width` x `height` in `fmt` (0 = RGBA16F) in `GENERAL`; `width == 0` retires it.
      * Returns 2 when newly allocated & cleared, 1 when reused, or negative `VkResult` on failure.
      */
     int (*wimg_get)(void *cmd,
                     uint32_t slot,
                     uint32_t width,
                     uint32_t height,
+                    int32_t fmt,
                     uint64_t *view,
                     uint64_t *img);
     /**
@@ -3703,6 +3715,19 @@ typedef struct PnVkbDlssHost {
      */
     vka_img *(*tex_image)(const PnNvnTexture *tex, void *cmd);
 } PnVkbDlssHost;
+
+/**
+ * Thin Vulkan callbacks used only by Switch 1 Tier 2 pre-HUD temporal upscaling.
+ */
+typedef struct PnVkbT2Host {
+    int (*cpu_read)(uint64_t addr, void *out, size_t len);
+    vka_img *(*tex_id_img)(int id, void *cmd);
+    vka_img *(*tex_acquire)(uint64_t serial);
+    void (*tex_drop)(vka_img *img);
+    void (*tex_own)(vka_img *img, void *cmd);
+    void (*rp_end)(uint32_t why);
+    void (*img_written)(vka_img *img, int color_level, const char *file, int line);
+} PnVkbT2Host;
 
 /**
  * Pure inputs for one FSR 3.1 evaluation (no Vulkan handles).
@@ -4903,6 +4928,10 @@ typedef struct PnVkbSwapchain {
      * Whether this swapchain extent was reduced below the panel extent by device scaling.
      */
     bool scaled_reduced;
+    /**
+     * Whether the swapchain images carry `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` (for burst PNG capture).
+     */
+    bool xfer_src;
     PnWindowRate rate;
 } PnVkbSwapchain;
 
@@ -8205,6 +8234,46 @@ int pn_vkb_upscale_run(const struct PnVkbDlssHost *h,
                        int oh);
 
 /**
+ * Scans vertex UBO bindings on depth-writing draws to latch the frame's camera matrix for Tier 2 reprojection.
+ *
+ * # Safety
+ *
+ * `h`, `t2h`, `depth`, and `vp` (if non-null) are live; `vr` points to `nr` valid [`PnVkbRes`] entries.
+ */
+void pn_vkb_t2_note_draw(const struct PnVkbDlssHost *h,
+                         const struct PnVkbT2Host *t2h,
+                         uint64_t frame,
+                         const PnNvnTexture *depth,
+                         uint32_t w,
+                         uint32_t height,
+                         const float *vp,
+                         int depth_op,
+                         int gl_depth,
+                         int yflip,
+                         const struct PnVkbRes *vr,
+                         int nr);
+
+/**
+ * Attempts to replace a full-screen post-3D blit draw with Switch 1 Tier 2 GSR 2 temporal upscaling.
+ * Returns `1` when the draw was replaced, `0` to let the normal draw proceed.
+ *
+ * # Safety
+ *
+ * `h`, `t2h`, `cmd`, `dst_t`, `vp` (if non-null), and `fr[..nf]` are live on the replay thread.
+ */
+int pn_vkb_t2_try_upscale(const struct PnVkbDlssHost *h,
+                          const struct PnVkbT2Host *t2h,
+                          void *cmd,
+                          uint64_t frame,
+                          const PnNvnTexture *dst_t,
+                          const float *vp,
+                          int dt,
+                          int blend,
+                          int count,
+                          const struct PnVkbRes *fr,
+                          int nf);
+
+/**
  * Returns whether FSR 3.1 should select the quad-shuffle SPD pyramid pipelines.
  * Reads `DM_VK_FSR3_WAVE` from live controls when present (`-1` = `hal_wave_default`).
  */
@@ -9389,6 +9458,36 @@ void pn_vkb_present_fsr_free(struct PnVkbPresent *present, uint32_t slot);
  */
 void pn_vkb_present_overlay(struct PnVkbPresent *present,
                             const struct PnVkbPresentTarget *target);
+
+/**
+ * Handles `burst <n> <prefix>` control lines. Returns `1` if handled, `0` otherwise.
+ *
+ * # Safety
+ *
+ * `line` and `dir` are valid NUL-terminated C strings (or null).
+ */
+int pn_vkb_present_ctl(const char *line, const char *dir);
+
+/**
+ * Writes any completed burst frame for `slot` on a worker thread. Called after waiting on `slot`'s fence.
+ *
+ * # Safety
+ *
+ * `present` is null or live on the present thread.
+ */
+void pn_vkb_present_burst_poll(struct PnVkbPresent *_present,
+                               uint32_t slot);
+
+/**
+ * Records a swapchain copy for an armed burst capture right before the launcher overlay.
+ *
+ * # Safety
+ *
+ * `present` and `target` are live on the present thread; `target.cmd` is recording and `target.image` is in `PRESENT_SRC_KHR`.
+ */
+void pn_vkb_present_burst_record(struct PnVkbPresent *present,
+                                 const struct PnVkbPresentTarget *target,
+                                 bool xfer_src);
 
 /**
  * Returns whether a live Frame Generation transition requires swapchain renewal.

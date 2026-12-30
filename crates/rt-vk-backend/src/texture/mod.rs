@@ -26,7 +26,7 @@ mod limit;
 mod park;
 mod pool;
 mod read;
-mod registry;
+pub(crate) mod registry;
 mod rest;
 mod samplers;
 mod scratch;

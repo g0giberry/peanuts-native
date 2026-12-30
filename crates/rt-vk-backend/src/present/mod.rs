@@ -5,6 +5,7 @@
 //! texture. [`swapchain`] makes the images: the surface on the launcher's window and what is known of its panel.
 //! `vka_present.c` picks the step, acquires the image before and submits after.
 
+mod burst;
 /// cbindgen:ignore
 mod crop;
 mod fg_state;
@@ -20,6 +21,7 @@ mod swapchain;
 /// cbindgen:ignore
 mod vk;
 
+pub use burst::{pn_vkb_present_burst_poll, pn_vkb_present_burst_record, pn_vkb_present_ctl};
 /// cbindgen:ignore
 pub use crop::{
     PnVkbCropBlit, PnVkbLiveCropRect, pn_vkb_live_crop_active, pn_vkb_live_crop_clear,

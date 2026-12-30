@@ -77,7 +77,7 @@ static const char *const g_live[] = {"DM_VK_UB_SLOT_MEMO", "DM_VK_ENC_BINDS", "D
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_TEX_STATS", "DM_VK_TEX_STATS_LINES", "DM_VK_TEX_STATS_DRAWS", "DM_VK_TEX_STATS_TABLE", "DM_VK_RT_LOG", "DM_VK_RT_LOG_LINES", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_ENC_SPIN", "DM_VK_BAR_KEEP", "DM_VK_BLEND_COPY" /* PEANUTS */, "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN", "DM_VK_UPLOAD_MT_BCN",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", "DM_FPS_LIMIT", /* the host's limiter (hle_fpslock.c) */ "DM_VK_DISPATCH_ORDER",
                                      "DM_VK_NDSR", "DM_VK_NDSR_SHARP", "DM_VK_NDSR_INPUT", "DM_VK_PRESENT_NEAREST", "DM_VK_CRT", "DM_VK_CRT_LINES", /* the CRT filter (rt-vk-backend present) */
-                                     "DM_VK_PRESENT_SGSR", /* SGSR 1 as the present's scaling step (rt-vk-backend present) */
+                                     "DM_VK_PRESENT_SGSR", "DM_VK_TUPSCALE", "DM_VK_TUPSCALE_SHARP", /* SGSR 1 present & Tier 2 SGSR 2 */
                                      "DM_VK_PICTURE_ASPECT", "DM_VK_SWAP_RB", /* the present (vka_present.c) */ "DM_VK_SKIP_FS", "DM_VK_BISECT", "DM_VK_BIND_LOG", "DM_VK_DRAW_SKIP_KEY",
                                      "DM_VK_DISPATCH_SKIP", "DM_VK_DISPATCH_SKIP_KEY", "DM_VK_PEEK_DUMP", /* the draw and dispatch diagnostics (vka_draw.c) */
                                      "DM_PROBE_LIVE", "DM_PROBE_WATCH", /* with DM_DEVTOOLS=1 (probe.c probe_live) */ "DM_DRS", /* the next decision (probe.c drs_clamp) */
@@ -559,8 +559,8 @@ int vka_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
 }
 const char *vka_ctl_dir(void) { ctl_dir(); return g_ctl_dir; }   // the folder of DM_CTL's file (the app's external files folder on Android)
 
-// ---------- Commands ----------
 int dm_gfx_ctl(const char *line) {   // the control thread (hle_hid.c ctl_main): 1 = a replay command, taken
+    if (pn_vkb_present_ctl(line, vka_ctl_dir())) return 1;
     if (!strncmp(line, "capture", 7) && (!line[7] || line[7] == ' ')) {
         long n = line[7] ? atol(line + 8) : 60; if (n <= 0) n = 60; if (n > NREC - 16) n = NREC - 16;
         if (g_cap_from) { VLOG("ctl: capture: one is running (frames %llu-%llu)", (unsigned long long)g_cap_from, (unsigned long long)(g_cap_to - 1)); return 1; }

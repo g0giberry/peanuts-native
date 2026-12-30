@@ -1,28 +1,24 @@
-// Thin Vulkan resource primitives and C shims for NVN2's DLSS stand-in (orchestration lives in crates/rt-vk-backend/src/exec/upscale.rs).
-// Keeps the compiled FSR 1 (MIT) and Snapdragon GSR2 (BSD-3-Clause, engine/gfx/vk_android/gsr2/LICENSE) SPIR-V blobs shared in place.
+// Thin Vulkan primitives for NVN2 DLSS stand-in & Switch 1 Tier 2 SGSR 2 (orchestration: crates/rt-vk-backend/src/exec/upscale.rs).
 #include "vka.h"
 #include "vka_dlss_fsr.h"
 #include "gsr2/vka_gsr2_spv.h"
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; } wimg;
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; VkFormat fmt; } wimg;
 static struct {
-    VkDescriptorSetLayout dsl;
-    VkPipelineLayout lay;
-    VkPipeline p[PN_VKB_DLSS_NPIPE];
-    VkSampler ns, ls;
-    wimg w[PN_VKB_DLSS_W_COUNT];
+    VkDescriptorSetLayout dsl; VkPipelineLayout lay;
+    VkPipeline p[PN_VKB_DLSS_TOTAL_PIPES];
+    VkSampler ns, ls; wimg w[PN_VKB_DLSS_W_COUNT];
 } D;
-
 static bool dlss_push_desc(void) { return V.push_desc != 0; }
+static bool dlss_ext_fmt(void) { VkPhysicalDeviceFeatures pf = {0}; vk.vkGetPhysicalDeviceFeatures(V.pd, &pf); return pf.shaderStorageImageExtendedFormats != 0; }
 static uint32_t dlss_format_features(int fmt) {
     VkFormatProperties fp;
     vk.vkGetPhysicalDeviceFormatProperties(V.pd, (VkFormat)fmt, &fp);
     return fp.optimalTilingFeatures;
 }
 static int dlss_init(const PnVkbSpirv *shaders, size_t count) {
-    if (count != PN_VKB_DLSS_NPIPE) return VK_ERROR_INITIALIZATION_FAILED;
+    if (count != PN_VKB_DLSS_TOTAL_PIPES) return VK_ERROR_INITIALIZATION_FAILED;
     VkDescriptorSetLayoutBinding b[6];
     for (uint32_t i = 0; i < 6; i++)
         b[i] = (VkDescriptorSetLayoutBinding){i, i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
@@ -37,6 +33,7 @@ static int dlss_init(const PnVkbSpirv *shaders, size_t count) {
     si.magFilter = si.minFilter = VK_FILTER_LINEAR;
     if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &D.ls);
     for (size_t k = 0; k < count && !r; k++) {
+        if (!shaders[k].words) continue;
         VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = shaders[k].bytes, .pCode = shaders[k].words};
         VkShaderModule m = VK_NULL_HANDLE;
         r = vk.vkCreateShaderModule(V.dev, &mi, NULL, &m);
@@ -46,17 +43,17 @@ static int dlss_init(const PnVkbSpirv *shaders, size_t count) {
     }
     return r;
 }
-static void wimg_free(void *p) {
-    wimg *w = p;
+static void wimg_drop(wimg *w) {
     vk.vkDestroyImageView(V.dev, w->view, NULL);
     vk.vkDestroyImage(V.dev, w->img, NULL);
     vk.vkFreeMemory(V.dev, w->mem, NULL);
-    free(p);
 }
-static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t height, uint64_t *view, uint64_t *img) {
+static void wimg_free(void *p) { wimg_drop(p); free(p); }
+static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t height, int fmt, uint64_t *view, uint64_t *img) {
     if (slot >= PN_VKB_DLSS_W_COUNT) return VK_ERROR_INITIALIZATION_FAILED;
     wimg *w = &D.w[slot];
-    if (w->img && w->w == width && w->h == height) {
+    VkFormat vf = fmt ? (VkFormat)fmt : VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (width && w->img && w->w == width && w->h == height && w->fmt == vf) {
         *view = (uint64_t)(uintptr_t)w->view;
         *img = (uint64_t)(uintptr_t)w->img;
         return 1;
@@ -66,7 +63,8 @@ static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t heigh
         if (o) { *o = *w; vka_after(vka_retire_fence(), wimg_free, o); }
     }
     memset(w, 0, sizeof *w);
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+    if (!width) return 1;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = vf, .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &w->img);
     VkMemoryRequirements mr = {0};
@@ -75,12 +73,10 @@ static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t heigh
     if (!r && ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &w->mem);
     if (!r) r = vk.vkBindImageMemory(V.dev, w->img, w->mem, 0);
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = w->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = w->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = vf, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &w->view);
     if (r) {
-        if (w->view) vk.vkDestroyImageView(V.dev, w->view, NULL);
-        if (w->img) vk.vkDestroyImage(V.dev, w->img, NULL);
-        if (w->mem) vk.vkFreeMemory(V.dev, w->mem, NULL);
+        wimg_drop(w);
         memset(w, 0, sizeof *w);
         return r < 0 ? r : -1;
     }
@@ -90,6 +86,7 @@ static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t heigh
     vk.vkCmdClearColorImage(cb, w->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
     w->w = width;
     w->h = height;
+    w->fmt = vf;
     *view = (uint64_t)(uintptr_t)w->view;
     *img = (uint64_t)(uintptr_t)w->img;
     return 2;
@@ -122,18 +119,15 @@ static uint64_t dlss_src_view(vka_img *im, uint32_t lv, uint32_t asp, int fmt) {
     return (uint64_t)(uintptr_t)vka_view(im, fmt ? fmt : im->f.view ? im->f.view : im->f.vk, VK_IMAGE_VIEW_TYPE_2D, asp, lv, 1, 0, 1, NULL);
 }
 static vka_img *dlss_tex_image(const PnNvnTexture *t, void *cb) { return vka_tex_get((const tex_t *)t, cb); }
-
 static const PnVkbDlssHost dlss_host = {
     .shaders = {
-        {vka_dlss_prep, sizeof vka_dlss_prep},
-        {vka_dlss_easu, sizeof vka_dlss_easu},
-        {vka_dlss_rcas, sizeof vka_dlss_rcas},
-        {vka_gsr2_convert, sizeof vka_gsr2_convert},
-        {vka_gsr2_activate, sizeof vka_gsr2_activate},
-        {vka_gsr2_upscale, sizeof vka_gsr2_upscale},
+        {vka_dlss_prep, sizeof vka_dlss_prep}, {vka_dlss_easu, sizeof vka_dlss_easu},
+        {vka_dlss_rcas, sizeof vka_dlss_rcas}, {vka_gsr2_convert, sizeof vka_gsr2_convert},
+        {vka_gsr2_activate, sizeof vka_gsr2_activate}, {vka_gsr2_upscale, sizeof vka_gsr2_upscale},
         {vka_dlss_copy, sizeof vka_dlss_copy},
     },
     .push_desc = dlss_push_desc,
+    .ext_storage_fmt = dlss_ext_fmt,
     .init = dlss_init,
     .format_features = dlss_format_features,
     .wimg_get = dlss_wimg_get,
@@ -143,7 +137,13 @@ static const PnVkbDlssHost dlss_host = {
     .src_view = dlss_src_view,
     .tex_image = dlss_tex_image,
 };
-
+static const PnVkbT2Host t2_host = {vka_cpu_read, vka_tex_id_img, vka_tex_acquire, vka_tex_drop, vka_tex_own, vka_rp_end_why, vka_img_written_at};
+void vka_t2_note_draw(uint64_t f, const tex_t *d, uint32_t w, uint32_t h, const float *vp, int op, int gl, int yf, const void *vr, int nr) {
+    pn_vkb_t2_note_draw(&dlss_host, &t2_host, f, (const PnNvnTexture *)d, w, h, vp, op, gl, yf, (const PnVkbRes *)vr, nr);
+}
+int vka_t2_try_upscale(VkCommandBuffer cb, uint64_t f, const tex_t *d, const float *vp, int dt, int bl, int cnt, const void *fr, int nf) {
+    return pn_vkb_t2_try_upscale(&dlss_host, &t2_host, cb, f, (const PnNvnTexture *)d, vp, dt, bl, cnt, (const PnVkbRes *)fr, nf);
+}
 int vka_dlss_ready(void) { return pn_vkb_upscale_ready(&dlss_host); }
 int vka_dlss_scale(VkCommandBuffer cb, VkImageView in, int sx, int sy, int iw, int ih, uint32_t tw, uint32_t th, vka_img *d, uint32_t dl, int dx, int dy, int ow, int oh, int enc) {
     return pn_vkb_upscale_scale(&dlss_host, cb, (uint64_t)(uintptr_t)in, sx, sy, iw, ih, tw, th, d, dl, dx, dy, ow, oh, enc);

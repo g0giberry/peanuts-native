@@ -97,17 +97,14 @@ static void skip_no_pipe(void) { g_skipped++; if (vka_pso_last_pending() == 1) g
 static uint32_t g_claim_words;   // the draw's claim words (an upper bound of its primitives): 0 = its geometry shader takes no claim
 #define SKIPD(c, ...) do { g_skip_dev[c]++; SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as a device cause)
 #define SKIP(...) do { g_skipped++; static _Atomic int n_; if (atomic_fetch_add(&n_, 1) < 4) VRED(__VA_ARGS__); return; } while (0)
-// PEANUTS begin: the uses of guest memory that is not placed, counted by kind. Each site's [RED] line prints its first one to four times only, so a log did not say
-// whether four draws were lost or every model for the rest of the session (Pokemon Brilliant Diamond after guest memory was given back inside a placed segment,
-// vka_mem.c vka_mem_release); the replay statistics print the counts while they move (vka_draw_unplaced, every 300 frames)
+// PEANUTS: unplaced guest memory uses counted by kind (vka_draw_unplaced, every 300 frames).
 enum { UNP_INDEX, UNP_INDIRECT, UNP_VERTEX, UNP_STORAGE, UNP_UNIFORM, UNP_UPDATE, UNP_N };
 static const char *const g_unp_name[UNP_N] = {"index buffer", "indirect arguments", "vertex stream", "storage buffer", "uniform buffer", "inline buffer update"};
 static uint64_t g_unp[UNP_N], g_unp_addr; static int g_unp_kind;
 #define UNPLACED(k, a) do { g_unp[k]++; g_unp_addr = (uint64_t)(a); g_unp_kind = (k); } while (0)
 #define SKIPU(k, a, ...) do { UNPLACED(k, a); SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as memory that is not placed)
 // PEANUTS end
-// Whether draws and dispatches run. Without placed guest memory (an emulator's driver) the GPU sees no memory pool, so a game's draws would read nothing and only cost:
-// pipeline compiles there take minutes each. Off there by default, on with placed memory; DM_VK_DRAW=0 / 1 overrides, the selftest turns them on for its own memory
+// Whether draws and dispatches run (DM_VK_DRAW=0 / 1 overrides).
 static int g_force_draws;
 // A mod library's hook on each draw's vertices (engine/host/dm_mod.h dm_mod_vertex_hook_t, set through the host table's vertex_hook, hle_mod.c): NULL unless one is set
 dm_mod_vertex_hook_t vka_vertex_hook;
@@ -3215,6 +3212,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (!g_cb) { g_skipped++; return; }
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
+    if (!vka_nvn2() && has_rt && rt->depth && d->ds.dt && d->ds.dw) vka_t2_note_draw(vka_sub_frame(), rt->depth, rt->depth->d.width, rt->depth->d.height, d->has_vp ? d->vp[0] : NULL, (int)d->ds.df, !vka_depth_zero(), ((d->has_vp ? d->vp[0][3] : 1.0f) * (vka_origin_ll() ? -1.0f : 1.0f)) > 0.0f, g_wk.r[0], g_wk.n[0]);
+    if (!vka_nvn2() && has_rt && rt->color[0] && !rt->color[1] && !mesh && sh[1] && !d->rast_discard && vka_t2_try_upscale(g_cb, vka_sub_frame(), rt->color[0], d->has_vp ? d->vp[0] : NULL, d->ds.dt, d->color.blend_en & 1, dw ? dw->count : di ? di->count : 0, g_wk.r[1], g_wk.n[1])) { g_draws++; return; }
     int l6 = 0;
     if (!rp_begin(rt, has_rt, sc, has_sc, d, sh, same_targets, &l6)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison & colour store-op check
     if ((R.df || R.sf) && !R.dread && depth_checked_pass != vka_n_rp && depth_sampled(sh, d)) {   // PEANUTS(upstream-candidate): a new pass needs its own scan

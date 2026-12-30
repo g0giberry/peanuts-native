@@ -24,7 +24,7 @@ mod dispatch;
 mod draws;
 mod encoder;
 mod fault;
-mod gpu_marks;
+pub(crate) mod gpu_marks;
 mod gpu_profile;
 mod lost;
 mod nanscan;

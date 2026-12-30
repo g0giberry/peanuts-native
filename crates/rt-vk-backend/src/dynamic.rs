@@ -179,7 +179,15 @@ fn viewport(f: &PnVkbFacts, pass: &PnVkbPass, state: &PnVkbState) -> [f32; 6] {
         h = 1.0;
     }
     let [near, far] = state.dr.map(|v| v.clamp(0.0, 1.0));
-    [x, y + h, w, -h, near, far]
+    let mut vp = [x, y + h, w, -h, near, far];
+    let ds = crate::state::DepthStencil(state.ds);
+    if let Some((jx, jy)) =
+        crate::exec::upscale::t2_jitter(vp[2].abs(), vp[3].abs(), pass.df != 0 && ds.depth_test())
+    {
+        vp[0] += jx;
+        vp[1] += jy;
+    }
+    vp
 }
 
 /// Adds what a draw can write, its viewport inside its scissor, to the rectangle of the pass.

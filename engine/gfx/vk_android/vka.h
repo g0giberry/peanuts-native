@@ -471,7 +471,8 @@ int vka_dlss_fsr3(VkCommandBuffer cb, vka_img *src, VkFormat sfmt, vka_img *dst,
 int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint32_t sl, VkFormat sfmt, int sx, int sy, int iw, int ih, vka_img *d, uint32_t dl, int enc, int dx, int dy, int ow, int oh);
 int vka_dlss_scale(VkCommandBuffer cb, VkImageView in, int sx, int sy, int iw, int ih, uint32_t tw, uint32_t th, vka_img *d, uint32_t dl, int dx, int dy, int ow, int oh, int enc);   // a scaled copy, sRGB-encoded with enc
 int vka_dlss_ready(void);   // the stand-in's pipelines are made (vka_dlss_scale can run)
-// The control line "screenshot" (vka_ctl.c): the present copies the window texture's crop into its command buffer, then hands the texels to the PNG writer once that submission is done
+void vka_t2_note_draw(uint64_t frame, const tex_t *depth, uint32_t w, uint32_t h, const float *vp, int depth_op, int gl_depth, int yflip, const void *vr, int nr);
+int vka_t2_try_upscale(VkCommandBuffer cb, uint64_t frame, const tex_t *dst_t, const float *vp, int dt, int blend, int count, const void *fr, int nf);
 void vka_ctl_shot_record(VkCommandBuffer cb, vka_img *im, VkFormat fmt, int cx, int cy, int cw, int ch);
 void vka_ctl_shot_done(VkFence fence);
 // texture readback for the companion runtime (vka_readback.h the contract, vka_readback.inc in vka_tex.c the work). vka_rb_on: requests queued or in

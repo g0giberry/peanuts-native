@@ -187,6 +187,8 @@ pub struct PnVkbSwapchain {
     pub scaled_device: bool,
     /// Whether this swapchain extent was reduced below the panel extent by device scaling.
     pub scaled_reduced: bool,
+    /// Whether the swapchain images carry `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` (for burst PNG capture).
+    pub xfer_src: bool,
     pub rate: PnWindowRate,
 }
 
@@ -702,6 +704,7 @@ impl PnVkbPresent {
         }
         let families = [at.family, at.host.present_family];
         let shared = own_queue && families[0] != families[1];
+        let xfer_src = caps.usages & base::USAGE_TRANSFER_SRC != 0;
         let info = SwapchainInfo {
             surface: sc.surface,
             images: image_count(&caps, framegen),
@@ -709,7 +712,13 @@ impl PnVkbPresent {
             colors: pick.colors,
             size,
             layers: 1,
-            usage: base::USAGE_TRANSFER_DST | USAGE_COLOR,
+            usage: base::USAGE_TRANSFER_DST
+                | USAGE_COLOR
+                | if xfer_src {
+                    base::USAGE_TRANSFER_SRC
+                } else {
+                    0
+                },
             sharing: i32::from(shared),
             families: if shared { 2 } else { 0 },
             family: families.as_ptr(),
@@ -749,6 +758,7 @@ impl PnVkbPresent {
         sc.scaled_h = if device_active { sc.scale_h } else { 0 };
         sc.scaled_device = device_active;
         sc.scaled_reduced = scaled_reduced;
+        sc.xfer_src = xfer_src;
         sc.count = PN_VKB_SWAPCHAIN_IMAGES as u32;
         // SAFETY: a swapchain of the device and room for as many images as `count` says.
         let r = unsafe {
