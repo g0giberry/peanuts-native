@@ -31,19 +31,19 @@ Switch 2 (NVN2) games that emit `OP_DLSS` already have two production Vulkan tem
 |---|---|---|
 | Snapdragon GSR2 3-pass + RCAS | [vka_dlss.c](../../../../engine/gfx/vk_android/vka_dlss.c), [gsr2_upscale.comp](../../../../engine/gfx/vk_android/gsr2/gsr2_upscale.comp) | Temporal accumulator already wired for NVN2 `OP_DLSS`; core backend for Tier 1 and Tier 2 |
 | AMD FSR 3.1.4 | [vka_fsr3.c](../../../../engine/gfx/vk_android/vka_fsr3.c) | Higher-cost temporal backend for Tier 2 / NVN2 |
-| Present-time spatial upscalers | [vka_present.c](../../../../engine/gfx/vk_android/vka_present.c), [vka_present_sgsr.h](../../../../engine/gfx/vk_android/vka_present_sgsr.h), [vka_present_fsr.h](../../../../engine/gfx/vk_android/vka_present_fsr.h) | Current Switch 1 fallback; Tier 1 runs in a dedicated `vk-present` command buffer before `present_one()` into a landscape `(dw, dh)` `R8G8B8A8_UNORM` target, followed by a fused RCAS + pre-rotation + letterbox fragment pass in `present_one()` (never running temporal state inside `present_one()` across FrameGen loops) |
+| Present-time spatial upscalers | [vka_present.c](../../../../engine/gfx/vk_android/vka_present.c), [sgsr.rs](../../../../crates/rt-vk-backend/src/present/shaders/sgsr.rs), [fsr.rs](../../../../crates/rt-vk-backend/src/present/shaders/fsr.rs) | Current Switch 1 fallback; Tier 1 runs in a dedicated `vk-present` command buffer before `present_one()` into a landscape `(dw, dh)` `R8G8B8A8_UNORM` target, followed by a fused RCAS + pre-rotation + letterbox fragment pass in `present_one()` (never running temporal state inside `present_one()` across FrameGen loops) |
 | ZeroFG DIS optical flow | [third_party/zerofg/src/df/df_context.cc](../../../../third_party/zerofg/src/df/df_context.cc), [vka_fg_zerofg.c](../../../../engine/gfx/vk_android/vka_fg_zerofg.c) | Apache-2.0 reference design (SHA-256 pinned in `ZEROFG.sha256`; never modified in place and never sharing private pyramids) |
 | Mid-frame upscaler interception | [vka_draw.c](../../../../engine/gfx/vk_android/vka_draw.c) (`ndsr_iface`), [vka_ndsr_sgsr.h](../../../../engine/gfx/vk_android/vka_ndsr_sgsr.h) | Proven pattern for replacing an internal game upscale dispatch mid-frame before HUD draws |
 | Host-side UBO reads | [vka_draw.c](../../../../engine/gfx/vk_android/vka_draw.c) (`cpu_read`), [vka_mem.c](../../../../engine/gfx/vk_android/vka_mem.c) (`vka_cpu_read_gpu`) | Safe replay-thread inspection of guest UBO memory (already proven by `DM_VK_UB_PEEK`) |
 | Input & 200 Hz IMU stamping | [hle_hid.c](../../../../engine/host/hle_hid.c), [input_android.c](../../../../engine/host/android/input_android.c), [motion_fusion.h](../../../../engine/host/motion_fusion.h) | `DM_REC` (`rec_read`) already stamps player-1 input with `dm_guest_frame()` |
-| Resolution scaling | [vka_resscale.h](../../../../engine/gfx/vk_android/vka_resscale.h), [vka_resscale.inc](../../../../engine/gfx/vk_android/vka_resscale.inc) | `DM_RES_SCALE` (0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x) frees fillrate to pay for temporal upscaling |
+| Resolution scaling | [vka_resscale.inc](../../../../engine/gfx/vk_android/vka_resscale.inc) | `DM_RES_SCALE` (0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x) frees fillrate to pay for temporal upscaling |
 
 **Shader chain impact (`DMSH_VK_CHAIN`):** Zero. None of the files hashed by `packer/dmsh_chain.py` or `packer/vk_android_build.py` are modified. Translated game shader libraries remain valid across all devices.
 
 ### 2.1 SGSR 1 vs SGSR 2 (GSR 2) and Current UI Gating
 
 - **SGSR 2 and GSR 2 are the same algorithm:** Qualcomm's Snapdragon Game Super Resolution 2 (3-pass temporal compute pipeline: `convert`, `activate`, `upscale` + RCAS). Peanuts Native's UI and source shorten the name to **GSR 2**.
-- **SGSR 1** ([vka_present_sgsr.h](../../../../engine/gfx/vk_android/vka_present_sgsr.h)) is a separate 1-pass **spatial** edge-directed fragment shader with no temporal history.
+- **SGSR 1** ([sgsr.rs](../../../../crates/rt-vk-backend/src/present/shaders/sgsr.rs)) is a separate 1-pass **spatial** edge-directed fragment shader with no temporal history.
 - Both **GSR 2** (`DM_VK_DLSS=3`) and **FSR 3.1.4** (`DM_VK_DLSS=4`) already ship in both the integration branch and `upstream/dev` with live Android UI controls ([DlssTune.java](../../../../app/src/main/java/dev/peanuts/app/DlssTune.java), [GameSettings.java](../../../../app/src/main/java/dev/peanuts/app/GameSettings.java)). Today they are gated strictly to NVN2 `dlss_standin` games (`Prefs.dlssGame`), which is why Switch 1 games only expose spatial `SGSR 1` and `FSR 1`.
 
 ## 3. Rust Migration Architecture & Guardrail Compliance
@@ -314,7 +314,7 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 #### Required Capture & Profiling Additions (Do Not Rely on `screencap` or `vka_gprof.c`)
 
 - **Replace `adb screencap`:** `adb exec-out screencap -p` is asynchronous with `vkQueuePresentKHR` and captures `ovl_draw()` overlays and SurfaceFlinger scaling. Implement a non-blocking **post-upscale N-frame ring capture recorded before `ovl_draw()`** (while `vka_ctl.c`'s existing `screenshot` remains pre-scale).
-- **Add `vk-present` `VkQueryPool`:** [vka_gprof.c](../../../../engine/gfx/vk_android/vka_gprof.c) only records timestamps on `vk-replay`'s `g_cb` command buffer, so `DM_VK_GPUPROF` is a silent no-op on `vk-present`. Add a lightweight per-`g_fr[k]`-slot `VkQueryPool` gated by `DM_VK_GPUPROF` to measure `SGSR 1`, `DIS Flow`, and `GSR 2` passes accurately.
+- **Add `vk-present` `VkQueryPool`:** [gpu_marks.rs](../../../../crates/rt-vk-backend/src/diag/gpu_marks.rs) only records timestamps on `vk-replay`'s `g_cb` command buffer, so `DM_VK_GPUPROF` is a silent no-op on `vk-present`. Add a lightweight per-`g_fr[k]`-slot `VkQueryPool` gated by `DM_VK_GPUPROF` to measure `SGSR 1`, `DIS Flow`, and `GSR 2` passes accurately.
 
 ## 11. Measured Implementation Status, Gaps & 1440p/4K Roadmap (Phases 0-C)
 

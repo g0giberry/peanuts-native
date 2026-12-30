@@ -26,7 +26,7 @@ final class Recommend {
     static final List<String> SETTINGS = Collections.unmodifiableList(Arrays.asList(RES_PRESET, DRIVER, UPSCALER, HOLD60, FPS_CAP, DRS, VEGETATION, SKIP_LAYERS, PSO_ASYNC));
 
     /** The values, each list in the order of the launcher's own (GameUpscaler.MODES, DlssTune.MODE_NAMES, Prefs.DRS_NAMES, Prefs.FPS_CAPS, Prefs.PACE_CAPS): the index is the stored value */
-    static final String[] UPSCALERS = {"nearest", "bilinear", "fsr1", "native", "sgsr1"};
+    static final String[] UPSCALERS = {"nearest", "bilinear", "fsr1", "native", "sgsr1", "sgsr2"};
     static final String[] DLSS_MODES = {"gsr2", "fsr1", "bilinear", "fsr3"};
     static final String[] DRS_VALUES = {"off", "80", "70", "60", "50", "40", "30"};
     static final String[] CAPS = {"own", "60", "30", "20", "15"};   // Prefs.FPS_CAPS {0, 60, 30, 20, 15}

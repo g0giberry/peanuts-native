@@ -9,7 +9,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 JAVA = REPO / 'app/src/main/java/dev/peanuts/app'
-SRC = [JAVA / 'PanelLook.java', JAVA / 'PictureFit.java', JAVA / 'DlssTune.java']
+SRC = [JAVA / 'PanelLook.java', JAVA / 'PictureFit.java', JAVA / 'DlssTune.java', JAVA / 'TupscaleTune.java']
 TEST = REPO / 'app/src/jvmtest/java/dev/peanuts/app/PanelJvmTest.java'
 CARGO = shutil.which('cargo')
 

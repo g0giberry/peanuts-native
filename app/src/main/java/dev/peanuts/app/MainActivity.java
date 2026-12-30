@@ -50,7 +50,7 @@ public final class MainActivity extends Activity {
     private LinearLayout gameBox;   // the game cards (refresh)
     private PeanutBackgroundView bananas;   // the drifting bananas behind the screen
     private TextView poppedText;   // Settings › About: "Bananas Popped: n" (null when Settings is not shown)
-    private Ui.Setting overlayRow, resRow, capRow, upsRow, sharpRow, drsRow, lsfgRow, fgOptionsRow, gpuRow, updateRow, timeRow;
+    private Ui.Setting overlayRow, resRow, capRow, upsRow, sharpRow, clarityRow, tupscaleSharpRow, drsRow, lsfgRow, fgOptionsRow, gpuRow, updateRow, timeRow;
     private boolean resumed;
     public boolean settingsPage;
     public boolean advancedOpen;   // the Advanced page (AdvancedPage) is open over Settings or a game's page
@@ -400,6 +400,12 @@ public final class MainActivity extends Activity {
         sharpRow = new Ui.Setting(this, "✨", "FSR sharpness", v -> pick("FSR sharpness", GameUpscaler.SHARP_NAMES, GameUpscaler.sharpIndex(GameUpscaler.sharp(this)),
                 w -> GameUpscaler.sharpDefault(this, GameUpscaler.SHARPS[w]))).chevron(this);
         perf.addView(sharpRow.view);
+        clarityRow = new Ui.Setting(this, "🌀", "Motion clarity", v -> StepSlider.dialog(this, "Motion clarity", "", DlssTune.clarityNames(), GameUpscaler.clarity(this),
+                GameSettings.CLARITY_LEFT, GameSettings.CLARITY_RIGHT, null, true, w -> GameUpscaler.clarityDefault(this, w), this::refreshSettings)).chevron(this);
+        perf.addView(clarityRow.view);
+        tupscaleSharpRow = new Ui.Setting(this, "✨", "Temporal sharpness", v -> StepSlider.dialog(this, "Temporal sharpness", "", DlssTune.sharpNames(), GameUpscaler.tupscaleSharp(this),
+                "Softer", "Sharper", null, true, w -> GameUpscaler.tupscaleSharpDefault(this, w), this::refreshSettings)).chevron(this);
+        perf.addView(tupscaleSharpRow.view);
         Ui.Setting crt = new Ui.Setting(this, "📼", "CRT filter", null).chevron(this);   // the default for every game (CrtFilter)
         crt.view.setOnClickListener(v -> new dev.peanuts.ui.Sheet(this).setTitle("CRT filter")
                 .setSingleChoiceItems(CrtFilter.MODES, CrtFilter.mode(this), (d, w) -> { CrtFilter.modeDefault(this, w); crt.value(CrtFilter.label(w)); d.dismiss(); })
@@ -538,6 +544,11 @@ public final class MainActivity extends Activity {
         upsRow.value(GameUpscaler.MODES[GameUpscaler.mode(this)]);
         sharpRow.value(GameUpscaler.sharpName(GameUpscaler.sharp(this)));
         sharpRow.view.setVisibility(GameUpscaler.mode(this) == GameUpscaler.MODE_FSR ? View.VISIBLE : View.GONE);
+        boolean sgsr2 = GameUpscaler.mode(this) == GameUpscaler.MODE_SGSR2;
+        clarityRow.value(DlssTune.clarityName(GameUpscaler.clarity(this)));
+        clarityRow.view.setVisibility(sgsr2 ? View.VISIBLE : View.GONE);
+        tupscaleSharpRow.value(DlssTune.sharpName(GameUpscaler.tupscaleSharp(this)));
+        tupscaleSharpRow.view.setVisibility(sgsr2 ? View.VISIBLE : View.GONE);
         drsRow.value(Prefs.DRS_NAMES[Prefs.drs(this)]);
         lsfgRow.value(dev.peanuts.ui.FrameGenSheet.summaryText(Lsfg.state(this)));
 

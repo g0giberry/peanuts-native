@@ -54,8 +54,10 @@ public final class SettingsHelp {
         put(m, "Console mode", "Docked draws as on a TV, up to 1080p. Handheld draws as on the Switch's own screen, up to 720p, which is lighter. Unset, each game uses its own mode, and Handheld on a screen of fewer than 1080 lines, where docked pixels would be dropped.", "Each game's own");
         put(m, "Resolution", "The size games with a choice of their own draw at.", "Phone 1080p");
         put(m, "Resolution scale", "Draws the game's picture at a multiple of the size the game asks for. Above 1x is sharper and needs more of the GPU, below 1x is lighter. From the next start.", "1x");
-        put(m, "Upscaler", "How the game's picture is scaled up to the screen. FSR and SGSR also sharpen it, the plain filters only scale.", "SGSR 1");
+        put(m, "Upscaler", "How the game's picture is scaled up to the screen. FSR and SGSR 1 also sharpen it; SGSR 2 reconstructs 3D scenes temporally before the HUD (auto-skipping 2D and unsupported passes), with SGSR 1 for screen scaling.", "SGSR 1");
         put(m, "FSR sharpness", "How strongly FSR sharpens the picture. Higher is crisper and can show hard edges.", "Default");
+        put(m, "Motion clarity", "How much of earlier frames is kept. Steady hides shimmer, Clear shows less ghosting.", "Balanced");
+        put(m, "Temporal sharpness", "How strongly temporal sharpening is applied. Higher is crisper and can show hard edges.", "Off");
         put(m, "CRT filter", "Draws the picture as a CRT shows it: scanlines, and for the CRT looks an aperture-grille mask and a vignette, curved as well. A game can have its own, and the quick menu changes it live.", "Off");
         put(m, "CRT filter on the bottom screen", "Draws the same CRT filter look on a game's companion screen on the bottom screen too, live. Android 13 and later; not on the companion beside the game.", "Off");
         put(m, "Dynamic resolution", "Lets a game draw smaller while a scene is heavy, so its frame rate holds.", "40%");

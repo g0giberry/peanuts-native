@@ -55,8 +55,8 @@ final class DlssTune {
 
     /** The present's scaling for a stored ndsr_choice2 (the table above): FSR 1, bilinear, nearest or SGSR 1 */
     static final int PRESENT_FSR = 0, PRESENT_BILINEAR = 1, PRESENT_NEAREST = 2, PRESENT_SGSR = 3;
-    /** GameUpscaler.MODES' indices this rule reads: 0 Nearest neighbor, 1 Bilinear, 2 FSR 1, 3 Native, 4 SGSR 1 (GameUpscaler.MODE_DEFAULT) */
-    static final int UPSCALER_COUNT = 5, UPSCALER_DEFAULT = 4;
+    /** GameUpscaler.MODES' indices this rule reads: 0 Nearest neighbor, 1 Bilinear, 2 FSR 1, 3 Native, 4 SGSR 1 (GameUpscaler.MODE_DEFAULT), 5 SGSR 2 (present SGSR 1) */
+    static final int UPSCALER_COUNT = 6, UPSCALER_DEFAULT = 4;
     static int presentOf(int ndsrChoice) {
         switch (clamp(ndsrChoice, UPSCALER_COUNT, UPSCALER_DEFAULT)) {
             case 0: return PRESENT_NEAREST;

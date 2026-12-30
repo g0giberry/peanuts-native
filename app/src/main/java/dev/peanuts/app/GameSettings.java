@@ -208,9 +208,14 @@ public final class GameSettings {
             if (DlssTune.showsSharp(dm))
                 picture.add(new Ui.Setting(a, "✨", DlssTune.sharpTitle(dm), v -> dlssSharp(a, g, again)).value(dflt(GameUpscaler.ownDlssSharp(a, id), DlssTune.sharpName(GameUpscaler.dlssSharp(a, id)))).chevron(a).sub());
         } else {
-            picture.add(track(recRows, Recommend.UPSCALER, new Ui.Setting(a, "🔍", "Upscaler", v -> upscaler(a, g, again)).value(shortName(GameUpscaler.MODES[GameUpscaler.mode(a, id)])).chevron(a)));
-            if (GameUpscaler.mode(a, id) == GameUpscaler.MODE_FSR)   // only with FSR 1 chosen
+            int um = GameUpscaler.mode(a, id);
+            picture.add(track(recRows, Recommend.UPSCALER, new Ui.Setting(a, "🔍", "Upscaler", v -> upscaler(a, g, again)).value(shortName(GameUpscaler.MODES[um])).chevron(a)));
+            if (um == GameUpscaler.MODE_FSR)   // only with FSR 1 chosen
                 picture.add(new Ui.Setting(a, "✨", "FSR sharpness", v -> sharpness(a, g, again)).value(dflt(GameUpscaler.ownSharp(a, id), GameUpscaler.sharpName(a, id))).chevron(a).sub());
+            if (um == GameUpscaler.MODE_SGSR2) {   // only with SGSR 2 chosen
+                picture.add(new Ui.Setting(a, "🌀", "Motion clarity", v -> clarity(a, g, again)).value(dflt(GameUpscaler.ownClarity(a, id), DlssTune.clarityName(GameUpscaler.clarity(a, id)))).chevron(a).sub());
+                picture.add(new Ui.Setting(a, "✨", "Temporal sharpness", v -> tupscaleSharp(a, g, again)).value(dflt(GameUpscaler.ownTupscaleSharp(a, id), DlssTune.sharpName(GameUpscaler.tupscaleSharp(a, id)))).chevron(a).sub());
+            }
         }
         picture.add(new Ui.Setting(a, "📺", "Display", v -> display(a, g, again)).value(displayLabel(a, g)).chevron(a));   // displayLabel (Fill; the opened card's, #701 review)
         picture.add(new Ui.Setting(a, "📼", "CRT filter", v -> crt(a, g, again)).value(CrtFilter.label(CrtFilter.mode(a, id))).chevron(a));   // CrtFilter
@@ -952,13 +957,17 @@ public final class GameSettings {
     }
 
     static final String CLARITY_LEFT = "Steady", CLARITY_RIGHT = "Clear";   // the Motion clarity slider's ends: more history (steadier) / less ghosting
-    private static void clarity(MainActivity a, Game g, Runnable done) {   // the GSR2 stand-in's clarity step (DlssTune, DM_VK_GSR2_CLARITY); the in-game panel changes it live
+    private static void clarity(MainActivity a, Game g, Runnable done) {   // the SGSR 2 / GSR2 clarity step (DlssTune, DM_VK_GSR2_CLARITY); the in-game panel changes it live
         StepSlider.dialog(a, "Motion clarity", " · " + g.name, DlssTune.clarityNames(), GameUpscaler.clarity(a, g.titleId), CLARITY_LEFT, CLARITY_RIGHT,
-                          DlssTune.clarityName(DlssTune.CLARITY_DEFAULT), GameUpscaler.ownClarity(a, g.titleId), v -> GameUpscaler.clarity(a, g.titleId, v), done);
+                          DlssTune.clarityName(GameUpscaler.clarity(a)), GameUpscaler.ownClarity(a, g.titleId), v -> GameUpscaler.clarity(a, g.titleId, v), done);
     }
     private static void dlssSharp(MainActivity a, Game g, Runnable done) {   // the DLSS stand-in's RCAS (DlssTune, DM_VK_DLSS_SHARP; GSR 2's and FSR 1's); the in-game panel changes it live
         StepSlider.dialog(a, DlssTune.sharpTitle(GameUpscaler.dlssMode(a, g.titleId)), " · " + g.name, DlssTune.sharpNames(), GameUpscaler.dlssSharp(a, g.titleId), "Softer", "Sharper",
                           DlssTune.sharpName(DlssTune.SHARP_DEFAULT), GameUpscaler.ownDlssSharp(a, g.titleId), v -> GameUpscaler.dlssSharp(a, g.titleId, v), done);
+    }
+    private static void tupscaleSharp(MainActivity a, Game g, Runnable done) {   // Switch 1 Tier 2 SGSR 2 RCAS (TupscaleTune, DM_VK_TUPSCALE_SHARP)
+        StepSlider.dialog(a, "Temporal sharpness", " · " + g.name, DlssTune.sharpNames(), GameUpscaler.tupscaleSharp(a, g.titleId), "Softer", "Sharper",
+                          DlssTune.sharpName(GameUpscaler.tupscaleSharp(a)), GameUpscaler.ownTupscaleSharp(a, g.titleId), v -> GameUpscaler.tupscaleSharp(a, g.titleId, v), done);
     }
 
     private static void motionSens(MainActivity a, Game g, Runnable done) {   // the phone's gyro scale (Prefs.MOTION_PCT, DM_MOTION_SENS); read when the game starts

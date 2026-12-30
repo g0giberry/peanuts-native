@@ -36,18 +36,18 @@ public final class PanelJvmTest {
         check(DlssTune.showsSharp(0) && DlssTune.showsSharp(1) && !DlssTune.showsSharp(2), "sharpness with GSR 2 and FSR 1");
         check(DlssTune.sharpTitle(0).equals("Temporal sharpness") && DlssTune.sharpTitle(1).equals("FSR sharpness") && DlssTune.sharpTitle(3).equals("Sharpness"), "the sharpness row's name by mode");
         // DM_VK_PRESENT_SGSR
-        // The stored Upscaler choice (ndsr_choice2: 0 Nearest, 1 Bilinear, 2 FSR 1, 3 Native, 4 SGSR 1 the default) drives the present alone: SGSR 1 and unknown -> SGSR 1,
+        // The stored Upscaler choice (ndsr_choice2: 0 Nearest, 1 Bilinear, 2 FSR 1, 3 Native, 4 SGSR 1 the default, 5 SGSR 2) drives the present alone: SGSR 1, SGSR 2 and unknown -> SGSR 1,
         // FSR 1 -> FSR 1, Bilinear and Native -> bilinear, Nearest -> nearest
         String[][] present = {{"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=1", "DM_VK_PRESENT_SGSR=0"}, {"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0"},
                               {"DM_VK_FSR=1", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0"}, {"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0"},
-                              {"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1"}};
-        for (int c = 0; c < 5; c++) {
+                              {"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1"}, {"DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1"}};
+        for (int c = 0; c < 6; c++) {
             java.util.List<String> l = DlssTune.lines(0, 2, 3, c, 0.25f);
             check(l.get(4).equals(present[c][0]) && l.get(6).equals(present[c][1]) && l.get(7).equals(present[c][2]), "stored choice " + c + ": " + l);
         }
-        check(DlssTune.presentOf(4) == DlssTune.PRESENT_SGSR && DlssTune.presentOf(2) == DlssTune.PRESENT_FSR && DlssTune.presentOf(1) == DlssTune.PRESENT_BILINEAR
+        check(DlssTune.presentOf(5) == DlssTune.PRESENT_SGSR && DlssTune.presentOf(4) == DlssTune.PRESENT_SGSR && DlssTune.presentOf(2) == DlssTune.PRESENT_FSR && DlssTune.presentOf(1) == DlssTune.PRESENT_BILINEAR
                 && DlssTune.presentOf(3) == DlssTune.PRESENT_BILINEAR && DlssTune.presentOf(0) == DlssTune.PRESENT_NEAREST, "presentOf");
-        for (int c : new int[] {5, 9, -1}) check(DlssTune.presentOf(c) == DlssTune.PRESENT_SGSR && DlssTune.lines(0, 2, 3, c, 0.25f).equals(DlssTune.lines(0, 2, 3, 4, 0.25f)), "unknown stored choice " + c + ": as the default, SGSR 1");
+        for (int c : new int[] {6, 9, -1}) check(DlssTune.presentOf(c) == DlssTune.PRESENT_SGSR && DlssTune.lines(0, 2, 3, c, 0.25f).equals(DlssTune.lines(0, 2, 3, 4, 0.25f)), "unknown stored choice " + c + ": as the default, SGSR 1");
         check(DlssTune.lines(0, 2, 3, DlssTune.UPSCALER_DEFAULT, 0.25f).equals(java.util.List.of("DM_VK_DLSS=3", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=1")),
               "unset (the default SGSR 1): GSR 2 c2 / 15, present SGSR 1: " + DlssTune.lines(0, 2, 3, 4, 0.25f));
         check(DlssTune.lines(1, 2, 3, 1, 0.25f).equals(java.util.List.of("DM_VK_DLSS=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_DLSS_SHARP=15", "DM_VK_FSR3_SHARP=0.50", "DM_VK_FSR=0", "DM_VK_FSR_SHARP=0.25", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SGSR=0")), "FSR 1, present bilinear");
@@ -55,6 +55,12 @@ public final class PanelJvmTest {
 
         check(DlssTune.lines(9, 9, 9, 9, 0.25f).equals(DlssTune.lines(0, 2, 3, 4, 0.25f)), "out of range: the defaults");
         for (int c = -1; c < 7; c++) for (String l : DlssTune.lines(0, 2, 3, c, 0.25f)) check(!l.startsWith("DM_VK_NDSR"), "no NDSR line");
+        // Switch 1 Tier 2 temporal upscaling (TupscaleTune): sharpness off by default (0), clamped
+        check(TupscaleTune.SHARP_DEFAULT == 0, "tupscale default sharpness");
+        check(TupscaleTune.lines(false, 2, 0).equals(java.util.List.of("DM_VK_TUPSCALE=0", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0")), "tupscale off lines");
+        check(TupscaleTune.lines(true, 3, 2).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=3", "DM_VK_TUPSCALE_SHARP=10")), "tupscale on lines (safe no-jitter default)");
+        check(TupscaleTune.lines(false, 9, -1).equals(TupscaleTune.lines(false, 2, 0)), "tupscale off out of range: defaults");
+        check(TupscaleTune.lines(true, 9, -1).equals(java.util.List.of("DM_VK_TUPSCALE=2", "DM_VK_GSR2_CLARITY=2", "DM_VK_TUPSCALE_SHARP=0")), "tupscale on out of range: defaults");
         // The panel's presets: Normal is the panel as it was (420 dp, at most 55 % of the width), each larger one wider, taller rows and larger text
         check(PanelLook.widthPx(1, 3f, 2400) == 1260, "normal: 420 dp: " + PanelLook.widthPx(1, 3f, 2400));
         check(PanelLook.widthPx(1, 3f, 1600) == 880, "normal: 55 % of a narrow screen: " + PanelLook.widthPx(1, 3f, 1600));

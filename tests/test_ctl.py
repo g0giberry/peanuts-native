@@ -335,8 +335,8 @@ class CtlTest(unittest.TestCase):
         self.assertEqual(self.set('res_scale', 'default', own=True), 'ok res_scale true null next_start')
         self.assertEqual(self.set('res_scale', '3'), 'bad bad_value')
         self.assertEqual(self.set('res_scale', '1.1'), 'bad bad_value')
-        self.assertEqual([self.set('upscaler', v) for v in ('nearest', 'bilinear', 'fsr1', 'native', 'sgsr1')],
-                         ['ok upscaler false %d next_start' % i for i in range(5)])
+        self.assertEqual([self.set('upscaler', v) for v in ('nearest', 'bilinear', 'fsr1', 'native', 'sgsr1', 'sgsr2')],
+                         ['ok upscaler false %d next_start' % i for i in range(6)])
         self.assertEqual(self.set('upscaler', 'default', own=True), 'ok upscaler true null next_start')
         self.assertEqual(self.set('upscaler', 'default'), 'bad bad_value')   # the default for every game is always one of the five
         self.assertEqual(self.set('upscaler', 'dlss'), 'bad bad_value')

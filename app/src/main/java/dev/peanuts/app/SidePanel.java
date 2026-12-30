@@ -656,17 +656,18 @@ final class SidePanel extends FrameLayout {
                     restyle(ID_UP);
                 }));
         if (act instanceof GameActivity && !((GameActivity) act).live()) up.sub("From the next start");   // this run takes no live changes: DM_CTL is off
-        if (dlss && DlssTune.showsClarity(at)) {
+        if ((dlss && DlssTune.showsClarity(at)) || (!dlss && at == GameUpscaler.MODE_SGSR2)) {
             String[] c = {"Steady", "", "", "", "Clear"};
             k.notches(0, "clarity", "Motion clarity", "Clear shows more in motion and may flicker.", c, GameUpscaler.clarity(act, g), i -> DlssTune.CLARITY_NAMES[i], i -> GameUpscaler.clarity(act, g, i));
         }
-        if (dlss ? !DlssTune.showsSharp(at) : at != GameUpscaler.MODE_FSR) return;
-        String[] names = dlss ? DlssTune.sharpNames() : GameUpscaler.SHARP_NAMES;
-        int max = names.length - 1, s = dlss ? GameUpscaler.dlssSharp(act, g) : GameUpscaler.sharpIndex(GameUpscaler.sharp(act, g));
+        boolean sgsr2 = !dlss && at == GameUpscaler.MODE_SGSR2;
+        if (dlss ? !DlssTune.showsSharp(at) : (at != GameUpscaler.MODE_FSR && !sgsr2)) return;
+        String[] names = (dlss || sgsr2) ? DlssTune.sharpNames() : GameUpscaler.SHARP_NAMES;
+        int max = names.length - 1, s = dlss ? GameUpscaler.dlssSharp(act, g) : sgsr2 ? GameUpscaler.tupscaleSharp(act, g) : GameUpscaler.sharpIndex(GameUpscaler.sharp(act, g));
         dev.peanuts.ingame.Row[] row = new dev.peanuts.ingame.Row[1];
         java.util.function.IntConsumer look = i -> row[0].hot(i == max).help(i == max ? "Every edge as crisp as it gets." : "Sharpens the picture after upscaling.");
         row[0] = k.notches(ID_SHARP, "sharpness", "Sharpness", "", names, s, i -> i == max ? "Max" : names[i], i -> {
-            if (dlss) GameUpscaler.dlssSharp(act, g, i); else GameUpscaler.sharp(act, g, GameUpscaler.SHARPS[i]);
+            if (dlss) GameUpscaler.dlssSharp(act, g, i); else if (sgsr2) GameUpscaler.tupscaleSharp(act, g, i); else GameUpscaler.sharp(act, g, GameUpscaler.SHARPS[i]);
             look.accept(i);
         });
         look.accept(s);
