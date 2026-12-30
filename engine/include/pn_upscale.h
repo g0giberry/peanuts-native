@@ -9,8 +9,6 @@
 
 #define G_CLARITY0 3
 
-#define PN_UPSCALE_PROF_N 60
-
 /**
  * Compute shader modules carried by `rt-upscale`.
  */
@@ -19,13 +17,11 @@ enum PnUpscaleShaderId
   : uint32_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
-    PnUpscaleShaderId_Gsr2Convert = 0,
-    PnUpscaleShaderId_Gsr2Activate = 1,
+    PnUpscaleShaderId_T2MotionVec = 0,
+    PnUpscaleShaderId_T2ConvPacked = 1,
     PnUpscaleShaderId_Gsr2Upscale = 2,
-    PnUpscaleShaderId_T2MotionVec = 3,
-    PnUpscaleShaderId_T2ConvPacked = 4,
-    PnUpscaleShaderId_Gsr2UpscalePacked = 5,
-    PnUpscaleShaderId_RcasRgba8 = 6,
+    PnUpscaleShaderId_Gsr2UpscalePacked = 3,
+    PnUpscaleShaderId_RcasRgba8 = 4,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -113,17 +109,6 @@ typedef struct PnGsr2Graph {
 } PnGsr2Graph;
 
 /**
- * Rolling 60-frame GPU timestamp window for `vk-present` upscaling passes.
- */
-typedef struct PnUpscaleProfWindow {
-    uint32_t count;
-    int32_t mode;
-    uint64_t flow_ns[PN_UPSCALE_PROF_N];
-    uint64_t upscale_ns[PN_UPSCALE_PROF_N];
-    uint64_t copy_ns[PN_UPSCALE_PROF_N];
-} PnUpscaleProfWindow;
-
-/**
  * Persistent state for Tier 2 depth + camera-UBO reprojection and Halton(2, 3) jitter.
  */
 typedef struct PnT2State {
@@ -158,11 +143,6 @@ extern "C" {
 int pn_upscale_gsr2_tune(int tune_idx, int clarity);
 
 /**
- * Return the NUL-terminated name of GSR 2 tune `tune_idx`.
- */
-const char *pn_upscale_gsr2_tune_name(int tune_idx);
-
-/**
  * Pack 128-byte push constants for `gsr2_convert`, `gsr2_activate`, `gsr2_upscale`, and `dlss_rcas`.
  *
  * # Safety
@@ -170,31 +150,6 @@ const char *pn_upscale_gsr2_tune_name(int tune_idx);
  */
 void pn_upscale_gsr2_params(const struct PnGsr2Input *inp,
                             struct PnGsr2Plan *out);
-
-/**
- * Pack 128-byte push constants for `dlss_easu.comp` (FSR 1 with optional un-jitter).
- *
- * # Safety
- * `out_pc` must point to writable storage for 32 `u32` words.
- */
-void pn_upscale_fsr1_easu_pc(int iw,
-                             int ih,
-                             int ow,
-                             int oh,
-                             float jx,
-                             float jy,
-                             float un,
-                             uint32_t *out_pc);
-
-/**
- * Read one live `rt-config` integer used by `vka_dlss.c` (`which`: 0=mode, 1=jx, 2=jy, 3=unjitter, 4=gpuprof, 5=push_desc, 6=tupscale_mode).
- *
- * # Safety
- * When non-null, `live_ptr` must point to a valid `PnLiveControls`.
- */
-int pn_upscale_live_i32(const void *live_ptr,
-                        int which,
-                        int def);
 
 /**
  * Fill a `PnGsr2Input` from live `rt-config` atomics (`live_ptr` is `*const PnLiveControls`).
@@ -292,26 +247,6 @@ int pn_upscale_write_png_pixels(const char *path,
                                 int swap_rb,
                                 int flip_y,
                                 uint32_t pre_transform);
-
-/**
- * Record one frame's `vk-present` GPU pass timings (ns).
- *
- * Returns `true` every 60 samples after writing a summary string into `out_msg`.
- *
- * # Safety
- * `win` must be a valid writable pointer. When `out_msg` is non-null, it must hold `out_cap` bytes.
- */
-bool pn_upscale_prof_record(struct PnUpscaleProfWindow *win,
-                            int mode,
-                            int iw,
-                            int ih,
-                            int dw,
-                            int dh,
-                            uint64_t flow_ns,
-                            uint64_t upscale_ns,
-                            uint64_t copy_ns,
-                            char *out_msg,
-                            uintptr_t out_cap);
 
 /**
  * C ABI accessor for a SPIR-V module carried by `rt-upscale`.
@@ -504,45 +439,6 @@ int pn_upscale_t2_reproj(struct PnT2State *st,
                          int yflip,
                          uint64_t now_ns,
                          uint32_t *out_pc);
-
-/**
- * Compute the rotated viewport and UV-transform push constants for `rot_copy`.
- *
- * # Safety
- * `out_vp4` must hold 4 floats `(x, y, width, height)` and `out_pc6` must hold 6 floats.
- */
-void pn_upscale_rot_xform(uint32_t pre,
-                          uint32_t ext_w,
-                          uint32_t ext_h,
-                          int dx,
-                          int dy,
-                          int dw,
-                          int dh,
-                          uint32_t im_w,
-                          uint32_t im_h,
-                          int cx,
-                          int cy,
-                          int cw,
-                          int ch,
-                          int origin_ll,
-                          float *out_vp4,
-                          float *out_pc6);
-
-/**
- * Compute the rotated viewport and integer pixel-inverse matrix for `letterbox_turn`.
- *
- * # Safety
- * `out_vp4` must hold 4 floats `(x, y, width, height)` and `out_m6` must hold 6 ints.
- */
-void pn_upscale_letterbox_turn(uint32_t pre,
-                               uint32_t ext_w,
-                               uint32_t ext_h,
-                               int dx,
-                               int dy,
-                               int dw,
-                               int dh,
-                               float *out_vp4,
-                               int *out_m6);
 
 #ifdef __cplusplus
 }  // extern "C"

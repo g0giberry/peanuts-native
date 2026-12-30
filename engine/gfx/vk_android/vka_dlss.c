@@ -4,11 +4,13 @@
 #include "gsr2/vka_gsr2_spv.h"
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; VkFormat fmt; } wimg;
 static struct {
-    VkDescriptorSetLayout dsl; VkPipelineLayout lay;
+    int use_push;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout lay; VkPipelineCache pcache;
     VkPipeline p[PN_VKB_DLSS_TOTAL_PIPES];
     VkSampler ns, ls; wimg w[PN_VKB_DLSS_W_COUNT];
 } D;
-static bool dlss_push_desc(void) { return V.push_desc != 0; }
+static bool dlss_push_desc(void) { return V.push_desc && V.max_push >= 6 && vk.vkCmdPushDescriptorSetKHR != NULL; }
 static bool dlss_ext_fmt(void) { VkPhysicalDeviceFeatures pf = {0}; vk.vkGetPhysicalDeviceFeatures(V.pd, &pf); return pf.shaderStorageImageExtendedFormats != 0; }
 static uint32_t dlss_format_features(int fmt) {
     VkFormatProperties fp;
@@ -17,10 +19,11 @@ static uint32_t dlss_format_features(int fmt) {
 }
 static int dlss_init(const PnVkbSpirv *shaders, size_t count) {
     if (count != PN_VKB_DLSS_TOTAL_PIPES) return VK_ERROR_INITIALIZATION_FAILED;
+    D.use_push = dlss_push_desc();
     VkDescriptorSetLayoutBinding b[6];
     for (uint32_t i = 0; i < 6; i++)
         b[i] = (VkDescriptorSetLayoutBinding){i, i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
-    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 6, .pBindings = b};
+    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = D.use_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 6, .pBindings = b};
     VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
     VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &D.dsl);
     VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &D.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
@@ -30,13 +33,14 @@ static int dlss_init(const PnVkbSpirv *shaders, size_t count) {
     if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &D.ns);
     si.magFilter = si.minFilter = VK_FILTER_LINEAR;
     if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &D.ls);
+    if (!r && vk.vkCreatePipelineCache(V.dev, &(VkPipelineCacheCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}, NULL, &D.pcache)) D.pcache = VK_NULL_HANDLE;
     for (size_t k = 0; k < count && !r; k++) {
         if (!shaders[k].words) continue;
         VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = shaders[k].bytes, .pCode = shaders[k].words};
         VkShaderModule m = VK_NULL_HANDLE;
         r = vk.vkCreateShaderModule(V.dev, &mi, NULL, &m);
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}, .layout = D.lay};
-        if (!r) r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &D.p[k]);
+        if (!r) r = vk.vkCreateComputePipelines(V.dev, D.pcache, 1, &ci, NULL, &D.p[k]);
         if (m) vk.vkDestroyShaderModule(V.dev, m, NULL);
     }
     return r;
@@ -78,6 +82,7 @@ static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t heigh
         memset(w, 0, sizeof *w);
         return r < 0 ? r : -1;
     }
+    vka_mem_grew(mr.size);
     vka_img_barrier(cb, w->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     VkClearColorValue z = {{0, 0, 0, 0}};
     VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -92,15 +97,22 @@ static int dlss_wimg_get(void *cb, uint32_t slot, uint32_t width, uint32_t heigh
 static void dpass(void *cb, int pipe, const uint64_t in[4], const uint8_t linear[4], uint64_t o0, uint64_t o1, const uint32_t pc[32], uint32_t w, uint32_t h) {
     VkDescriptorImageInfo ii[6];
     VkWriteDescriptorSet wr[6];
+    VkDescriptorSet set = D.use_push ? VK_NULL_HANDLE : vka_aux_desc_alloc(D.dsl);
+    if (!D.use_push && !set) return;
     for (int i = 0; i < 6; i++) {
         VkImageView iv = i < 4 ? (VkImageView)(uintptr_t)(in[i] ? in[i] : in[0]) : (VkImageView)(uintptr_t)(i == 4 || !o1 ? o0 : o1);
         VkSampler sm = i < 4 ? (linear[i] ? D.ls : D.ns) : VK_NULL_HANDLE;
         ii[i] = (VkDescriptorImageInfo){sm, iv, VK_IMAGE_LAYOUT_GENERAL};
-        wr[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = (uint32_t)i, .descriptorCount = 1,
+        wr[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = (uint32_t)i, .descriptorCount = 1,
                                        .descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[i]};
     }
     vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.p[pipe]);
-    vk.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.lay, 0, 6, wr);
+    if (D.use_push)
+        vk.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.lay, 0, 6, wr);
+    else {
+        vk.vkUpdateDescriptorSets(V.dev, 6, wr, 0, NULL);
+        vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.lay, 0, 1, &set, 0, NULL);
+    }
     vk.vkCmdPushConstants(cb, D.lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 128, pc);
     vk.vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
     vka_dyn_invalidate();   // recorded between the game's dispatches (vka_exec.c dlss_eval): the next dispatch pushes again (vka_draw.c push_same), as after nf_pass
@@ -119,20 +131,9 @@ static uint64_t dlss_src_view(vka_img *im, uint32_t lv, uint32_t asp, int fmt) {
     return (uint64_t)(uintptr_t)vka_view(im, fmt ? fmt : im->f.view ? im->f.view : im->f.vk, VK_IMAGE_VIEW_TYPE_2D, asp, lv, 1, 0, 1, NULL);
 }
 static const PnVkbDlssHost dlss_host = {
-    .shaders = {
-        {vka_dlss_prep, sizeof vka_dlss_prep}, {vka_dlss_easu, sizeof vka_dlss_easu},
-        {vka_dlss_rcas, sizeof vka_dlss_rcas}, {vka_gsr2_convert, sizeof vka_gsr2_convert},
-        {vka_gsr2_activate, sizeof vka_gsr2_activate}, {vka_gsr2_upscale, sizeof vka_gsr2_upscale},
-        {vka_dlss_copy, sizeof vka_dlss_copy},
-    },
-    .push_desc = dlss_push_desc, .ext_storage_fmt = dlss_ext_fmt,
-    .init = dlss_init,
-    .format_features = dlss_format_features,
-    .wimg_get = dlss_wimg_get,
-    .dpass = dpass,
-    .blit = dlss_blit,
-    .barrier = dlss_barrier,
-    .src_view = dlss_src_view,
+    .shaders = {{vka_dlss_prep, sizeof vka_dlss_prep}, {vka_dlss_easu, sizeof vka_dlss_easu}, {vka_dlss_rcas, sizeof vka_dlss_rcas}, {vka_gsr2_convert, sizeof vka_gsr2_convert}, {vka_gsr2_activate, sizeof vka_gsr2_activate}, {vka_gsr2_upscale, sizeof vka_gsr2_upscale}, {vka_dlss_copy, sizeof vka_dlss_copy}},
+    .push_desc = dlss_push_desc, .ext_storage_fmt = dlss_ext_fmt, .init = dlss_init, .format_features = dlss_format_features,
+    .wimg_get = dlss_wimg_get, .dpass = dpass, .blit = dlss_blit, .barrier = dlss_barrier, .src_view = dlss_src_view,
     .tex_image = (vka_img *(*)(const PnNvnTexture *, void *))vka_tex_get,
 };
 int vka_tex_rs_t2_set(vka_img *im, void *cb, uint32_t q);

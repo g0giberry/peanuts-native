@@ -35,11 +35,12 @@ use rt_texture::format::{
 use rt_texture::image::PnTexImg;
 use rt_texture::res_scale::{PN_TEX_RS_ONE, pn_tex_rs_pack, pn_tex_rs_region};
 use rt_upscale::{
-    PnGsr2Graph, PnGsr2Input, PnT2State, PnUpscaleShaderId, pn_upscale_check_packed,
-    pn_upscale_gsr2_build_graph, pn_upscale_gsr2_fill_live, pn_upscale_t2_dst_ratio,
-    pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias, pn_upscale_t2_note_hooked_scaled,
-    pn_upscale_t2_rect, pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook,
-    pn_upscale_t2_should_log, pn_upscale_t2_step_jitter, pn_upscale_t2_target_height, spv_words,
+    G_CLARITY0, G_TUNES, Gsr2Tune, PnGsr2Graph, PnGsr2Input, PnT2State, PnUpscaleShaderId,
+    pn_upscale_check_packed, pn_upscale_gsr2_build_graph, pn_upscale_gsr2_fill_live,
+    pn_upscale_t2_dst_ratio, pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias,
+    pn_upscale_t2_note_hooked_scaled, pn_upscale_t2_rect, pn_upscale_t2_reproj,
+    pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook, pn_upscale_t2_should_log,
+    pn_upscale_t2_step_jitter, pn_upscale_t2_target_height, spv_words,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
@@ -438,15 +439,13 @@ pub const PN_VKB_DLSS_PIPE_GUP: usize = 5;
 pub const PN_VKB_DLSS_PIPE_COPY: usize = 6;
 pub const PN_VKB_DLSS_NPIPE: usize = 7;
 
-/// Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..14` `rt-upscale` Tier 2 shaders).
-pub const PN_VKB_DLSS_TOTAL_PIPES: usize = 14;
+/// Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..12` `rt-upscale` Tier 2 shaders).
+pub const PN_VKB_DLSS_TOTAL_PIPES: usize = 12;
 const PIPE_T2_MV: usize = 7;
 const PIPE_T2_CONV_P: usize = 8;
 const PIPE_GUP_P: usize = 9;
 const PIPE_RCAS_8: usize = 10;
-const PIPE_T2_GCONV: usize = 11;
-const PIPE_T2_GACT: usize = 12;
-const PIPE_T2_GUP: usize = 13;
+const PIPE_T2_GUP: usize = 11;
 
 /// Work-image slot indices owned by C's `vka_dlss.c` (`0..11` DLSS stand-in, `11..22` Tier 2).
 pub const PN_VKB_DLSS_W_T: u32 = 0;
@@ -495,8 +494,6 @@ fn map_t2_pipe(pipe: i32) -> c_int {
         1 => PN_VKB_DLSS_PIPE_EASU as c_int,
         2 => PN_VKB_DLSS_PIPE_RCAS as c_int,
         3 => PN_VKB_DLSS_PIPE_COPY as c_int,
-        4 => PIPE_T2_GCONV as c_int,
-        5 => PIPE_T2_GACT as c_int,
         6 => PIPE_T2_GUP as c_int,
         7 => PIPE_T2_MV as c_int,
         8 => PIPE_T2_CONV_P as c_int,
@@ -525,176 +522,6 @@ pub struct PnVkbT2Host {
     /// Promotes `img` (or demotes all selective-`dst` images when `q == PN_TEX_RS_ONE`) for Tier 2.
     pub rs_t2_set: unsafe extern "C" fn(img: *mut PnTexImg, cmd: *mut c_void, q: u32) -> c_int,
 }
-
-/// Snapdragon GSR2 3-pass tuning parameters.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GTune {
-    name: &'static str,
-    motw: f32,
-    boxmotw: f32,
-    hscale: f32,
-    boxtol3: f32,
-    mlo: f32,
-    mhi: f32,
-    hsmov: f32,
-    afmot: f32,
-    bsmov: f32,
-    hcr: f32,
-    sfcap: f32,
-    vrej: f32,
-    vlo: f32,
-    vk: f32,
-    mvnear: f32,
-}
-
-const G_CLARITY0: usize = 3;
-
-const G_TUNES: [GTune; 8] = [
-    GTune {
-        name: "m1",
-        motw: 0.05,
-        boxmotw: 0.12,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 0.0,
-        hcr: 2.0,
-        sfcap: 20.0,
-        vrej: 0.0,
-        vlo: 0.0,
-        vk: 0.0,
-        mvnear: 0.0,
-    },
-    GTune {
-        name: "r3",
-        motw: 0.03,
-        boxmotw: 0.02,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 0.0,
-        mhi: 0.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 0.0,
-        hcr: 0.0,
-        sfcap: 20.0,
-        vrej: 0.0,
-        vlo: 0.0,
-        vk: 0.0,
-        mvnear: 0.0,
-    },
-    GTune {
-        name: "up",
-        motw: 0.05,
-        boxmotw: 0.05,
-        hscale: 1.0,
-        boxtol3: 0.05,
-        mlo: 0.0,
-        mhi: 0.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 0.0,
-        hcr: 0.0,
-        sfcap: 20.0,
-        vrej: 0.0,
-        vlo: 0.0,
-        vk: 0.0,
-        mvnear: 0.0,
-    },
-    GTune {
-        name: "c0",
-        motw: 0.05,
-        boxmotw: 0.15,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 0.5,
-        hcr: 2.0,
-        sfcap: 12.0,
-        vrej: 0.0,
-        vlo: 0.0,
-        vk: 0.0,
-        mvnear: 1.0,
-    },
-    GTune {
-        name: "c1",
-        motw: 0.05,
-        boxmotw: 0.20,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 0.75,
-        hcr: 2.0,
-        sfcap: 8.0,
-        vrej: 0.25,
-        vlo: 0.5,
-        vk: 1.0,
-        mvnear: 1.0,
-    },
-    GTune {
-        name: "m2",
-        motw: 0.05,
-        boxmotw: 0.30,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 1.0,
-        hcr: 2.0,
-        sfcap: 4.0,
-        vrej: 0.5,
-        vlo: 0.5,
-        vk: 1.0,
-        mvnear: 1.0,
-    },
-    GTune {
-        name: "c3",
-        motw: 0.05,
-        boxmotw: 0.50,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 1.0,
-        hcr: 2.0,
-        sfcap: 2.0,
-        vrej: 0.9,
-        vlo: 0.5,
-        vk: 1.0,
-        mvnear: 1.0,
-    },
-    GTune {
-        name: "c4",
-        motw: 0.05,
-        boxmotw: 0.50,
-        hscale: 1.25,
-        boxtol3: 0.03,
-        mlo: 2.0,
-        mhi: 8.0,
-        hsmov: -1.0,
-        afmot: 0.0,
-        bsmov: 1.0,
-        hcr: 2.0,
-        sfcap: 2.0,
-        vrej: 1.0,
-        vlo: 0.75,
-        vk: 0.75,
-        mvnear: 1.0,
-    },
-];
 
 #[inline]
 fn ovr(v: f32, o: f32) -> f32 {
@@ -773,7 +600,7 @@ fn read_controls(live: Option<&PnLiveControls>) -> DlssControls {
     }
 }
 
-fn resolve_gsr2_tune(ctl: &DlssControls) -> (usize, i32, GTune, f32) {
+fn resolve_gsr2_tune(ctl: &DlssControls) -> (usize, i32, Gsr2Tune, f32) {
     let cl = ctl.clarity.clamp(0, 4);
     let ti = if ctl.tune_idx >= 0 && (ctl.tune_idx as usize) < G_TUNES.len() {
         ctl.tune_idx as usize
@@ -792,7 +619,7 @@ fn resolve_gsr2_tune(ctl: &DlssControls) -> (usize, i32, GTune, f32) {
     (ti, cl, t, hsmov)
 }
 
-fn gsr2_sig(ctl: &DlssControls, ti: usize, cl: i32, t: &GTune) -> [f32; 20] {
+fn gsr2_sig(ctl: &DlssControls, ti: usize, cl: i32, t: &Gsr2Tune) -> [f32; 20] {
     [
         ctl.mv_sign,
         ctl.jsx,
@@ -860,7 +687,7 @@ fn build_gsr2_pc3(
     sg: f32,
     kfov: f32,
     rst: f32,
-    t: &GTune,
+    t: &Gsr2Tune,
 ) -> [u32; 32] {
     let mvs0 = (if mv[0] != 0.0 { mv[0] } else { 1.0 }) / iw as f32 * sg;
     let mvs1 = (if mv[1] != 0.0 { mv[1] } else { 1.0 }) / ih as f32 * sg;
@@ -893,7 +720,7 @@ fn build_gsr2_pc1(
     minlerp: f32,
     rst: f32,
     hmin: f32,
-    t: &GTune,
+    t: &Gsr2Tune,
 ) -> [u32; 32] {
     let area = (ow as f32 * oh as f32) / (iw as f32 * ih as f32);
     let sr = area * area * area;
@@ -1120,10 +947,7 @@ impl DlssState {
             return self.state > 0;
         }
         self.state = -1;
-        if !(host.push_desc)() {
-            log.red("DLSS stand-in: no push descriptors: the bilinear blit instead");
-            return false;
-        }
+        let use_push = (host.push_desc)();
         let features = (host.format_features)(R16G16B16A16_SFLOAT);
         if features & FEAT_STORAGE_IMAGE == 0 || features & FEAT_BLIT_SRC == 0 {
             log.red("DLSS stand-in: RGBA16F is no storage image / blit source here: the bilinear blit instead");
@@ -1153,8 +977,6 @@ impl DlssState {
             all[PIPE_GUP_P] = spirv(PnUpscaleShaderId::Gsr2UpscalePacked);
             all[PIPE_RCAS_8] = spirv(PnUpscaleShaderId::RcasRgba8);
         }
-        all[PIPE_T2_GCONV] = spirv(PnUpscaleShaderId::Gsr2Convert);
-        all[PIPE_T2_GACT] = spirv(PnUpscaleShaderId::Gsr2Activate);
         all[PIPE_T2_GUP] = spirv(PnUpscaleShaderId::Gsr2Upscale);
         // SAFETY: `all` holds static SPIR-V slices from C and `rt-upscale`.
         let r = unsafe { (host.init)(all.as_ptr(), all.len()) };
@@ -1165,7 +987,8 @@ impl DlssState {
             return false;
         }
         log.log(&format!(
-            "DLSS stand-in: ready (packed_ldr={})",
+            "DLSS stand-in: ready (push_desc={} packed_ldr={})",
+            i32::from(use_push),
             i32::from(self.packed_ok)
         ));
         self.state = 1;
@@ -1899,6 +1722,7 @@ struct T2RsState {
     promoting: AtomicUsize,
     sel_q: AtomicU32,
     done_frame: AtomicBool,
+    shaders_unscaled: AtomicBool,
     dst_guest_w: AtomicU32,
     dst_guest_h: AtomicU32,
     depth_serial: AtomicU64,
@@ -1909,31 +1733,49 @@ static T2_RS: T2RsState = T2RsState {
     promoting: AtomicUsize::new(0),
     sel_q: AtomicU32::new(PN_TEX_RS_ONE),
     done_frame: AtomicBool::new(false),
+    shaders_unscaled: AtomicBool::new(false),
     dst_guest_w: AtomicU32::new(0),
     dst_guest_h: AtomicU32::new(0),
     depth_serial: AtomicU64::new(0),
     src_serial: AtomicU64::new(0),
 };
 
+static T2_NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static T2: Mutex<T2State> = Mutex::new(T2State::new());
 
+fn t2_live() -> Option<&'static rt_config::PnLiveControls> {
+    exec_host().and_then(|h| h.live()).or_else(super::gbar::live)
+}
+
 fn t2_mode() -> i32 {
-    let m = exec_host()
-        .and_then(|h| h.live())
-        .map_or(0, |l| l.tupscale_mode.load(Relaxed));
+    let m = t2_live().map_or(0, |l| l.tupscale_mode.load(Relaxed));
     if m == 1 || m == 2 { m } else { 0 }
 }
 
+fn t2_under_mem_pressure() -> bool {
+    rt_gpu_hal::pn_hal_os_trim_level() >= 15
+}
+
 fn tupscale_res() -> u32 {
-    exec_host()
-        .and_then(|h| h.live())
-        .map_or(0, |l| l.tupscale_res.load(Relaxed))
+    t2_live().map_or(0, |l| l.tupscale_res.load(Relaxed))
+}
+
+fn t2_may_scale_latch(may: bool) -> bool {
+    if !may {
+        T2_RS.shaders_unscaled.store(true, Relaxed);
+    }
+    may
 }
 
 /// Returns `true` when Tier 2 is active and selective-`dst` target scaling is not set to `native` (`1`).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_t2_may_scale() -> bool {
-    t2_mode() != 0 && tupscale_res() != 1
+    let Some(live) = t2_live() else {
+        return false;
+    };
+    let m = live.tupscale_mode.load(Relaxed);
+    let may = (m == 1 || m == 2) && live.tupscale_res.load(Relaxed) != 1;
+    t2_may_scale_latch(may)
 }
 
 /// Lock-free check for whether `im` may be selectively scaled by Tier 2 (`vka_resscale.inc:rs_can_locked`).
@@ -2001,7 +1843,14 @@ pub unsafe extern "C" fn pn_vkb_t2_note_draw(
     vr: *const PnVkbRes,
     nr: c_int,
 ) {
-    let mode = t2_mode();
+    let mode = if t2_under_mem_pressure() {
+        0
+    } else {
+        t2_mode()
+    };
+    if mode == 0 && !T2_NEEDS_CLEANUP.load(Relaxed) {
+        return;
+    }
     let mut t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
     if mode == 0 {
         t2.st.has_prev = false;
@@ -2009,8 +1858,10 @@ pub unsafe extern "C" fn pn_vkb_t2_note_draw(
         if let Some(h) = unsafe { h.as_ref() } {
             t2.trim_wimg(h);
         }
+        T2_NEEDS_CLEANUP.store(false, Relaxed);
         return;
     }
+    T2_NEEDS_CLEANUP.store(true, Relaxed);
     t2.begin_frame(frame, mode);
     if t2.has_cam || depth.is_null() || vr.is_null() || nr <= 0 {
         return;
@@ -2140,8 +1991,21 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
     fr: *const PnVkbRes,
     nf: c_int,
 ) -> c_int {
-    let mode = t2_mode();
+    let mode = if t2_under_mem_pressure() {
+        0
+    } else {
+        t2_mode()
+    };
     if mode == 0 {
+        if T2_NEEDS_CLEANUP.load(Relaxed) {
+            let mut t2 = T2.lock().unwrap_or_else(PoisonError::into_inner);
+            t2.st.has_prev = false;
+            // SAFETY: `h` is static in `vka_dlss.c`.
+            if let Some(h) = unsafe { h.as_ref() } {
+                t2.trim_wimg(h);
+            }
+            T2_NEEDS_CLEANUP.store(false, Relaxed);
+        }
         if T2_RS.sel_q.load(Relaxed) != PN_TEX_RS_ONE {
             if let Some(t2h) = unsafe { t2h.as_ref() } {
                 unsafe {
@@ -2301,7 +2165,17 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
     let target_h =
         pn_upscale_t2_target_height(tupscale_res(), crate::present::swapchain::panel_extent().1);
     let (mut rnum, mut rden) = (1u32, 1u32);
-    let want_q = if unsafe {
+    let want_q = if T2_RS.shaders_unscaled.load(Relaxed) {
+        if target_h > 0 && (dst_t.d.height as u32) < target_h {
+            static SAID_UNSCALED: AtomicBool = AtomicBool::new(false);
+            if !SAID_UNSCALED.swap(true, Relaxed) {
+                ExecDlssLog.log(
+                    "T2 upscale: selective-dst output scaling deferred until next start (shaders loaded without res-scale)",
+                );
+            }
+        }
+        PN_TEX_RS_ONE
+    } else if unsafe {
         pn_upscale_t2_dst_ratio(
             dst_t.d.width as u32,
             dst_t.d.height as u32,
@@ -2450,6 +2324,7 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
             break;
         };
         t2.has_wimg = true;
+        T2_NEEDS_CLEANUP.store(true, Relaxed);
         views[i] = v;
         imgs[i] = im;
         if rc == 2 {
@@ -4095,9 +3970,10 @@ mod tests {
         reset_fake(0, 0);
         FAKE.with(|f| f.borrow_mut().push_desc = false);
         let mut st = DlssState::new();
-        assert!(!st.ready(&host, &log));
-        assert!(!st.ready(&host, &log)); // cached failure
-        assert_eq!(FAKE.with(|f| f.borrow().init_count), 0);
+        assert!(st.ready(&host, &log));
+        assert!(st.ready(&host, &log)); // cached success
+        assert_eq!(FAKE.with(|f| f.borrow().init_count), 1);
+        assert!(log.logs.borrow().iter().any(|l| l.contains("push_desc=0")));
 
         reset_fake(0, 0);
         FAKE.with(|f| f.borrow_mut().init_rc = -4);
@@ -4126,6 +4002,23 @@ mod tests {
         assert!(st.ready(&host, &log));
         assert!(st.ready(&host, &log)); // cached success
         assert_eq!(FAKE.with(|f| f.borrow().init_count), 1);
+    }
+
+    #[test]
+    fn t2_mem_pressure_and_unscaled_shader_latch() {
+        let prev_trim = rt_gpu_hal::pn_hal_os_trim_level();
+        rt_gpu_hal::pn_hal_os_trim(0);
+        assert!(!t2_under_mem_pressure());
+        rt_gpu_hal::pn_hal_os_trim(15);
+        assert!(t2_under_mem_pressure());
+        rt_gpu_hal::pn_hal_os_trim(prev_trim);
+
+        let prev_unscaled = T2_RS.shaders_unscaled.swap(false, Relaxed);
+        assert!(!t2_may_scale_latch(false));
+        assert!(T2_RS.shaders_unscaled.load(Relaxed));
+        assert!(t2_may_scale_latch(true));
+        assert!(T2_RS.shaders_unscaled.load(Relaxed));
+        T2_RS.shaders_unscaled.store(prev_unscaled, Relaxed);
     }
 
     fn base_fsr3_input() -> PnVkbFsr3EvalInput {

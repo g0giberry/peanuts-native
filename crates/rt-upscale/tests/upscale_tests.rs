@@ -7,11 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rt_upscale::{
-    PnGsr2Graph, PnGsr2Input, PnGsr2Plan, PnT2State, PnUpscaleProfWindow, PnUpscaleShaderId,
+    G_TUNES, PnGsr2Graph, PnGsr2Input, PnGsr2Plan, PnT2State, PnUpscaleShaderId,
     pn_upscale_burst_arm, pn_upscale_burst_path, pn_upscale_burst_take, pn_upscale_check_packed,
-    pn_upscale_fsr1_easu_pc, pn_upscale_gsr2_build_graph, pn_upscale_gsr2_params,
-    pn_upscale_gsr2_tune, pn_upscale_gsr2_tune_name, pn_upscale_letterbox_turn,
-    pn_upscale_live_i32, pn_upscale_prof_record, pn_upscale_rot_xform, pn_upscale_spv,
+    pn_upscale_gsr2_build_graph, pn_upscale_gsr2_params, pn_upscale_gsr2_tune, pn_upscale_spv,
     pn_upscale_t2_dst_ratio, pn_upscale_t2_fmt_mode, pn_upscale_t2_lod_bias,
     pn_upscale_t2_note_hooked, pn_upscale_t2_note_hooked_scaled, pn_upscale_t2_rect,
     pn_upscale_t2_reproj, pn_upscale_t2_scan_ubo, pn_upscale_t2_should_hook,
@@ -57,11 +55,9 @@ fn find_cbindgen() -> Option<PathBuf> {
 #[test]
 fn spv_modules_have_valid_magic_and_size() {
     let ids = [
-        PnUpscaleShaderId::Gsr2Convert,
-        PnUpscaleShaderId::Gsr2Activate,
-        PnUpscaleShaderId::Gsr2Upscale,
         PnUpscaleShaderId::T2MotionVec,
         PnUpscaleShaderId::T2ConvPacked,
+        PnUpscaleShaderId::Gsr2Upscale,
         PnUpscaleShaderId::Gsr2UpscalePacked,
         PnUpscaleShaderId::RcasRgba8,
     ];
@@ -79,10 +75,7 @@ fn spv_modules_have_valid_magic_and_size() {
 fn gsr2_params_and_overrides_match_contract() {
     assert_eq!(pn_upscale_gsr2_tune(-1, 2), 5);
     assert_eq!(pn_upscale_gsr2_tune(0, 2), 0);
-    let name = unsafe { CStr::from_ptr(pn_upscale_gsr2_tune_name(5)) }
-        .to_str()
-        .unwrap();
-    assert_eq!(name, "m2");
+    assert_eq!(G_TUNES[5].name, "m2");
 
     let inp = PnGsr2Input {
         iw: 960,
@@ -126,58 +119,10 @@ fn gsr2_params_and_overrides_match_contract() {
     assert_eq!(plan.pc_rcas[6], 0); // itm=0 for ldr
     assert!((plan.resolved[0] - 0.75).abs() < 1e-6);
     assert!((plan.resolved[1] - 0.5).abs() < 1e-6);
-
-    let mut easu = [0u32; 32];
-    unsafe { pn_upscale_fsr1_easu_pc(960, 540, 1920, 1080, 0.0, 0.0, 1.0, easu.as_mut_ptr()) };
-    assert!((f32::from_bits(easu[0]) - 0.5).abs() < 1e-6);
-    assert_eq!(easu[16], 1920);
-    assert_eq!(easu[17], 1080);
 }
 
 #[test]
-fn rot_and_letterbox_transforms_cover_all_rotations() {
-    for pre in [1u32, 2, 4, 8] {
-        let mut vp = [0.0f32; 4];
-        let mut pc = [0.0f32; 6];
-        let mut m = [0i32; 6];
-        unsafe {
-            pn_upscale_rot_xform(
-                pre,
-                1080,
-                1920,
-                0,
-                0,
-                1920,
-                1080,
-                1280,
-                720,
-                0,
-                0,
-                1280,
-                720,
-                1,
-                vp.as_mut_ptr(),
-                pc.as_mut_ptr(),
-            );
-            assert!(vp[2] > 0.0 && vp[3] > 0.0);
-            pn_upscale_letterbox_turn(
-                pre,
-                1080,
-                1920,
-                0,
-                0,
-                1920,
-                1080,
-                vp.as_mut_ptr(),
-                m.as_mut_ptr(),
-            );
-            assert!(vp[2] > 0.0 && vp[3] > 0.0);
-        }
-    }
-}
-
-#[test]
-fn png_writer_emits_valid_png_and_prof_reports_at_60_frames() {
+fn png_writer_emits_valid_png_and_burst_ring_works() {
     let dir = std::env::temp_dir().join(format!("pn_upscale_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
 
@@ -217,45 +162,6 @@ fn png_writer_emits_valid_png_and_prof_reports_at_60_frames() {
     assert_eq!(&raw[1..4], &[255, 0, 0]);
 
     let _ = std::fs::remove_dir_all(&dir);
-
-    let mut win = PnUpscaleProfWindow::default();
-    let mut msg = [0u8; 256];
-    for i in 0..59 {
-        assert!(!unsafe {
-            pn_upscale_prof_record(
-                &mut win,
-                3,
-                960,
-                540,
-                1920,
-                1080,
-                1_000_000 + i * 1000,
-                2_000_000,
-                250_000,
-                msg.as_mut_ptr() as *mut _,
-                msg.len(),
-            )
-        });
-    }
-    assert!(unsafe {
-        pn_upscale_prof_record(
-            &mut win,
-            3,
-            960,
-            540,
-            1920,
-            1080,
-            1_500_000,
-            2_500_000,
-            300_000,
-            msg.as_mut_ptr() as *mut _,
-            msg.len(),
-        )
-    });
-    let s = unsafe { CStr::from_ptr(msg.as_ptr() as *const _) }
-        .to_str()
-        .unwrap();
-    assert!(s.contains("tier1-gsr2 960x540 -> 1920x1080"));
 
     let args = CString::new("2 /tmp/b").unwrap();
     let cdir = CString::new("/tmp").unwrap();
@@ -980,19 +886,7 @@ fn t2_scan_ubo_compact_split_view_proj_preserves_caller_gl_depth() {
 }
 
 #[test]
-fn live_i32_push_desc_and_reproj_cm_scale_threshold() {
-    let live = rt_config::PnLiveControls::new();
-    assert_eq!(
-        unsafe { pn_upscale_live_i32(&live as *const _ as *const _, 5, -9) },
-        -1
-    );
-    live.push_desc
-        .store(0, core::sync::atomic::Ordering::Relaxed);
-    assert_eq!(
-        unsafe { pn_upscale_live_i32(&live as *const _ as *const _, 5, -9) },
-        0
-    );
-
+fn reproj_cm_scale_threshold() {
     let vp: [f64; 16] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -0.1, 0.0, 0.0, -1.0, 0.0,
     ];

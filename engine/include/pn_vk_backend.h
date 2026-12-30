@@ -677,9 +677,9 @@ extern int g_vattr_clear;
 #define PN_VKB_DLSS_NPIPE 7
 
 /**
- * Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..14` `rt-upscale` Tier 2 shaders).
+ * Total pipelines created in `vka_dlss.c` (`0..7` C shaders + `7..12` `rt-upscale` Tier 2 shaders).
  */
-#define PN_VKB_DLSS_TOTAL_PIPES 14
+#define PN_VKB_DLSS_TOTAL_PIPES 12
 
 /**
  * Work-image slot indices owned by C's `vka_dlss.c` (`0..11` DLSS stand-in, `11..22` Tier 2).

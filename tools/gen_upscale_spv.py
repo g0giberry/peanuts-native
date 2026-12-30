@@ -16,11 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SHADERS = [
-    ("GSR2_CONVERT_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_convert.comp", []),
-    ("GSR2_ACTIVATE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_activate.comp", []),
-    ("GSR2_UPSCALE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_FAST_T2=1"]),
     ("T2_MV_SPV", ROOT / "crates/rt-upscale/shaders/tupscale_mv.comp", []),
     ("T2_CONV_PACKED_SPV", ROOT / "crates/rt-upscale/shaders/tupscale_mv.comp", ["-DT2_YCC_RGB10A2=1"]),
+    ("GSR2_UPSCALE_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_FAST_T2=1"]),
     ("GSR2_UPSCALE_PACKED_SPV", ROOT / "engine/gfx/vk_android/gsr2/gsr2_upscale.comp", ["-DGSR2_PACKED_LDR=1", "-DGSR2_FAST_T2=1"]),
     ("RCAS_RGBA8_SPV", ROOT / "engine/gfx/vk_android/fsr/dlss_rcas.comp", ["-DRCAS_OUT_RGBA8=1"]),
 ]
@@ -69,13 +67,11 @@ def main() -> int:
         "#[repr(u32)]",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
         "pub enum PnUpscaleShaderId {",
-        "    Gsr2Convert = 0,",
-        "    Gsr2Activate = 1,",
+        "    T2MotionVec = 0,",
+        "    T2ConvPacked = 1,",
         "    Gsr2Upscale = 2,",
-        "    T2MotionVec = 3,",
-        "    T2ConvPacked = 4,",
-        "    Gsr2UpscalePacked = 5,",
-        "    RcasRgba8 = 6,",
+        "    Gsr2UpscalePacked = 3,",
+        "    RcasRgba8 = 4,",
         "}",
         "",
     ]
@@ -91,11 +87,9 @@ def main() -> int:
         "/// Return the SPIR-V word slice for `id`.",
         "pub fn spv_words(id: PnUpscaleShaderId) -> &'static [u32] {",
         "    match id {",
-        "        PnUpscaleShaderId::Gsr2Convert => GSR2_CONVERT_SPV,",
-        "        PnUpscaleShaderId::Gsr2Activate => GSR2_ACTIVATE_SPV,",
-        "        PnUpscaleShaderId::Gsr2Upscale => GSR2_UPSCALE_SPV,",
         "        PnUpscaleShaderId::T2MotionVec => T2_MV_SPV,",
         "        PnUpscaleShaderId::T2ConvPacked => T2_CONV_PACKED_SPV,",
+        "        PnUpscaleShaderId::Gsr2Upscale => GSR2_UPSCALE_SPV,",
         "        PnUpscaleShaderId::Gsr2UpscalePacked => GSR2_UPSCALE_PACKED_SPV,",
         "        PnUpscaleShaderId::RcasRgba8 => RCAS_RGBA8_SPV,",
         "    }",

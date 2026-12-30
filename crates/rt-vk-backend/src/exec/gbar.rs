@@ -331,7 +331,8 @@ pub unsafe extern "C" fn pn_vkb_gbar_install(
     }
 }
 
-fn live() -> Option<&'static PnLiveControls> {
+/// Returns the process's live controls once `pn_vkb_gbar_install` has run (earlier than `pn_vkb_exec_host`).
+pub(crate) fn live() -> Option<&'static PnLiveControls> {
     // SAFETY: null or the process's controls, which are atomics.
     next().host.and_then(|h| unsafe { (h.live)().as_ref() })
 }

@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
 
-use core::ffi::{c_char, c_float, c_int};
+use core::ffi::{c_float, c_int};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Gsr2Tune {
-    pub name: &'static [u8], // NUL-terminated
+    pub name: &'static str,
     pub motw: f32,
     pub boxmotw: f32,
     pub hscale: f32,
@@ -28,7 +28,7 @@ pub const G_CLARITY0: usize = 3;
 
 pub const G_TUNES: [Gsr2Tune; 8] = [
     Gsr2Tune {
-        name: b"m1\0",
+        name: "m1",
         motw: 0.05,
         boxmotw: 0.12,
         hscale: 1.25,
@@ -46,7 +46,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 0.0,
     },
     Gsr2Tune {
-        name: b"r3\0",
+        name: "r3",
         motw: 0.03,
         boxmotw: 0.02,
         hscale: 1.25,
@@ -64,7 +64,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 0.0,
     },
     Gsr2Tune {
-        name: b"up\0",
+        name: "up",
         motw: 0.05,
         boxmotw: 0.05,
         hscale: 1.0,
@@ -82,7 +82,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 0.0,
     },
     Gsr2Tune {
-        name: b"c0\0",
+        name: "c0",
         motw: 0.05,
         boxmotw: 0.15,
         hscale: 1.25,
@@ -100,7 +100,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 1.0,
     },
     Gsr2Tune {
-        name: b"c1\0",
+        name: "c1",
         motw: 0.05,
         boxmotw: 0.20,
         hscale: 1.25,
@@ -118,7 +118,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 1.0,
     },
     Gsr2Tune {
-        name: b"m2\0",
+        name: "m2",
         motw: 0.05,
         boxmotw: 0.30,
         hscale: 1.25,
@@ -136,7 +136,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 1.0,
     },
     Gsr2Tune {
-        name: b"c3\0",
+        name: "c3",
         motw: 0.05,
         boxmotw: 0.50,
         hscale: 1.25,
@@ -154,7 +154,7 @@ pub const G_TUNES: [Gsr2Tune; 8] = [
         mvnear: 1.0,
     },
     Gsr2Tune {
-        name: b"c4\0",
+        name: "c4",
         motw: 0.05,
         boxmotw: 0.50,
         hscale: 1.25,
@@ -234,17 +234,6 @@ pub extern "C" fn pn_upscale_gsr2_tune(tune_idx: c_int, clarity: c_int) -> c_int
     } else {
         (G_CLARITY0 + cl) as c_int
     }
-}
-
-/// Return the NUL-terminated name of GSR 2 tune `tune_idx`.
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_upscale_gsr2_tune_name(tune_idx: c_int) -> *const c_char {
-    let idx = if tune_idx >= 0 && (tune_idx as usize) < G_TUNES.len() {
-        tune_idx as usize
-    } else {
-        G_CLARITY0 + 2
-    };
-    G_TUNES[idx].name.as_ptr() as *const c_char
 }
 
 /// Pack 128-byte push constants for `gsr2_convert`, `gsr2_activate`, `gsr2_upscale`, and `dlss_rcas`.
@@ -353,12 +342,8 @@ pub unsafe extern "C" fn pn_upscale_gsr2_params(inp: *const PnGsr2Input, out: *m
     }
 }
 
-/// Pack 128-byte push constants for `dlss_easu.comp` (FSR 1 with optional un-jitter).
-///
-/// # Safety
-/// `out_pc` must point to writable storage for 32 `u32` words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_upscale_fsr1_easu_pc(
+#[allow(clippy::too_many_arguments)]
+fn fsr1_easu_pc(
     iw: c_int,
     ih: c_int,
     ow: c_int,
@@ -366,11 +351,8 @@ pub unsafe extern "C" fn pn_upscale_fsr1_easu_pc(
     jx: c_float,
     jy: c_float,
     un: c_float,
-    out_pc: *mut u32,
+    out_pc: &mut [u32; 32],
 ) {
-    if out_pc.is_null() {
-        return;
-    }
     let fiw = iw.max(1) as f32;
     let fih = ih.max(1) as f32;
     let fow = ow.max(1) as f32;
@@ -397,40 +379,12 @@ pub unsafe extern "C" fn pn_upscale_fsr1_easu_pc(
         0.0,
         0.0,
     ];
-    let out = unsafe { core::slice::from_raw_parts_mut(out_pc, 32) };
-    out.fill(0);
+    out_pc.fill(0);
     for (k, v) in easu.iter().enumerate() {
-        out[k] = v.to_bits();
+        out_pc[k] = v.to_bits();
     }
-    out[16] = ow.max(0) as u32;
-    out[17] = oh.max(0) as u32;
-}
-
-/// Read one live `rt-config` integer used by `vka_dlss.c` (`which`: 0=mode, 1=jx, 2=jy, 3=unjitter, 4=gpuprof, 5=push_desc, 6=tupscale_mode).
-///
-/// # Safety
-/// When non-null, `live_ptr` must point to a valid `PnLiveControls`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_upscale_live_i32(
-    live_ptr: *const core::ffi::c_void,
-    which: c_int,
-    def: c_int,
-) -> c_int {
-    if live_ptr.is_null() {
-        return def;
-    }
-    use core::sync::atomic::Ordering::Relaxed;
-    let l = unsafe { &*(live_ptr as *const rt_config::PnLiveControls) };
-    match which {
-        0 => l.dlss_mode.load(Relaxed),
-        1 => l.upscale_debug_jx.load(Relaxed),
-        2 => l.upscale_debug_jy.load(Relaxed),
-        3 => l.upscale_debug_unjitter.load(Relaxed),
-        4 => l.gpuprof_every.load(Relaxed),
-        5 => l.push_desc.load(Relaxed),
-        6 => l.tupscale_mode.load(Relaxed).clamp(0, 2),
-        _ => def,
-    }
+    out_pc[16] = ow.max(0) as u32;
+    out_pc[17] = oh.max(0) as u32;
 }
 
 /// Fill a `PnGsr2Input` from live `rt-config` atomics (`live_ptr` is `*const PnLiveControls`).
@@ -671,18 +625,9 @@ pub unsafe extern "C" fn pn_upscale_gsr2_build_graph(
         pp[3] = inp.sy as u32;
         pp[4] = 1;
         let mut pe = [0u32; 32];
-        unsafe {
-            pn_upscale_fsr1_easu_pc(
-                inp.iw,
-                inp.ih,
-                inp.ow,
-                inp.oh,
-                inp.jx,
-                inp.jy,
-                unjitter,
-                pe.as_mut_ptr(),
-            );
-        }
+        fsr1_easu_pc(
+            inp.iw, inp.ih, inp.ow, inp.oh, inp.jx, inp.jy, unjitter, &mut pe,
+        );
         g.pass[0] = PnGsr2Pass {
             pipe: 0,
             in_slot: [CV, -1, -1, -1],

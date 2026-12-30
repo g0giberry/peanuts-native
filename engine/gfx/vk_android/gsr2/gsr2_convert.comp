@@ -14,32 +14,19 @@ layout(set = 0, binding = 1) uniform highp sampler2D InputColor;
 layout(set = 0, binding = 2) uniform highp sampler2D InputVelocity;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D YCoCgColor;              // Y, Co - 0.5, Cg - 0.5
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D MotionDepthAlphaBuffer;  // motion (NDC), nearest reversed depth of the 3x3, alpha mask 0
-layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; int ldr; int synth_dc; int yflip; int ih; } p;   // activate's block
+layout(push_constant) uniform P { vec2 renderSize; vec2 renderSizeRcp; vec2 mvs; float kfov; float reset; ivec2 cbase; float vrej; float vlo; float vk; } p;   // activate's block
 void main()
 {
     ivec2 ip = ivec2(gl_GlobalInvocationID.xy), lim = ivec2(p.renderSize) - 1;
     if (any(greaterThan(ip, lim))) return;
-    ivec2 cp = ivec2(ip.x + p.cbase.x, p.yflip != 0 ? (p.cbase.y + p.ih - 1 - ip.y) : (p.cbase.y + ip.y));
-    vec3 raw = texelFetch(InputColor, cp, 0).xyz;
-    vec3 c = mix(max(raw, vec3(0.0)), vec3(0.0), bvec3(isnan(raw.x) || isinf(raw.x), isnan(raw.y) || isinf(raw.y), isnan(raw.z) || isinf(raw.z)));
-    if (p.ldr != 0) c = clamp(c, vec3(0.0), vec3(1.0));
-    else c /= max(max(c.x, c.y), c.z) + 1.0;   // simple tonemap (preExposure 1) for linear HDR
+    float nz = 0.0;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) nz = max(nz, texelFetch(InputDepth, clamp(ip + ivec2(dx, dy), ivec2(0), lim), 0).x);
+    vec2 motion = -2.0 * texelFetch(InputVelocity, ip, 0).xy * p.mvs;
+    vec3 c = max(texelFetch(InputColor, ip + p.cbase, 0).xyz, vec3(0.0));
+    c /= max(max(c.x, c.y), c.z) + 1.0;   // simple tonemap (preExposure 1)
     float Y = 0.25 * (c.x + 2.0 * c.y + c.z);
     float Co = clamp(0.5 * c.x + 0.5 - 0.5 * c.z, 0.0, 1.0);
     float Cg = clamp(Y + Co - c.x, 0.0, 1.0);
     imageStore(YCoCgColor, ip, vec4(Y, Co - 0.5, Cg - 0.5, 0.0));
-    if (p.synth_dc != 0) {
-        vec4 mv4 = texelFetch(InputVelocity, ip, 0);
-        vec2 motion = -2.0 * mv4.xy * p.mvs;
-        if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(0.0);
-        float nz_s = (isnan(mv4.z) || isinf(mv4.z)) ? 0.0 : mv4.z;
-        imageStore(MotionDepthAlphaBuffer, ip, vec4(motion, nz_s, mv4.w));
-        return;
-    }
-    float nz = 0.0;
-    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) nz = max(nz, texelFetch(InputDepth, clamp(ip + ivec2(dx, dy), ivec2(0), lim), 0).x);
-    if (isnan(nz) || isinf(nz)) nz = 0.0;
-    vec2 motion = -2.0 * texelFetch(InputVelocity, ip, 0).xy * p.mvs;
-    if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(0.0);
     imageStore(MotionDepthAlphaBuffer, ip, vec4(motion, nz, 0.0));
 }
