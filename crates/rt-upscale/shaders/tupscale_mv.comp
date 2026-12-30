@@ -35,6 +35,15 @@ void main() {
 
     ivec2 base = ivec2(pc.extra.zw);
     vec3 raw = texelFetch(InputColor, base + p, 0).xyz;
+    float d0 = texelFetch(InputDepth, base + p, 0).r;
+    float d1 = texelFetch(InputDepth, base + clamp(p + ivec2(-1, -1), ivec2(0), lim), 0).r;
+    float d2 = texelFetch(InputDepth, base + clamp(p + ivec2( 1, -1), ivec2(0), lim), 0).r;
+    float d3 = texelFetch(InputDepth, base + clamp(p + ivec2(-1,  1), ivec2(0), lim), 0).r;
+    float d4 = texelFetch(InputDepth, base + clamp(p + ivec2( 1,  1), ivec2(0), lim), 0).r;
+
+#ifdef T2_YCC_RGB10A2
+    mediump vec3 cm = raw;
+#else
     vec3 c = mix(max(raw, vec3(0.0)), vec3(0.0),
                  bvec3(isnan(raw.x) || isinf(raw.x), isnan(raw.y) || isinf(raw.y), isnan(raw.z) || isinf(raw.z)));
     if (pc.extra.y > 0.5) {
@@ -43,6 +52,7 @@ void main() {
         c = clamp(c, vec3(0.0), vec3(1.0));
     }
     mediump vec3 cm = c;
+#endif
     mediump float Y = 0.25 * (cm.x + 2.0 * cm.y + cm.z);
     mediump float Co = clamp(0.5 * cm.x + 0.5 - 0.5 * cm.z, 0.0, 1.0);
     mediump float Cg = clamp(Y + Co - cm.x, 0.0, 1.0);
@@ -55,25 +65,20 @@ void main() {
     float nz = 0.0;
     float fz = 1.0;
     float d_near = (pc.info.w != 0) ? 0.0 : 1.0;
-    const ivec2 taps[5] = ivec2[5](
-        ivec2(0, 0),
-        ivec2(-1, -1),
-        ivec2(1, -1),
-        ivec2(-1, 1),
-        ivec2(1, 1)
-    );
-    for (int i = 0; i < 5; i++) {
-        float d = texelFetch(InputDepth, base + clamp(p + taps[i], ivec2(0), lim), 0).r;
-        if (isnan(d) || isinf(d)) {
-            continue;
-        }
-        float rd = (pc.info.w != 0) ? d : (1.0 - d);
-        if (rd >= nz) {
-            nz = rd;
-            d_near = d;
-        }
-        fz = min(fz, rd);
-    }
+#define T2_DTAP(dval) { \
+    float d = (dval); \
+    if (!(isnan(d) || isinf(d))) { \
+        float rd = (pc.info.w != 0) ? d : (1.0 - d); \
+        if (rd >= nz) { nz = rd; d_near = d; } \
+        fz = min(fz, rd); \
+    } \
+}
+    T2_DTAP(d0)
+    T2_DTAP(d1)
+    T2_DTAP(d2)
+    T2_DTAP(d3)
+    T2_DTAP(d4)
+#undef T2_DTAP
 
     float ds = (pc.info.w != 0) ? max(d_near, 1.0e-5) : min(d_near, 0.99999);
     float z_ndc = (pc.info.z != 0) ? (2.0 * ds - 1.0) : ds;
@@ -84,15 +89,17 @@ void main() {
     float x_ndc = 2.0 * u_unjit.x - 1.0;
     float y_ndc = (pc.misc.x > 0.5) ? (1.0 - 2.0 * u_unjit.y) : (2.0 * u_unjit.y - 1.0);
 
-    vec4 cur = vec4(x_ndc, y_ndc, z_ndc, 1.0);
-    vec4 prev = vec4(dot(pc.m0, cur), dot(pc.m1, cur), dot(pc.m2, cur), dot(pc.m3, cur));
+    vec3 cur = vec3(x_ndc, y_ndc, z_ndc);
+    float px = dot(pc.m0.xyz, cur) + pc.m0.w;
+    float py_clip = dot(pc.m1.xyz, cur) + pc.m1.w;
+    float pw = dot(pc.m3.xyz, cur) + pc.m3.w;
 
     vec2 vel = vec2(0.0);
     bool offscreen = false;
-    if (pc.misc.w >= 0.5 || abs(prev.w) <= 1.0e-6) {
+    if (pc.misc.w >= 0.5 || abs(pw) <= 1.0e-6) {
         offscreen = true;
     } else {
-        vec2 pndc = prev.xy / prev.w;
+        vec2 pndc = vec2(px, py_clip) / pw;
         float py = (pc.misc.x > 0.5) ? (0.5 - 0.5 * pndc.y) : (0.5 * pndc.y + 0.5);
         vec2 puv = vec2(0.5 * pndc.x + 0.5, py);
         vel = puv - u_unjit;

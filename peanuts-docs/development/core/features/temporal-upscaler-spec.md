@@ -367,11 +367,47 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 | **`1440p`** (3.69 MP) | `1.78x` | `~2.2-2.8 ms` / `~3.3-4.2 ms` | `~44 MB` | Sweet spot for QHD+ phones and `1440p` Peanuts TV |
 | **`4K`** (8.29 MP) | `4.0x` | `~5.0-6.2 ms` / `~7.4-9.5 ms` | `~100 MB` | Good for 30 fps games on 4K TV; too heavy for 60 fps until `mediump`/FP16 or NPU |
 
-- **Recommended user-facing policy:** Default to **`Auto (1080p cap)`** so QHD+/4K phones and 4K TV casts do not silently spend `6-9 ms` on upscaling and break 60 fps pacing. Expose a user-settable output cap (`1080p`, `1440p`, `4K`, `Match Display` / Peanuts TV stream resolution).
-- **Selective-`dst` architecture (Phase E scope):**
-  1. Extend `vka_resscale.inc` (`rs_can_locked`) with a mode that enlarges **only** the post-upscale swapchain/HUD target `dst` (preventing copy-back propagation into `src` in `vka_exec.c`) while leaving 3D scene and depth targets at native `720p`/`900p`.
-  2. Support rational scale factors (or explicit output caps) in `vka_resscale.h` so `1600x900` scales cleanly by `6/5` (`1.2x`) to exact `1920x1080` instead of overshooting to `2000x1125`.
-  3. Pass actual `VkImage` dimensions (`src->w, src->h`, `dst->w, dst->h`) from `vka_draw.c` into `vka_dlss.c` so Tier 2 sees `1600x900 -> 1920x1080` (or `720p/900p -> 1440p/4K`), unlocks negative `mipLodBias`, and renders HUD/UI text at native `1080p`/`1440p`/`4K` on top of the temporally reconstructed 3D scene.
+- **Recommended user-facing policy:** Default to **`Auto (1080p cap)`** so QHD+/4K phones and 4K TV casts do not silently spend excessive GPU time on upscaling and break 60 fps pacing. Expose a user-settable output cap (`1080p`, `1440p`, `4K`, `Match Display` / Peanuts TV stream resolution) via `DM_VK_TUPSCALE_RES` (`auto | native | 1080 | 1440 | 2160 | display`).
+- **Fused 2-pass SGSR 2 baseline (`61e731d36`, Odin 3 `Turnip_Gen8_V41`, `660 MHz`, `1080p`):**
+  - BotW Docked (`1600x900 -> 1920x1080`): **`1.39 ms`** total (`sharp=0`, 2-pass: `1.24 ms` compute + `0.15 ms` blit, **-48.9%** vs 4-pass `2.72 ms`) or **`1.88 ms`** (`sharp=15`, 3-pass: `1.75 ms` compute + `0.13 ms` blit, **-30.9%**).
+  - TotK Docked HDR (`1600x896 -> 1920x1080`): **`1.87 ms`** total (`sharp=0`, 2-pass inline inverse-tonemap: `1.57 ms` compute + `0.30 ms` blit, **-38.7%** vs 4-pass `3.05 ms`), `59.8 fps`, `4.2 W`.
+- **Phase E Selective-`dst` Status (Implemented & Verified on Odin 3, `Turnip_Gen8_V41`, `660 MHz`, `DM_VK_TUPSCALE=2`, `sharp=0`):**
+  1. Rational scale packing `(num << 12) | den` (`crates/rt-texture/src/res_scale.rs`, preserving legacy quarter encoding) and `pn_tex_rs_can_image` eligibility helper.
+  2. Lock-free `T2_RS` selective-`dst` filter (`crates/rt-vk-backend/src/exec/upscale.rs`), `DM_VK_TUPSCALE_RES` live switch (`crates/rt-config`), and `Output target` UI in `MainActivity`, `GameSettings`, and `SidePanel`.
+  3. Unconditional `vka_rs_mu` lock in `vka_present.c` (with `trylock` in `vka_tex_rs_t2_set` to prevent AB-BA deadlock) so held swapchain targets promote without skipping passes.
+
+| Test Case (Phase E, Odin 3 `Turnip_Gen8_V41`, `660 MHz`) | Hook (`sel_dst=1`) | Tier 2 GPU ms (compute + blit) | FPS | Scaled Images | Scale-downs / Skips | Power |
+|---|---|---:|---:|---:|---:|---:|
+| **SMO Docked** (`DM_VK_TUPSCALE_RES=auto`) | `1600x900 -> 1920x1080` (`x1.20`) | - (title/load profile) | `59.8` (`1% low 56`) | `1` (`8.0 MiB`) | `0 / 0` | `3.6 W` |
+| **BotW Docked** (`DM_VK_TUPSCALE_RES=1440`) | `1600x900 -> 2560x1440` (`x1.33`) | **`2.16-2.33 ms`** (`1.90-1.97` + `0.26-0.36`) | `29.9` | `4` (`56.5 MiB`) | `0 / 0` | `3.9 W` |
+| **BotW Docked `4K`** (`DM_VK_TUPSCALE_RES=2160`) | `1600x900 -> 3840x2160` (`x2.00`) | **`4.53 ms`** (`0.37` + `3.45` + `0.70`) | `29.9` (`1% low 27`) | `4` (`127.1 MiB`) | `0 / 0` | `4.2-5.0 W` |
+| **BotW Docked System Qualcomm** (`800.72`, `1100 MHz`, `1440`) | `1600x900 -> 2560x1440` (`x1.33`) | **`1.45 ms`** (`0.24-0.25` + `0.96` + `0.24-0.25`) | `29.9` (`1% low 23`) | `4` (`56.5 MiB`) | `0 / 0` | `4.7-6.3 W` |
+| **BotW Live Disable** (`env DM_VK_TUPSCALE=0`) | Demoted cleanly at frame `1632` | GPU busy `15.6 -> 13.6 ms` (`-2.0 ms`) | `30.0` | demoted | `0` `[RED]` | `4.3 W` |
+| **TotK Docked HDR** (`DM_VK_TUPSCALE_RES=1440`) | `1600x896 -> 2560x1440` (`x1.33`, `hdr=1`) | **`2.56-2.66 ms`** (`2.05-2.11` + `0.50-0.55`) | `59.8` (`1% low 58`) | `4` (`56.5 MiB`) | `0 / 0` | `4.3-4.8 W` |
+
+- **No-jitter `FastLanczos` kernel fix (5-tap `GSR2_FAST_T2`, verified on Odin 3):**
+  - Without per-frame subpixel jitter (`DM_VK_TUPSCALE=2`, `jitterOffset == (0, 0)`), narrowing `Biasmax_viewportXScale` by `outputSize / renderSize` caused inter-texel pixels to stay at `Upsampledcw.w <= 0` every frame above `1.2x` (`22%` at `1440p`, `45%` at `4K`), creating dark-clamped edge dots and staircase blocks on both Turnip and Qualcomm System drivers.
+  - Setting `Biasmax_viewportXScale = 1.0` when `all(equal(InputJitter, vec2(0.0)))` and falling back to `rectboxcenter` when `Upsampledcw.w <= 1e-4` (keeping the 5-tap cross) eliminated the artifacts across all three runs:
+    - **Turnip 1440p**: `2.12-2.32 ms` (`vka_dlss.c:109` `1.87-1.96 ms` + `vka_dlss.c:114` `0.25-0.36 ms`), `0` `[RED]`.
+    - **System Qualcomm 1440p**: `1.45-1.46 ms` (`vka_dlss.c:109` `1.21-1.22 ms` + `vka_dlss.c:114` `0.24 ms`), `sel_dst=1`, `0` `[RED]`.
+    - **Turnip 4K**: `4.25-4.35 ms` (`vka_dlss.c:109` `3.72-3.82 ms` + `vka_dlss.c:114` `0.53 ms`), `sel_dst=1`, `0` `[RED]`.
+
+- **Zero-Quality-Loss 2-Pass Shader Optimizations (verified on Odin 3, `Turnip_Gen8_V41`, BotW 60 fps, `DM_VK_TUPSCALE=2`, `sharp=0`, `PN_GPU_FLOOR_BEAT=0`):**
+  - **1-pass LDS-tiled fusion experiment (rejected & reverted):** Fusing Pass 1 + Pass 2 into a single `6,215`-word compute shader with 2 `barrier()` stalls and `2.3 KB` LDS cut Adreno 830 wave occupancy and regressed GPU time by **`+28%` to `+42%`** (`1080p`: `1.75-1.95 ms` vs `1.37 ms` at `660 MHz`; `1440p`: `2.41-2.52 ms` at `832 MHz` vs `1.94 ms` at `734 MHz`). Stay on 2-pass.
+  - **Bit-exact 2-pass optimizations (kept):**
+    - `gsr2_upscale.comp` (`#ifdef GSR2_FAST_T2` only): eliminated dead `alphab`/`Wfactor`/`history_value`/`alphamask`/`tcontribute` paths (Tier 2 always writes `0.0` to `.w`), collapsed duplicate `HCR(PrevUV)` calls into one branch (skipping the bilinear fetch when `hcr_w >= 1.0`), unrolled the 5-tap cross with batched `texelFetch` and factored out `exp2(o2 * curvebias_l2)`, omitted UNORM-impossible `isnan`/`isinf` checks under `GSR2_FAST_T2 && GSR2_PACKED_LDR`, and wrote `0.0` to `HistoryOutput.w`. SPIR-V shrank: `GSR2_UPSCALE_PACKED_SPV` `4440 -> 3998` words (`-10.0%`), `GSR2_UPSCALE_SPV` `4384 -> 4239` words (`-3.3%`).
+    - `tupscale_mv.comp`: batched `InputColor` + 5 `InputDepth` fetches, skipped dead HDR tonemap/NaN-Inf check on `raw` under `T2_YCC_RGB10A2`, unrolled the 5-tap depth reduction, and dropped unused `prev.z`. SPIR-V grew due to the depth unroll (`T2_CONV_PACKED_SPV` `1933 -> 2287`, `T2_MV_SPV` `1934 -> 2534`), with Pass 1 GPU time unchanged/slightly faster (`0.361 -> 0.360 ms` at `1080p`, `0.327-0.335 -> 0.324-0.325 ms` at `1440p`).
+
+| Configuration (BotW Great Plateau, `60 fps`, `Turnip_Gen8_V41`) | Pass 1 (`tupscale_mv`) | Pass 2 (`gsr2_upscale`) | Blit (`dlss_blit`) | Total Tier 2 | vs 2-Pass Baseline | GPU Clock | FPS / Power |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline 2-pass `1080p`** (`beat0_botw60.log`) | `0.361 ms` | `0.859 ms` | `0.15 ms` | `1.37 ms` | — | `660 MHz` | `59.8 fps` / `6.1-7.5 W` |
+| **Fused 1-pass `1080p`** *(reverted)* | — | `1.61-1.79 ms` | `0.15-0.16 ms` | `1.75-1.95 ms` | `+28% to +42%` | `660 MHz` | `59.8 fps` |
+| **Optimized 2-pass `1080p`** (`opt2p_botw60.log`) | `0.360 ms` | **`0.748-0.752 ms`** | `0.15-0.16 ms` | **`1.27 ms`** | **`-0.10 ms` (`-7.3%`)** | `660 MHz` | `59.8 fps` / `6.0-6.9 W` |
+| **Baseline 2-pass `1440p`** (`beat0_botw60.log`) | `0.327-0.335 ms` | `1.364-1.376 ms` | `0.24 ms` | `1.94 ms` | — | `734 MHz` | `59.8 fps` / `7.6-8.3 W` |
+| **Fused 1-pass `1440p`** *(reverted)* | — | `2.17-2.26 ms` | `0.24-0.26 ms` | `2.41-2.52 ms` | `+24% to +30%` | `832 MHz` | `59.8 fps` / `8.5-9.2 W` |
+| **Optimized 2-pass `1440p`** (`opt2p_botw60.log`) | `0.324-0.325 ms` | **`1.186-1.199 ms`** | `0.25-0.26 ms` | **`1.77 ms`** | **`-0.17 ms` (`-8.8%`)** | `734 MHz` | `59.8-60.0 fps` / `8.0-8.6 W` |
+
+  - `0` upscaler/ctl/fps `[RED]` lines; screenshots visually identical to baseline at `1080p` and `1440p` (`opt2p_botw60_1080p.png`, `opt2p_botw60_1440p.png`).
 
 ## Back to feature index
 
