@@ -69,7 +69,6 @@ void nxhost_set_window(ANativeWindow *w) {
     if (first && w && st_frames > 0) { first = 0; pthread_t th; if (!pthread_create(&th, NULL, selftest_main, (void *)(intptr_t)st_frames)) pthread_detach(th); }
     if (w) first = 0;
 }
-
 // guest WSI borrows the window only while NVN does not own presentation.
 ANativeWindow *vka_guest_acquire_window(uint64_t *epoch) {
     pthread_mutex_lock(&g_pmu);
@@ -339,6 +338,7 @@ static int present_one(const pq_item *it) {
     VkResult rb_fw = VK_SUCCESS;   // the wait's result is kept for the texture readback below (it was a variable of the loop)
     for (; g_fr[k].submitted && !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
+    // texture readback for the companion runtime (vka_readback.inc): rb is 0 unless a companion's request is queued or its copy in flight, and then this present hands over the copies that rode on frame k's fence, records the queued ones below and notes their fence. After a wait that failed the copy may be in flight still: the slot stays as it is for the next one, unless the device is lost
     int rb = atomic_load_explicit(&vka_rb_on, memory_order_relaxed);
     if (rb_fw == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a present");
     if (rb && (rb_fw == VK_SUCCESS || rb_fw == VK_ERROR_DEVICE_LOST)) vka_rb_poll(g_fr[k].fence, rb_fw);

@@ -322,7 +322,7 @@ Confirm `packer/vk_android_build.py --digest` is unchanged before and after ever
 
 - **Tier 1 present-time DIS optical flow was killed (NO-GO) and stripped cleanly.**
 - **Tier 2 pre-HUD depth + camera-UBO `f64` reprojection** is implemented in `crates/rt-upscale` (`gsr2.rs`, `t2.rs`, `spv.rs`, `png.rs`, `prof.rs`, `xform.rs`) with packed LDR GSR 2 (`rgb10_a2` history + `rgba8` opaque output + optional RCAS skip), Halton(2, 3) sub-pixel jitter, and negative `mipLodBias`.
-- On `core-v2` (`9f970b3a2`), Tier 2 orchestration, viewport jitter, sampler mip LOD bias, and post-upscale burst PNG capture live in `crates/rt-vk-backend` (`exec/upscale.rs`, `dynamic.rs`, `texture/samplers.rs`, `present/burst.rs`) backed by `crates/rt-upscale`, leaving only thin C forwarders under `engine/gfx/vk_android/` with zero new C subsystems and zero `c_subsystem_baseline.json` exceptions.
+- On `9f970b3a2`, Tier 2 orchestration, viewport jitter, sampler mip LOD bias, and post-upscale burst PNG capture live in `crates/rt-vk-backend` (`exec/upscale.rs`, `dynamic.rs`, `texture/samplers.rs`, `present/burst.rs`) backed by `crates/rt-upscale`, leaving only thin C forwarders under `engine/gfx/vk_android/` with zero new C subsystems and zero `c_subsystem_baseline.json` exceptions.
 - `python3 packer/vk_android_build.py --digest` remains unchanged at `df9ea1d5d178` on `9f970b3a2` (`a1e5a4fe0612` on the earlier `acb9a1be5` base).
 - All 18 `rt-upscale` unit tests, `clippy -D warnings`, `check_no_new_c_subsystems`, `check_c_density`, `check_function_ledger`, and `check_copyright_headers` pass.
 

@@ -97,14 +97,17 @@ static void skip_no_pipe(void) { g_skipped++; if (vka_pso_last_pending() == 1) g
 static uint32_t g_claim_words;   // the draw's claim words (an upper bound of its primitives): 0 = its geometry shader takes no claim
 #define SKIPD(c, ...) do { g_skip_dev[c]++; SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as a device cause)
 #define SKIP(...) do { g_skipped++; static _Atomic int n_; if (atomic_fetch_add(&n_, 1) < 4) VRED(__VA_ARGS__); return; } while (0)
-// PEANUTS: unplaced guest memory uses counted by kind (vka_draw_unplaced, every 300 frames).
+// PEANUTS begin: the uses of guest memory that is not placed, counted by kind. Each site's [RED] line prints its first one to four times only, so a log did not say
+// whether four draws were lost or every model for the rest of the session (Pokemon Brilliant Diamond after guest memory was given back inside a placed segment,
+// vka_mem.c vka_mem_release); the replay statistics print the counts while they move (vka_draw_unplaced, every 300 frames)
 enum { UNP_INDEX, UNP_INDIRECT, UNP_VERTEX, UNP_STORAGE, UNP_UNIFORM, UNP_UPDATE, UNP_N };
 static const char *const g_unp_name[UNP_N] = {"index buffer", "indirect arguments", "vertex stream", "storage buffer", "uniform buffer", "inline buffer update"};
 static uint64_t g_unp[UNP_N], g_unp_addr; static int g_unp_kind;
 #define UNPLACED(k, a) do { g_unp[k]++; g_unp_addr = (uint64_t)(a); g_unp_kind = (k); } while (0)
 #define SKIPU(k, a, ...) do { UNPLACED(k, a); SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as memory that is not placed)
 // PEANUTS end
-// Whether draws and dispatches run (DM_VK_DRAW=0 / 1 overrides).
+// Whether draws and dispatches run. Without placed guest memory (an emulator's driver) the GPU sees no memory pool, so a game's draws would read nothing and only cost:
+// pipeline compiles there take minutes each. Off there by default, on with placed memory; DM_VK_DRAW=0 / 1 overrides, the selftest turns them on for its own memory
 static int g_force_draws;
 // A mod library's hook on each draw's vertices (engine/host/dm_mod.h dm_mod_vertex_hook_t, set through the host table's vertex_hook, hle_mod.c): NULL unless one is set
 dm_mod_vertex_hook_t vka_vertex_hook;
@@ -204,7 +207,6 @@ static int statics(void) {
     g_vtx_host = (PnVkbVertexHost){V.max_vin_bindings, g_zero.buf, g_zero.off, g_vdef.buf, g_vdef.off, vtx_place};
     return ok;
 }
-// ---------- Descriptor sets that do not fit a push (per submission slot) ----------
 enum { NSLOT = 16, MAXPOOLS = 64 };
 static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT], g_cur_dp[NSLOT];
 static void ds_forget(void);   // PEANUTS(upstream-candidate) (below)
@@ -1205,7 +1207,6 @@ static VkPrimitiveTopology topology(int prim, int *expand) {
     *expand = mode.expand;
     return mode.topology;
 }
-// ---------- Guest memory as descriptors ----------
 static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as the CPU sees them now, overlaid with any inline updates deferred in the open pass
     int ok = vka_cpu_read_gpu(addr, n, out) ? 1 : !plat_mem_read(addr, out, n);   // PEANUTS: resolve virtual pool UBOs
     if (ok && UB.q.n) ub_apply(addr, out, n);   // PEANUTS
