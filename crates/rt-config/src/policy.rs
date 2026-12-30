@@ -420,6 +420,7 @@ pub struct PnActiveFeatures {
     pub overlay_active: bool,
     pub shader_watch_active: bool,
     pub framegen_active: bool,
+    pub temporal_upscale_active: bool,
 }
 
 /// Diagnostic & developer capture flags. All default to `false` / `0` in production runs.
@@ -558,6 +559,7 @@ impl PnEngineConfig {
             && !self.features.overlay_active
             && !self.features.shader_watch_active
             && !self.features.framegen_active
+            && !self.features.temporal_upscale_active
             && !self.debug.any_active
             && self.debug.flags == 0
             && !self.debug.boot_prof

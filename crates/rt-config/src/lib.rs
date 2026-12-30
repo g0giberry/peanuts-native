@@ -111,6 +111,7 @@ mod tests {
         assert!(!cfg.features.overlay_active);
         assert!(!cfg.features.shader_watch_active);
         assert!(!cfg.features.framegen_active);
+        assert!(!cfg.features.temporal_upscale_active);
         assert_eq!(cfg.gpu.chunk_draws, 600);
         assert_eq!(cfg.gpu.chunk_pass_draws, 600);
         assert!(cfg.gpu.ubwc_enabled);
@@ -481,9 +482,9 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // PnLiveControls layout lock (952 bytes, align 8; covers opt-in bool toggles).
+        // PnLiveControls layout lock (960 bytes, align 8; covers opt-in bool toggles and Switch 1 TUPSCALE).
         assert_eq!(align_of::<PnLiveControls>(), 8);
-        assert_eq!(size_of::<PnLiveControls>(), 952);
+        assert_eq!(size_of::<PnLiveControls>(), 960);
 
         assert_eq!(size_of::<PnEpochGateId>(), size_of::<u32>());
         assert_eq!(size_of::<PnEpochSubsystem>(), size_of::<u8>());

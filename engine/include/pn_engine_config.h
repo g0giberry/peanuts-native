@@ -904,6 +904,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(uint32_t) dlss_sharp;
     /**
+     * `DM_VK_TUPSCALE_SHARP`: Switch 1 pre-HUD temporal upscaler RCAS sharpness `0..=100` (default `0` = off).
+     */
+    PN_ATOMIC(uint32_t) tupscale_sharp;
+    /**
      * `DM_VK_CRT`: CRT filter mode (0 = off, 1..5).
      */
     PN_ATOMIC(uint32_t) crt_mode;
@@ -1223,6 +1227,10 @@ typedef struct PnLiveControls {
      * `DM_VK_DLSS`: integer upscaler mode (`0` = off, `1..=3` = mode, default `3`).
      */
     PN_ATOMIC(int32_t) dlss_mode;
+    /**
+     * `DM_VK_TUPSCALE`: Switch 1 pre-HUD temporal upscaler mode (`0` = off, `1` = GSR 2 + jitter, `2` = GSR 2 no jitter).
+     */
+    PN_ATOMIC(int32_t) tupscale_mode;
     /**
      * `DM_VK_REPLAY_NICE`: replay thread POSIX nice value (`-20..=19`, default `-8`).
      */
@@ -2124,6 +2132,7 @@ typedef struct PnActiveFeatures {
     bool overlay_active;
     bool shader_watch_active;
     bool framegen_active;
+    bool temporal_upscale_active;
 } PnActiveFeatures;
 
 /**

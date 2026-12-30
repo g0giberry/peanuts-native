@@ -73,6 +73,8 @@ pub struct PnLiveControls {
     pub gsr2_clarity: AtomicU32,
     /// `DM_VK_DLSS_SHARP`: DLSS RCAS sharpness 0..100 (default 15).
     pub dlss_sharp: AtomicU32,
+    /// `DM_VK_TUPSCALE_SHARP`: Switch 1 pre-HUD temporal upscaler RCAS sharpness `0..=100` (default `0` = off).
+    pub tupscale_sharp: AtomicU32,
     /// `DM_VK_CRT`: CRT filter mode (0 = off, 1..5).
     pub crt_mode: AtomicU32,
     /// `DM_VK_CRT_LINES`: IEEE-754 f32 bits for scanline count (0.0 = mode default).
@@ -234,6 +236,8 @@ pub struct PnLiveControls {
     pub raw32: AtomicI32,
     /// `DM_VK_DLSS`: integer upscaler mode (`0` = off, `1..=3` = mode, default `3`).
     pub dlss_mode: AtomicI32,
+    /// `DM_VK_TUPSCALE`: Switch 1 pre-HUD temporal upscaler mode (`0` = off, `1` = GSR 2 + jitter, `2` = GSR 2 no jitter).
+    pub tupscale_mode: AtomicI32,
     /// `DM_VK_REPLAY_NICE`: replay thread POSIX nice value (`-20..=19`, default `-8`).
     pub replay_nice: AtomicI32,
     /// `DM_VK_CHUNK`: draws per submission chunk in `vka_exec.c` (default `150`, `0` = off).
@@ -662,6 +666,7 @@ impl PnLiveControls {
             gsr2_clarity: AtomicU32::new(2),
             dlss_enabled: AtomicBool::new(false),
             dlss_sharp: AtomicU32::new(15),
+            tupscale_sharp: AtomicU32::new(0),
             present_nearest: AtomicBool::new(false),
             present_sgsr: AtomicBool::new(false),
             // Display / CRT / Overlay (8)
@@ -758,6 +763,7 @@ impl PnLiveControls {
             img_dead: AtomicI32::new(-1),
             raw32: AtomicI32::new(-1),
             dlss_mode: AtomicI32::new(3),
+            tupscale_mode: AtomicI32::new(0),
             replay_nice: AtomicI32::new(-8),
             chunk_draws: AtomicI32::new(-1),
             chunk_pass_draws: AtomicI32::new(-1),
@@ -1035,6 +1041,17 @@ impl PnLiveControls {
             }
             "DM_VK_DLSS_SHARP" => {
                 self.dlss_sharp.store(v.and_then(parse_c_u32).unwrap_or(15), Ordering::Release);
+            }
+            "DM_VK_TUPSCALE" => {
+                let mode = match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some("true" | "on" | "yes") => 1,
+                    Some("false" | "off" | "no") => 0,
+                    _ => v.and_then(parse_c_i32).unwrap_or(0),
+                };
+                self.tupscale_mode.store(mode, Ordering::Release);
+            }
+            "DM_VK_TUPSCALE_SHARP" => {
+                self.tupscale_sharp.store(v.and_then(parse_c_u32).unwrap_or(0), Ordering::Release);
             }
             "DM_VK_PRESENT_NEAREST" => {
                 self.present_nearest.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
@@ -2051,6 +2068,8 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_GSR2_CLARITY",
     "DM_VK_DLSS",
     "DM_VK_DLSS_SHARP",
+    "DM_VK_TUPSCALE",
+    "DM_VK_TUPSCALE_SHARP",
     "DM_VK_PRESENT_NEAREST",
     "DM_VK_PRESENT_SGSR",
     "DM_VK_CRT",

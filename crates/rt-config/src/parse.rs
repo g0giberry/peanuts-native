@@ -461,6 +461,14 @@ impl PnEngineConfig {
         {
             self.features.overlay_active = b;
         }
+        if let Some(v) = get("DM_VK_TUPSCALE") {
+            let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" => 1,
+                "false" | "off" | "no" => 0,
+                _ => parse_c_i32(&v).unwrap_or(0),
+            };
+            self.features.temporal_upscale_active = mode > 0;
+        }
         if let Some(v) = get("DM_FPS_LIMIT").and_then(|s| s.parse::<u32>().ok()) {
             self.pacing.fps_limit = v;
         }
