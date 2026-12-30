@@ -311,15 +311,13 @@ pub unsafe extern "C" fn pn_upscale_t2_fmt_mode(
     out_cv_fmt: *mut u32,
 ) -> c_int {
     let is_hdr = |f: u32| matches!(f, 76 | 83 | 90 | 97 | 98 | 100 | 103 | 109 | 122 | 123);
-    let is_srgb = |f: u32| matches!(f, 43 | 50);
-    if is_srgb(src_vk_fmt) != is_srgb(dst_vk_fmt) {
+    if src_vk_fmt == 0 || src_vk_fmt != dst_vk_fmt {
         return 0;
     }
     let sh = is_hdr(src_vk_fmt);
-    let dh_f = is_hdr(dst_vk_fmt);
-    let mode = if !sh && !dh_f {
+    let mode = if !sh {
         1
-    } else if sh && dh_f && (dw > iw || dh > ih) {
+    } else if dw > iw || dh > ih {
         2
     } else {
         0

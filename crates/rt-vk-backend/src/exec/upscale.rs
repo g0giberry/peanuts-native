@@ -19,14 +19,14 @@ use super::vk::*;
 use super::{PnVkbSpirv, host as exec_host};
 use crate::diag::{PN_VKB_RES_BUF, PnVkbRes};
 use crate::texture::pn_vkb_tex_image_features;
-use crate::texture::registry::pn_vkb_reg_format;
+use crate::texture::registry::reg_view_format;
 use crate::texture::vk::{ImageBlit, Layers};
 use rt_config::PnLiveControls;
 use rt_ir::objects::PnNvnTexture;
 use rt_ir::{DLSS_COLOR, DLSS_DEPTH, DLSS_MOTION, DLSS_OUTPUT, PDlss};
 use rt_rendergraph::t2t_path::{PnRgRectPair, pn_rg_clamp_rect_pair};
 use rt_texture::format::{
-    FEAT_BLIT_DST, FEAT_BLIT_SRC, FEAT_SAMPLED_IMAGE, FEAT_STORAGE_IMAGE, nvn_vk,
+    FEAT_BLIT_DST, FEAT_BLIT_SRC, FEAT_SAMPLED_IMAGE, FEAT_STORAGE_IMAGE, nvn_vk, srgb_twin,
     vk::{
         R8_UNORM, R8G8B8A8_UNORM, R16_SFLOAT, R16_SNORM, R16G16_SFLOAT, R16G16B16A16_SFLOAT,
         R32_SFLOAT, R32_UINT, R32G32B32A32_SFLOAT,
@@ -473,6 +473,18 @@ const T2_FMTS: [i32; 4] = [
     T2_FMT_A2B10G10R10_UNORM_PACK32,
     R8G8B8A8_UNORM,
 ];
+
+fn t2_nvn_view_vk(nvn_fmt: i32) -> i32 {
+    let (vk, _, is_srgb) = nvn_vk(nvn_fmt);
+    if vk == 0 {
+        0
+    } else if is_srgb != 0 {
+        let twin = srgb_twin(vk);
+        if twin != 0 { twin } else { vk }
+    } else {
+        vk
+    }
+}
 
 fn map_t2_pipe(pipe: i32) -> c_int {
     match pipe {
@@ -2086,7 +2098,7 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
                 ntex += 1;
                 if src.is_null() && iw == t2.tw as u32 && ih == t2.th as u32 {
                     src = img;
-                    sfmt = pn_vkb_reg_format(r.tid);
+                    sfmt = reg_view_format(r.tid);
                 }
             }
         }
@@ -2110,14 +2122,26 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
         sfmt
     } else {
         // SAFETY: `src` is live.
-        unsafe { (*src).f.vk }
+        unsafe {
+            if (*src).f.view != 0 {
+                (*src).f.view
+            } else {
+                (*src).f.vk
+            }
+        }
     };
-    let dst_nvn_vk = nvn_vk(dst_t.d.format).0;
+    let dst_nvn_vk = t2_nvn_view_vk(dst_t.d.format);
     let dst_vk = if dst_nvn_vk != 0 {
         dst_nvn_vk
     } else {
         // SAFETY: `dst` is live.
-        unsafe { (*dst).f.vk }
+        unsafe {
+            if (*dst).f.view != 0 {
+                (*dst).f.view
+            } else {
+                (*dst).f.vk
+            }
+        }
     };
     // SAFETY: valid out pointer.
     let fm = unsafe {
@@ -2343,6 +2367,9 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
             let out_img = imgs[gr.out_slot as usize];
             // SAFETY: `out_img` and `dst` are live.
             unsafe { (h.blit)(cmd, out_img, dst, 0, dx, dy, dw, dh) };
+        } else {
+            // SAFETY: `cmd` is recording; make direct compute writes visible to subsequent passes.
+            unsafe { (h.barrier)(cmd) };
         }
         // SAFETY: `dst` was written on `cmd`.
         unsafe { (t2h.img_written)(dst, -1, HERE.as_ptr(), line!() as c_int) };
@@ -2361,10 +2388,11 @@ pub unsafe extern "C" fn pn_vkb_t2_try_upscale(
             ) != 0
             {
                 ExecDlssLog.log(&format!(
-                    "T2 upscale: {}x{} -> {}x{} (src {}x{}+{}+{}, dst +{}+{}, gl_depth={}, rev_z={}, yflip={}, sfmt={}->dfmt={}, hdr={}, packed={})",
+                    "T2 upscale: {}x{} -> {}x{} (src {}x{}+{}+{}, dst +{}+{}, gl_depth={}, rev_z={}, yflip={}, sfmt={}->dfmt={}, hdr={}, packed={}, direct={}, dst_u={:#x})",
                     t2.iw, t2.ih, dw, dh, t2.tw, t2.th, t2.sx, t2.sy, dx, dy,
                     t2.gl_depth, t2.rev_z, t2.yflip, src_vk, dst_vk,
-                    i32::from(fm == 2), i32::from(dd != 0)
+                    i32::from(fm == 2), i32::from(fm == 1 && packed_ok),
+                    i32::from(dd != 0), dst_ref.usage
                 ));
             }
         }
@@ -4385,5 +4413,36 @@ mod tests {
         assert_eq!((p7.prev_parity, p7.parity), (0, 1));
         assert_eq!(p7.consts.frame_index, 0.0);
         assert_eq!(p7.consts.jitter_phase_count, 14.0); // (int)(8 * (1280/960)^2) = 14
+    }
+
+    #[test]
+    fn t2_nvn_view_vk_preserves_srgb_and_rejects_mixed_gamma_encode() {
+        // NVN 0x37/0x38 = RGBA8_SRGB -> VkFormat 43, not linear 37.
+        assert_eq!(t2_nvn_view_vk(0x37), 43);
+        assert_eq!(t2_nvn_view_vk(0x38), 43);
+        // NVN 0x25 = RGBA8_UNORM -> 37.
+        assert_eq!(t2_nvn_view_vk(0x25), 37);
+        let mut cv = 0u32;
+        assert_eq!(
+            unsafe {
+                pn_upscale_t2_fmt_mode(64, t2_nvn_view_vk(0x37) as u32, 1280, 720, 1280, 720, &mut cv)
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                pn_upscale_t2_fmt_mode(
+                    t2_nvn_view_vk(0x37) as u32,
+                    t2_nvn_view_vk(0x37) as u32,
+                    1280,
+                    720,
+                    1280,
+                    720,
+                    &mut cv,
+                )
+            },
+            1
+        );
+        assert_eq!(cv, 37);
     }
 }

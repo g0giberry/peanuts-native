@@ -366,6 +366,13 @@ pub extern "C" fn pn_vkb_reg_format(id: c_int) -> i32 {
     tex().and_then(|t| t.viewed_in(id)).map_or(0, |f| f.vk)
 }
 
+/// The view `VkFormat` `id` is viewed in (`f.view` when nonzero, e.g. sRGB twin, else `f.vk`), 0: none.
+pub(crate) fn reg_view_format(id: c_int) -> i32 {
+    tex()
+        .and_then(|t| t.viewed_in(id))
+        .map_or(0, |f| if f.view != 0 { f.view } else { f.vk })
+}
+
 /// The bytes of a texel of `id` in the format it is viewed in, which goes to `format`; 0: a block-compressed format, or none.
 ///
 /// # Safety
