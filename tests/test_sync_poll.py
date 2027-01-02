@@ -1,6 +1,7 @@
-"""nvnSyncWait on a sync that was never fenced (GitHub issue #2503): a poll (timeout 0) is told "not yet", since the thread that submits and fences may still
-be on its way there; a real wait is answered at once as signaled, so a game that waits before its first frame goes on (#1144). The function is taken from
-engine/gfx/nvn/nvn_sync.c as it is and compiled with stand-ins for the GPU's fences."""
+"""nvnSyncWait on a sync that was never fenced (GitHub issue #2503): returns NVN_SYNC_WAIT_RESULT_FAILED (3) regardless of
+timeout, matching Switch NVN hardware. This keeps DOOM (2016) 1.4.1 from spinning on its timeout 0 loops (main+0x1c06de0,
+main+0x1c3e3b4) and keeps Little Nightmares II 1.4's res <= 1 poll (main+0x4114360) from reading an unallocated staging buffer.
+The function is taken from engine/gfx/nvn/nvn_sync.c as it is and compiled with stand-ins for the GPU's fences."""
 from pathlib import Path
 import re
 import shutil
@@ -17,7 +18,7 @@ HARNESS = r'''
 #include <stdio.h>
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;
 typedef sync_t NVNsync;
-typedef enum { NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED = 0, NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED = 1, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED = 2 } NVNsyncWaitResult;
+typedef enum { NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED = 0, NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED = 1, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED = 2, NVN_SYNC_WAIT_RESULT_FAILED = 3 } NVNsyncWaitResult;
 static uint64_t g_done;       /* the fence value the GPU has completed */
 static int g_waits;           /* waits that reached the GPU's fences */
 static _Atomic uint64_t g_sync_ns, nvn_sync_wait_n[5];
@@ -31,9 +32,9 @@ static int bad;
 #define EXPECT(what, want, got) do { int g_ = (int)(got); if (g_ != (want)) { printf("%s: got %d, want %d\n", what, g_, want); bad = 1; } } while (0)
 int main(void) {
     sync_t s = {1, 0, 0};
-    EXPECT("a poll before any fence: not yet", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, nvnSyncWait(&s, 0));
-    EXPECT("a wait before any fence: signaled", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, nvnSyncWait(&s, 1000000));
-    EXPECT("an endless wait before any fence: signaled", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, nvnSyncWait(&s, UINT64_MAX));
+    EXPECT("a poll before any fence: failed", NVN_SYNC_WAIT_RESULT_FAILED, nvnSyncWait(&s, 0));
+    EXPECT("a wait before any fence: failed", NVN_SYNC_WAIT_RESULT_FAILED, nvnSyncWait(&s, 1000000));
+    EXPECT("an endless wait before any fence: failed", NVN_SYNC_WAIT_RESULT_FAILED, nvnSyncWait(&s, UINT64_MAX));
     EXPECT("none of them waits for the GPU", 0, g_waits);
     s.fenced = 1; s.fence = 5;
     EXPECT("a poll while the GPU works", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, nvnSyncWait(&s, 0));

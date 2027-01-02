@@ -910,14 +910,13 @@ Games read this count as a position in their own command memory and size their h
 
 <!-- an entry of this fork. -->
 - **Symptom:** game render thread spins indefinitely on an `NVNsync` wait before its first `nvnWindowAcquireTexture` instead of proceeding with frame submission.
-- **Cause:** `nvnSyncWait()` (`engine/gfx/nvn/nvn_sync.c`) returned `NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED` when called on a sync object that had never been fenced (`!o->fenced`), inconsistent with `nvnQueueWaitSync()` and real NVN semantics where an unfenced/initialized sync is already signaled.
-- **Fix:** return `NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED` when `!o->fenced` in `nvnSyncWait()`. Checked in `engine/gfx/tests/t_nvn.c`. A poll (timeout 0) is answered as not signaled: [next entry](#a-poll-of-a-sync-never-fenced-reads-as-done).
-- **Found on:** DOOM (2016) (1.4.1, profile pending).
+- **Cause:** `nvnSyncWait()` (`engine/gfx/nvn/nvn_sync.c`) returned `NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED` (2) when called on a sync object that had never been fenced (`!o->fenced`). DOOM (2016) 1.4.1 polls never-fenced syncs with `timeout = 0` in loops checking `res == 2` (`main+0x1c06de0`, `main+0x1c3e3b4`), so returning `TIMEOUT_EXPIRED` hung on boot.
+- **Fix:** return `NVN_SYNC_WAIT_RESULT_FAILED` (3) when `!o->fenced` in `nvnSyncWait()` regardless of timeout, matching Switch NVN hardware. Earlier `#1144` returned `ALREADY_SIGNALED` (0), which broke polls checking `res <= 1`; see the next entry.
+- **Found on:** DOOM (2016) (1.4.1, `main` build `c638a0730217792b1ceaecf0d635f410`).
 
 ### A poll of a sync never fenced reads as done
 
 - **Symptom:** a null read in the game's render thread (`CRASH sig=11`, a low address) when it locks a GPU readback's staging buffer; Little Nightmares II stops at `main+0x4110634` as the room with the TV loads.
-- **Cause:** the game polls the readback's fence with `nvnSyncWait(sync, 0)` from one thread while another still has to submit the copy, give the staging buffer its memory and fence the sync. `nvnSyncWait` answered `ALREADY_SIGNALED` for every sync never fenced (the entry above), so a poll that came first read as done.
-- **Fix:** `nvnSyncWait` (`engine/gfx/nvn/nvn_sync.c`) answers `TIMEOUT_EXPIRED` for a sync never fenced when the timeout is 0, and `ALREADY_SIGNALED` for a real wait, as before. Checked in `tests/test_sync_poll.py`.
-- **Open:** what the console answers in each case is read from what these two games need, not from the SDK. The timeout DOOM's early wait passes is not known; if it is a poll, that game needs another fix.
-- **Found on:** Little Nightmares II (1.4, no profile here yet).
+- **Cause:** the game polls the readback's fence with `nvnSyncWait(sync, 0)` from one thread while another still has to submit the copy, give the staging buffer its memory and fence the sync. Returning `ALREADY_SIGNALED` (0) for a never-fenced sync made a poll that came first read as done, while returning `TIMEOUT_EXPIRED` (2) for `timeout = 0` caused DOOM (2016) 1.4.1's startup loops (`main+0x1c06de0`, `main+0x1c3e3b4`) to spin forever.
+- **Fix:** `nvnSyncWait` (`engine/gfx/nvn/nvn_sync.c`) returns `NVN_SYNC_WAIT_RESULT_FAILED` (3) for a sync never fenced regardless of timeout, matching Switch NVN hardware. Both Little Nightmares II's poll (`main+0x4114360`, checking `res <= 1`) and DOOM's query poll (`main+0x1c71af4`, checking `res <= 1`) treat `3` as not ready, while DOOM's startup loops (`res == 2`) exit immediately. Checked in `tests/test_sync_poll.py` and `engine/gfx/tests/t_nvn.c`.
+- **Found on:** Little Nightmares II (1.4, issue #2503) and DOOM (2016) (1.4.1).
